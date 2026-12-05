@@ -208,6 +208,18 @@ Wave 2 check: #15                         ← blocked by #13, #14
 Code review: #16                          ← blocked by #15 (all story work done)
 ```
 
+### Plan the whole graph up front — not in installments
+
+Before you dispatch anything, plan every ticket needed to reach the outcome the person asked
+for: every wave, wave check, code review, test and integration ticket, wired with dependencies.
+Don't plan wave 1, dispatch it, and plan the rest later — the person approves the whole path,
+and AMP can only run in parallel what is already on the board.
+
+Adding tickets after dispatch is only for:
+- **Review fix tickets** — a wave check or code review found a problem.
+- **Genuine discoveries** — something nobody could have known at planning time (a missing
+  dependency, a bug the work uncovered). Say what you found when you add them.
+
 ---
 
 ## Show before you build — design tickets
