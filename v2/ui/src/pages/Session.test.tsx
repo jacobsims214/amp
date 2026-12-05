@@ -16,7 +16,13 @@ import { loadVectors } from '../test/vectors'
 import type { Me } from '../types'
 import type { ChatEvent, SessionDetail, SessionStatus } from '../remote/types'
 
-vi.setConfig({ testTimeout: 10_000 }) // the fake harness streams on real timers
+// The fake harness streams on real timers. 20s, above the suite's 15s: one test
+// here chains several 5s async-util waits and overran 10s on a loaded machine (AMP #6210).
+vi.setConfig({ testTimeout: 20_000 })
+
+// The step for tests that queue a prompt behind a running fake run: 8 steps ≈ 6.4 s, so
+// the run is still open while the second prompt is typed, even on a loaded machine (AMP #6210).
+const QUEUE_STEP_MS = 800
 
 const meWith = (available: boolean): Me => ({
   subject: 's', email: 'jsims@example.com', name: 'Jacob', roles: [], user_id: 1001,
@@ -43,9 +49,10 @@ const TICKET_STATUS: Partial<SessionStatus> = {
   epic: 'Remote control', story: 'M1',
 }
 
-function mockSession(opts: { seed?: boolean; online?: boolean; paired?: boolean; status?: Partial<SessionStatus> } = {}) {
-  // Each fake run takes ~1.2 s (8 steps), long enough to queue a second prompt behind it.
-  const relay = new MockRelay({ stepMs: 150, seed: opts.seed ?? true, online: opts.online, status: opts.status })
+function mockSession(opts: { seed?: boolean; online?: boolean; paired?: boolean; status?: Partial<SessionStatus>; stepMs?: number } = {}) {
+  // Each fake run takes 8 steps: ~1.2 s by default. The tests that queue a prompt behind
+  // a run pass a slower step (QUEUE_STEP_MS), since typing that prompt can take longer than 1.2 s.
+  const relay = new MockRelay({ stepMs: opts.stepMs ?? 150, seed: opts.seed ?? true, online: opts.online, status: opts.status })
   const deps: RemoteDeps = { transport: mockTransport(relay), crypto: mockCrypto({ paired: opts.paired }), mock: false }
   return { relay, deps }
 }
@@ -105,7 +112,7 @@ describe('Session page', () => {
 
   it('sends a prompt, shows the reply, and queues a second one while the agent is busy', async () => {
     const user = userEvent.setup()
-    const { relay, deps } = mockSession()
+    const { relay, deps } = mockSession({ stepMs: QUEUE_STEP_MS })
     renderSession(deps)
     await screen.findByText('Laptop online')
     const box = screen.getByLabelText('Message')
@@ -123,8 +130,9 @@ describe('Session page', () => {
     expect(within(strip).getByText('you')).toBeInTheDocument()
     expect(relay.received[1].seq).toBeGreaterThan(relay.received[0].seq)
     // It runs when the first one finishes.
-    await waitFor(() => expect(screen.queryByLabelText('Queued messages')).toBeNull(), { timeout: 3000 })
-    await waitFor(() => expect(screen.getAllByText(/You said: "and then the docs"/)).toHaveLength(1), { timeout: 3000 })
+    // Up to one whole slow run (8 × QUEUE_STEP_MS) to drain the queue, then the second run's first steps.
+    await waitFor(() => expect(screen.queryByLabelText('Queued messages')).toBeNull(), { timeout: 10_000 })
+    await waitFor(() => expect(screen.getAllByText(/You said: "and then the docs"/)).toHaveLength(1), { timeout: 10_000 })
   })
 
   it('sends slash text as a literal prompt, never as a command or another op (R-M6, #2379)', async () => {
@@ -157,7 +165,7 @@ describe('Session page', () => {
 
   it('cancelling the queue stops the run (M1 has no per-message cancel)', async () => {
     const user = userEvent.setup()
-    const { relay, deps } = mockSession()
+    const { relay, deps } = mockSession({ stepMs: QUEUE_STEP_MS })
     renderSession(deps)
     await screen.findByText('Laptop online')
     const box = screen.getByLabelText('Message')

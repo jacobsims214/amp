@@ -78,5 +78,9 @@ export default defineConfig({
     setupFiles: ['./src/test/setup.ts'],
     include: ['src/**/*.test.{ts,tsx}'],
     restoreMocks: true,
+    // A test's budget has to exceed RTL's async-util wait (5s, src/test/setup.ts),
+    // or a slow findBy ends as a bare "Test timed out" instead of RTL's DOM dump.
+    // Vitest's own default is also 5s, which a loaded machine overran (AMP #6210).
+    testTimeout: 15_000,
   },
 })

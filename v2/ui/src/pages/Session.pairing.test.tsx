@@ -32,8 +32,15 @@ const me: Me = { subject: 's', email: 'jsims@example.com', name: 'Jacob', roles:
 type Verdict = 'accept' | 'reject' | { failed: string; tries_left: number }
 
 /** A laptop: signs events with harness-1, checks pair requests and commands on its own. */
-function fakeLaptop(opts: { verdict?: Verdict; detail?: Partial<SessionDetail> } = {}) {
+/**
+ * `hold: true` keeps the laptop's verdict back until `release()`: a test that injects
+ * something first can then do it before the verdict lands, however slow the machine.
+ */
+function fakeLaptop(opts: { verdict?: Verdict; detail?: Partial<SessionDetail>; hold?: boolean } = {}) {
   const h = new SignedHarness(SESSION)
+  let held: (() => void) | null = null
+  let released = !opts.hold
+  const release = () => { released = true; held?.(); held = null }
   const listeners = new Set<EventStreamHandlers>()
   const buffer: string[] = []
   const calls: unknown[] = []
@@ -82,17 +89,19 @@ function fakeLaptop(opts: { verdict?: Verdict; detail?: Partial<SessionDetail> }
       const code = await sasCode(await deriveSasKey(secret, SESSION), b64uDecode(harnessKey.public_raw_b64u), b64uDecode(r.device_pub))
       pairs.push({ msg, code, macOk, sigOk })
       const v = opts.verdict ?? 'accept'
-      setTimeout(() => {
+      const answer = () => {
         if (!macOk || !sigOk) void publish('pair_result', { pairing_id: r.pairing_id, result: 'failed', code: macOk ? 'bad_signature' : 'bad_mac', tries_left: 4, pinned_until_ms: null }, r.device_id)
         else if (v === 'accept') { devicePub = r.device_pub; void publish('pair_result', { pairing_id: r.pairing_id, result: 'accepted', code: null, tries_left: null, pinned_until_ms: Date.now() + 30 * 86_400_000 }, r.device_id) }
         else if (v === 'reject') void publish('pair_result', { pairing_id: r.pairing_id, result: 'rejected', code: 'rejected', tries_left: null, pinned_until_ms: null }, r.device_id)
         else void publish('pair_result', { pairing_id: r.pairing_id, result: 'failed', code: v.failed, tries_left: v.tries_left, pinned_until_ms: null }, r.device_id)
-      }, 50)
+      }
+      if (released) setTimeout(answer, 50)
+      else held = () => setTimeout(answer, 50)
       return { expires_at_ms: Date.now() + 300_000 }
     },
   }
   const inject = (wire: string) => { for (const l of listeners) l.onEnvelope(wire) }
-  return { transport, publish, inject, calls, pairs, commands, h }
+  return { transport, publish, inject, release, calls, pairs, commands, h }
 }
 
 function freshLink(h = harnessKey.fingerprint) {
@@ -193,7 +202,9 @@ describe('pairing from the link (protocol 7)', () => {
   })
 
   it('ignores a forged pair_result and keeps waiting', async () => {
-    const laptop = fakeLaptop({ verdict: 'reject' })
+    // Held: signing the forgery can take longer than the laptop's 50ms answer on a loaded
+    // machine, and the forgery has to arrive while the page is still waiting (AMP #6210).
+    const laptop = fakeLaptop({ verdict: 'reject', hold: true })
     freshLink()
     const crypto = renderPage(laptop.transport)
     await waitFor(() => expect(laptop.pairs).toHaveLength(1))
@@ -204,6 +215,7 @@ describe('pairing from the link (protocol 7)', () => {
       pinned_until_ms: Date.now() + 1e9 }, req.device_id, { harness_id: harnessKey.fingerprint, seq: 1 }))
     expect(await screen.findByText(/Untrusted data from the relay was dropped/)).toBeInTheDocument()
     // The real laptop's answer still decides.
+    laptop.release()
     expect(await screen.findByText(/declined on the laptop/)).toBeInTheDocument()
     expect(await crypto.harnessPin(harnessKey.fingerprint)).toBeNull()
   })

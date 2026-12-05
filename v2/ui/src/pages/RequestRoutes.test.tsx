@@ -11,7 +11,7 @@
 // `AuthProvider`, which reads `/api/me`. Supplying an outer `AuthContext` would
 // be ignored (the app's provider is inside it), and a test that silently renders
 // as the wrong person is worse than no test.
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
@@ -111,9 +111,23 @@ const server = setupServer(
   }),
 )
 
+/** Requests MSW has started but not finished: the reads a test left behind. */
+let inFlight = 0
+server.events.on('request:start', () => { inFlight++ })
+server.events.on('request:end', () => { inFlight-- })
+
 beforeAll(() => server.listen({ onUnhandledFrame: 'bypass' }))
 beforeEach(() => { currentMe = staff })
-afterEach(() => {
+afterEach(async () => {
+  // Unmount before clearing `seen` (setup.ts's own cleanup runs after this hook),
+  // then let the reads the test already sent finish. On a loaded machine a staff
+  // test's My work read of /api/teams/4/requests otherwise lands in the next
+  // test's `seen` and fails its "never read the team queue" check (AMP #6210).
+  cleanup()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  for (let waited = 0; inFlight > 0 && waited < 3000; waited += 10) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
   seen.length = 0
   server.resetHandlers()
   resetWaitCounts()
@@ -265,7 +279,8 @@ describe('the requester routes reveal no internal navigation', () => {
     at('/teams/4/requests')
     renderAt(customer)
     await waitFor(() => expect(window.location.pathname).toBe('/requests'))
-    expect(requesterFrame()).not.toBeNull()
+    // The URL changes before the frame renders, so wait for the frame too.
+    await waitFor(() => expect(requesterFrame()).not.toBeNull())
     // The team read was never attempted for them.
     expect(seen.some(u => u.includes('/api/teams/4/requests'))).toBe(false)
   })
