@@ -213,6 +213,10 @@ func main() {
 		slog.Warn("CLUSTER_MODE=off: this replica runs every project; never run more than one like this")
 	}
 
+	// Stop the actors of projects nobody has used for a while; they start
+	// again on their next request (AMP #6149).
+	go registry.RunPassivation(clusterCtx, actor.PassivateAfter)
+
 	// Scheduled tickets unblock from their project's actor, so start the
 	// actors of projects with a ticket coming due (after a restart, or when
 	// a project's replica went away).
