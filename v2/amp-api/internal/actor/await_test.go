@@ -67,3 +67,29 @@ func TestAwaitChild(t *testing.T) {
 		t.Fatalf("expected reply, got %v", err)
 	}
 }
+
+func TestRepoDeadlines_ContextHasDeadlineAndReleaseCancels(t *testing.T) {
+	var d repoDeadlines
+	a, b := d.ctx(), d.ctx()
+	for _, c := range []context.Context{a, b} {
+		dl, ok := c.Deadline()
+		if !ok {
+			t.Fatal("repo ctx has no deadline")
+		}
+		if left := time.Until(dl); left <= 0 || left > RepoCallTimeout {
+			t.Fatalf("deadline %v away, want within (0, %v]", left, RepoCallTimeout)
+		}
+		if c.Err() != nil {
+			t.Fatalf("fresh repo ctx already done: %v", c.Err())
+		}
+	}
+	d.release()
+	for _, c := range []context.Context{a, b} {
+		if !errors.Is(c.Err(), context.Canceled) {
+			t.Fatalf("after release: err = %v, want context.Canceled", c.Err())
+		}
+	}
+	if len(d.cancels) != 0 {
+		t.Fatalf("release left %d cancels", len(d.cancels))
+	}
+}

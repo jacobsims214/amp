@@ -1,7 +1,6 @@
 package actor
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,6 +21,7 @@ import (
 //   - Fans MsgDepCompleted to all child StoryActors (for cross-story unblocking)
 //   - Notifies parent ProjectActor when epic transitions state
 type EpicActor struct {
+	dl          repoDeadlines // deadline-bound contexts for this message's repo calls
 	epic        domain.Epic
 	stories     map[int]*actor.PID // story_id → StoryActor PID
 	storyStates map[int]domain.StoryState
@@ -51,6 +51,7 @@ func NewEpicActor(
 }
 
 func (a *EpicActor) Receive(ctx actor.Context) {
+	defer a.dl.release()
 	switch msg := ctx.Message().(type) {
 
 	case *actor.Started:
@@ -174,7 +175,7 @@ func (a *EpicActor) Receive(ctx actor.Context) {
 			msg.ReplyCh <- ReplySimple{}
 			return
 		}
-		st, err := a.repo.GetStory(context.Background(), msg.StoryID)
+		st, err := a.repo.GetStory(a.dl.ctx(), msg.StoryID)
 		if err != nil {
 			msg.ReplyCh <- ReplySimple{Err: fmt.Errorf("load restored story %d: %w", msg.StoryID, err)}
 			return
@@ -201,12 +202,12 @@ func (a *EpicActor) Receive(ctx actor.Context) {
 		msg.ReplyCh <- reply
 
 	case *MsgAdoptStory:
-		s, err := a.repo.GetStory(context.Background(), msg.StoryID)
+		s, err := a.repo.GetStory(a.dl.ctx(), msg.StoryID)
 		if err != nil {
 			msg.ReplyCh <- ReplyAdoptStory{Err: fmt.Errorf("load moved story %d: %w", msg.StoryID, err)}
 			return
 		}
-		ids, err := a.repo.TaskIDsInStories(context.Background(), []int{s.ID})
+		ids, err := a.repo.TaskIDsInStories(a.dl.ctx(), []int{s.ID})
 		if err != nil {
 			msg.ReplyCh <- ReplyAdoptStory{Err: err}
 			return
@@ -247,12 +248,12 @@ func (a *EpicActor) Receive(ctx actor.Context) {
 			msg.ReplyCh <- ReplySimple{Err: err}
 			return
 		}
-		if err := a.repo.UpdateEpic(context.Background(), msg.Req); err != nil {
+		if err := a.repo.UpdateEpic(a.dl.ctx(), msg.Req); err != nil {
 			msg.ReplyCh <- ReplySimple{Err: fmt.Errorf("update epic: %w", err)}
 			return
 		}
 		if msg.Req.Metadata != nil {
-			meta, err := a.repo.MergeMetadata(context.Background(), "epic", msg.Req.EpicID, msg.Req.Metadata)
+			meta, err := a.repo.MergeMetadata(a.dl.ctx(), "epic", msg.Req.EpicID, msg.Req.Metadata)
 			if err != nil {
 				msg.ReplyCh <- ReplySimple{Err: err}
 				return
@@ -314,7 +315,7 @@ func (a *EpicActor) Receive(ctx actor.Context) {
 // ---- Helpers ----
 
 func (a *EpicActor) loadAndSpawnStories(ctx actor.Context) {
-	stories, err := a.repo.ListStories(context.Background(), a.epic.ID)
+	stories, err := a.repo.ListStories(a.dl.ctx(), a.epic.ID)
 	if err != nil {
 		a.log.Error("failed to load stories", "err", err)
 		return
@@ -325,7 +326,7 @@ func (a *EpicActor) loadAndSpawnStories(ctx actor.Context) {
 		a.storyStates[s.ID] = s.State
 	}
 	// Build task→story index from DB (one cheap query per epic on startup).
-	taskIDs, err := a.repo.ListTaskIDsByEpic(context.Background(), a.epic.ID)
+	taskIDs, err := a.repo.ListTaskIDsByEpic(a.dl.ctx(), a.epic.ID)
 	if err != nil {
 		a.log.Error("failed to load task IDs", "err", err)
 		return
@@ -350,7 +351,7 @@ func (a *EpicActor) spawnStoryActor(ctx actor.Context, s domain.Story) *actor.PI
 }
 
 func (a *EpicActor) handleCreateStory(ctx actor.Context, req domain.CreateStoryRequest) (*domain.Story, error) {
-	story, err := a.repo.CreateStory(context.Background(), req)
+	story, err := a.repo.CreateStory(a.dl.ctx(), req)
 	if err != nil {
 		return nil, fmt.Errorf("db create story: %w", err)
 	}
@@ -422,7 +423,7 @@ func (a *EpicActor) onTaskDispatched(ctx actor.Context) {
 		return
 	}
 	a.epic.State = domain.EpicStateInProgress
-	if err := a.repo.SetEpicState(context.Background(), a.epic.ID, domain.EpicStateInProgress); err != nil {
+	if err := a.repo.SetEpicState(a.dl.ctx(), a.epic.ID, domain.EpicStateInProgress); err != nil {
 		a.log.Error("failed to persist epic in_progress", "err", err)
 		return
 	}
@@ -452,7 +453,7 @@ func (a *EpicActor) rollupState(ctx actor.Context) {
 	}
 
 	a.epic.State = domain.EpicStateCompleted
-	if err := a.repo.SetEpicState(context.Background(), a.epic.ID, domain.EpicStateCompleted); err != nil {
+	if err := a.repo.SetEpicState(a.dl.ctx(), a.epic.ID, domain.EpicStateCompleted); err != nil {
 		a.log.Error("failed to persist epic completed", "err", err)
 		return
 	}

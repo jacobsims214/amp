@@ -23,7 +23,6 @@
 package actor
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -38,6 +37,7 @@ import (
 // ProjectActor manages all epics for a single project.
 // It holds an O(1) routing index (taskID→epicID) to route task messages.
 type ProjectActor struct {
+	dl         repoDeadlines // deadline-bound contexts for this message's repo calls
 	projectID  int
 	epics      map[int]*actor.PID // epic_id → EpicActor PID
 	epicStates map[int]domain.EpicState
@@ -61,6 +61,7 @@ func NewProjectActor(projectID int, repo *repository.Repo, h *hub.Hub) actor.Act
 
 // Receive is the project actor's message loop — one message at a time.
 func (a *ProjectActor) Receive(ctx actor.Context) {
+	defer a.dl.release()
 	switch msg := ctx.Message().(type) {
 
 	case *actor.Started:
@@ -258,7 +259,7 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 			msg.ReplyCh <- ReplySimple{}
 			return
 		}
-		e, err := a.repo.GetEpic(context.Background(), msg.EpicID)
+		e, err := a.repo.GetEpic(a.dl.ctx(), msg.EpicID)
 		if err != nil {
 			msg.ReplyCh <- ReplySimple{Err: fmt.Errorf("load restored epic %d: %w", msg.EpicID, err)}
 			return
@@ -401,7 +402,7 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 // ---- Helpers ----
 
 func (a *ProjectActor) loadAndSpawnEpics(ctx actor.Context) {
-	epics, err := a.repo.ListEpics(context.Background(), a.projectID)
+	epics, err := a.repo.ListEpics(a.dl.ctx(), a.projectID)
 	if err != nil {
 		a.log.Error("failed to load epics", "err", err)
 		return
@@ -413,7 +414,7 @@ func (a *ProjectActor) loadAndSpawnEpics(ctx actor.Context) {
 	}
 
 	// Build task routing index.
-	taskIndex, err := a.repo.ListTaskIDsByProject(context.Background(), a.projectID)
+	taskIndex, err := a.repo.ListTaskIDsByProject(a.dl.ctx(), a.projectID)
 	if err != nil {
 		a.log.Error("failed to load task routing index", "err", err)
 		return
@@ -436,7 +437,7 @@ func (a *ProjectActor) spawnEpicActor(ctx actor.Context, e domain.Epic) *actor.P
 }
 
 func (a *ProjectActor) handleCreateEpic(ctx actor.Context, req domain.CreateEpicRequest) (*domain.Epic, error) {
-	epic, err := a.repo.CreateEpic(context.Background(), req)
+	epic, err := a.repo.CreateEpic(a.dl.ctx(), req)
 	if err != nil {
 		return nil, fmt.Errorf("db create epic: %w", err)
 	}
@@ -468,7 +469,7 @@ func (a *ProjectActor) moveTask(ctx actor.Context, msg *MsgMoveTask) ReplyGetTas
 		return ReplyGetTask{Err: fmt.Errorf("move task %d: %w", msg.TaskID, err)}
 	}
 	delete(a.taskToEpic, msg.TaskID)
-	if err := a.repo.MoveTask(context.Background(), msg.TaskID, msg.ToEpicID, msg.ToStoryID); err != nil {
+	if err := a.repo.MoveTask(a.dl.ctx(), msg.TaskID, msg.ToEpicID, msg.ToStoryID); err != nil {
 		return ReplyGetTask{Err: fmt.Errorf("db move task: %w", err)}
 	}
 	adopted := make(chan ReplyGetTask, 1)
@@ -495,7 +496,7 @@ func (a *ProjectActor) moveStory(ctx actor.Context, msg *MsgMoveStory) error {
 	if _, err := awaitEpic(a, detached, msg.FromEpicID, "MsgDeleteStory(detach)"); err != nil {
 		return fmt.Errorf("move story %d: %w", msg.StoryID, err)
 	}
-	if err := a.repo.MoveStory(context.Background(), msg.StoryID, msg.ToEpicID); err != nil {
+	if err := a.repo.MoveStory(a.dl.ctx(), msg.StoryID, msg.ToEpicID); err != nil {
 		return fmt.Errorf("db move story: %w", err)
 	}
 	adopted := make(chan ReplyAdoptStory, 1)

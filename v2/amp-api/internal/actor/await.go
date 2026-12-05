@@ -75,3 +75,35 @@ func AwaitWithin[T any](ch <-chan T, d time.Duration) (T, error) {
 func AwaitChild[T any](ch <-chan T) (T, error) {
 	return AwaitWithin(ch, ChildReplyTimeout)
 }
+
+// RepoCallTimeout bounds each repository call an actor makes while handling
+// a message. Actor loops have no request context, so without a deadline a
+// stalled query would wedge the actor (and every caller awaiting it). It sits
+// under the pool's 30s statement_timeout so the actor gives up first.
+const RepoCallTimeout = 20 * time.Second
+
+// repoDeadlines hands out deadline-bound contexts for the repository calls an
+// actor makes while handling one message, and cancels them all once the
+// message is done. Each call gets its own RepoCallTimeout, so time spent
+// waiting on child actors earlier in the message doesn't eat into a later
+// write's budget. It is used only from the actor's own goroutine (Receive),
+// so it needs no locking; the zero value is ready to use.
+type repoDeadlines struct {
+	cancels []context.CancelFunc
+}
+
+// ctx returns a context that expires after RepoCallTimeout.
+func (d *repoDeadlines) ctx() context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), RepoCallTimeout)
+	d.cancels = append(d.cancels, cancel)
+	return ctx
+}
+
+// release cancels every context handed out since the last release. Receive
+// defers it, so contexts never outlive the message they were made for.
+func (d *repoDeadlines) release() {
+	for _, cancel := range d.cancels {
+		cancel()
+	}
+	d.cancels = d.cancels[:0]
+}
