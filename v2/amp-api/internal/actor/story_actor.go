@@ -69,11 +69,18 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		// Forward the message to the TaskActor and relay its reply.
 		replyCh := make(chan ReplyGetTask, 1)
 		ctx.Send(pid, &MsgGetTask{TaskID: msg.TaskID, ReplyCh: replyCh})
-		reply := <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgGetTask")
+		if err != nil {
+			reply = ReplyGetTask{Err: err}
+		}
 		msg.ReplyCh <- reply
 
 	case *MsgListStoryTasks:
-		tasks := a.collectAllTasks(ctx)
+		tasks, err := a.collectAllTasks(ctx)
+		if err != nil {
+			msg.ReplyCh <- ReplyListTasks{Err: err}
+			return
+		}
 		msg.ReplyCh <- ReplyListTasks{Tasks: tasks}
 
 	case *MsgDispatchTask:
@@ -86,7 +93,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgDispatchTask")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgAssignTask:
 		pid, ok := a.tasks[msg.TaskID]
@@ -117,7 +128,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgClaimStart")
+		if err != nil {
+			reply = ReplyStart{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgReturnTask:
 		pid, ok := a.tasks[msg.TaskID]
@@ -129,7 +144,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgReturnTask")
+		if err != nil {
+			reply = ReplyGetTask{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgBlockTask:
 		pid, ok := a.tasks[msg.TaskID]
@@ -141,7 +160,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgBlockTask")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgSetTaskDeps:
 		pid, ok := a.tasks[msg.TaskID]
@@ -153,7 +176,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgSetTaskDeps")
+		if err != nil {
+			reply = ReplyGetTask{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgReconcileDeps:
 		pid, ok := a.tasks[msg.TaskID]
@@ -163,7 +190,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplySimple, 1)
 		ctx.Send(pid, &MsgReconcileDeps{TaskID: msg.TaskID, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgReconcileDeps")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgAdoptTask:
 		t, err := a.adoptTask(ctx, msg.TaskID)
@@ -178,7 +209,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		replyCh := make(chan ReplySimple, 1)
 		ctx.Send(pid, &MsgUpdateTask{Req: msg.Req, KeepHuman: msg.KeepHuman, By: msg.By, ByName: msg.ByName,
 			DecideBySuggestOnly: msg.DecideBySuggestOnly, DecideByPerson: msg.DecideByPerson, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.Req.TaskID, "MsgUpdateTask")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgSetTaskState:
 		pid, ok := a.tasks[msg.TaskID]
@@ -190,7 +225,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgSetTaskState")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgSetTaskStartAt:
 		pid, ok := a.tasks[msg.TaskID]
@@ -232,7 +271,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplyAddComment, 1)
 		ctx.Send(pid, &MsgAddComment{Req: msg.Req, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.Req.TaskID, "MsgAddComment")
+		if err != nil {
+			reply = ReplyAddComment{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgGetComments:
 		pid, ok := a.tasks[msg.TaskID]
@@ -242,7 +285,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplyGetComments, 1)
 		ctx.Send(pid, &MsgGetComments{TaskID: msg.TaskID, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgGetComments")
+		if err != nil {
+			reply = ReplyGetComments{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgDeleteTask:
 		pid, ok := a.tasks[msg.TaskID]
@@ -253,7 +300,12 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		// Ask TaskActor to stop itself (it will deregister from ProjectActor).
 		replyCh := make(chan ReplySimple, 1)
 		ctx.Send(pid, &MsgDeleteTask{TaskID: msg.TaskID, Detach: msg.Detach, ReplyCh: replyCh})
-		<-replyCh
+		// A stalled task stays indexed and the timeout is reported, so a
+		// move (detach) stops before touching the DB and a delete can retry.
+		if _, err := awaitTask(a, replyCh, msg.TaskID, "MsgDeleteTask"); err != nil {
+			msg.ReplyCh <- ReplySimple{Err: err}
+			return
+		}
 		delete(a.tasks, msg.TaskID)
 		delete(a.taskStates, msg.TaskID)
 		a.rollupState(ctx)
@@ -481,17 +533,34 @@ func (a *StoryActor) handleCreateTask(ctx actor.Context, req domain.CreateTaskRe
 	return &t, nil
 }
 
-func (a *StoryActor) collectAllTasks(ctx actor.Context) []domain.Task {
+// collectAllTasks gathers every task's current state. A stalled task makes
+// it fail rather than return a silently incomplete list.
+func (a *StoryActor) collectAllTasks(ctx actor.Context) ([]domain.Task, error) {
 	var out []domain.Task
 	for taskID, pid := range a.tasks {
 		replyCh := make(chan ReplyGetTask, 1)
 		ctx.Send(pid, &MsgGetTask{TaskID: taskID, ReplyCh: replyCh})
-		reply := <-replyCh
+		reply, err := awaitTask(a, replyCh, taskID, "MsgGetTask")
+		if err != nil {
+			return nil, fmt.Errorf("list story %d tasks: %w", a.story.ID, err)
+		}
 		if reply.Err == nil && reply.Task != nil {
 			out = append(out, *reply.Task)
 		}
 	}
-	return out
+	return out, nil
+}
+
+// awaitTask waits (bounded by ChildReplyTimeout) for a TaskActor's reply to
+// msgName. On timeout it logs which task and message stalled and returns an
+// error naming them that still matches errors.Is(err, ErrNoReply).
+func awaitTask[T any](a *StoryActor, ch <-chan T, taskID int, msgName string) (T, error) {
+	r, err := AwaitChild(ch)
+	if err != nil {
+		a.log.Error("task actor did not reply in time", "task_id", taskID, "msg", msgName, "timeout", ChildReplyTimeout)
+		return r, fmt.Errorf("task %d did not answer %s: %w", taskID, msgName, err)
+	}
+	return r, nil
 }
 
 // rollupState checks task states and drives the story state machine.
