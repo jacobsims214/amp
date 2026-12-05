@@ -224,6 +224,42 @@ Wave 2 check: #15                         ← blocked by #13, #14
 Code review: #16                          ← blocked by #15 (all story work done)
 ```
 
+### Phase order: Build → Review → Fix → Test
+
+Within a story, runtime testing comes last. The order is always:
+
+1. **Build** — implementation tickets. They compile and run focused unit tests only; they never
+   start docker, compose or kube environments.
+2. **Wave check / code review** — verifies the build tickets against their acceptance criteria.
+3. **Fix** — fix tickets the check or review created (blocked by it). Skip if there are none.
+4. **Test** — dedicated test tickets that exercise the change in a running environment, blocked
+   by the review (and any fix tickets), so they test the fixed code once instead of the broken
+   code twice.
+
+```
+Build:  #30 (API), #31 (UI)                       ← parallel, no deps
+Review: #32 wave check / code review              ← blocked by #30, #31
+Fix:    #33 fix from review                       ← blocked by #32
+Test:   #34 e2e: API on local compose             ← blocked by #33  (metadata test_env=local-compose)
+Test:   #35 e2e: UI flows on local compose        ← blocked by #34  (same test_env → serialized)
+```
+
+### Test tickets share one environment, serialized, and tear it down
+
+- **Use the shared local dev env** (the project's docker compose stack or local kube cluster),
+  not a fresh env per ticket. Two test tickets standing up their own copies of the same stack
+  collide on ports, volumes and cluster names, and double the machine load.
+- **Tag each test ticket with the env it uses**: `metadata: {"test_env": "<env name>"}` (e.g.
+  `local-compose`, `kind-amp`). Every test ticket with the same `test_env` value is
+  **serialized with `depends_on`** — chain them so only one runs against that env at a time.
+  Test tickets on different envs may run in parallel.
+- **Teardown is an acceptance criterion on every test ticket.** One criterion must read, in
+  substance: "Everything this ticket started (containers, volumes, networks, pods, namespaces,
+  port-forwards, background processes) is torn down, proven by an empty
+  `docker ps -a --filter label=amp.ticket=<id>` / `kubectl get all -l amp.ticket=<id>`."
+  Tell the worker to label what it starts with `amp.ticket=<id>` so the proof is a filter, not a
+  guess. A test ticket that leaves its env running is not done, even if every test passed.
+
 ### Plan the whole graph up front — not in installments
 
 Before you dispatch anything, plan every ticket needed to reach the outcome the person asked
