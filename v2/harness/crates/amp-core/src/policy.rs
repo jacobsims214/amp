@@ -25,7 +25,8 @@
 //! - the `question` tool, because nobody is there to answer;
 //! - the dispatch tool [`DISPATCH_TOOL`], so they can't recurse;
 //! - the manager's worker-control tools [`WORKER_CONTROL_TOOLS`] (`amp_stop_worker`, #4233;
-//!   `amp_restart_worker`, `amp_resume_worker`, #4240).
+//!   `amp_restart_worker`, `amp_resume_worker`, #4240; `amp_steer_worker`, #6092;
+//!   `amp_worker_output`, #6111).
 //!
 //! # Mapping tools to permissions
 //!
@@ -117,10 +118,19 @@ pub const STOP_WORKER_TOOL: &str = "amp_stop_worker";
 pub const RESTART_WORKER_TOOL: &str = "amp_restart_worker";
 /// The manager's resume of one of its workers' last session (#4240). Children never get it.
 pub const RESUME_WORKER_TOOL: &str = "amp_resume_worker";
+/// The manager's message to one of its running workers (#6092). Children never get it.
+pub use crate::worker_control::STEER_WORKER_TOOL;
+/// The manager's peek at one of its workers' recent output (#6111). Children never get it.
+pub use crate::worker_control::WORKER_OUTPUT_TOOL;
 /// The manager's worker-control tools (`amp-core::worker_control`): children never get any of
 /// them ([`DenialReason::ChildWorkerControl`]).
-pub const WORKER_CONTROL_TOOLS: &[&str] =
-    &[STOP_WORKER_TOOL, RESTART_WORKER_TOOL, RESUME_WORKER_TOOL];
+pub const WORKER_CONTROL_TOOLS: &[&str] = &[
+    STOP_WORKER_TOOL,
+    RESTART_WORKER_TOOL,
+    RESUME_WORKER_TOOL,
+    STEER_WORKER_TOOL,
+    WORKER_OUTPUT_TOOL,
+];
 
 /// Whether `tool` is one of the manager's [`WORKER_CONTROL_TOOLS`].
 pub fn is_worker_control(tool: &str) -> bool {
@@ -750,7 +760,8 @@ pub enum DenialReason {
     ChildQuestion,
     /// Children never get the dispatch tool.
     ChildDispatch,
-    /// Children never stop, restart or resume workers ([`WORKER_CONTROL_TOOLS`], #4233).
+    /// Children never stop, restart, resume, steer or read workers ([`WORKER_CONTROL_TOOLS`],
+    /// #4233, #4240, #6092, #6111).
     ChildWorkerControl,
     /// No role approves a plan or changes the person-only project settings ([`person_only`]).
     PersonOnly,
@@ -1709,8 +1720,14 @@ mod tests {
     }
 
     #[test]
-    fn restart_and_resume_are_the_managers_only() {
-        for tool in [RESTART_WORKER_TOOL, RESUME_WORKER_TOOL] {
+    fn worker_control_tools_are_the_managers_only() {
+        for tool in [
+            STOP_WORKER_TOOL,
+            RESTART_WORKER_TOOL,
+            RESUME_WORKER_TOOL,
+            STEER_WORKER_TOOL,
+            WORKER_OUTPUT_TOOL,
+        ] {
             assert!(is_worker_control(tool), "{tool}");
             let args = json!({"task_id": 9, "reason": "stuck", "mode": "continue"});
             let child = ToolPolicy::new("amp-worker-backend", true, Policy::default(), "/repo/wt");
