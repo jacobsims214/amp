@@ -105,6 +105,17 @@ Good tickets:
     criteria. New ones are refused at creation; this catches older tickets.
   - `judgment_without_doc`: an open judgment ticket with no decision doc, so its owner has no
     question or options. Give it an ask with `amp_update_task`; AMP drafts the doc from it.
+  - `shared_env_parallel`: open agent tickets with the same `test_env` and no dependency path
+    between them in either direction, even through other tickets, so AMP can dispatch them at the
+    same time on one environment. Listed per environment with the ticket IDs. Chain them with
+    `depends_on` (`amp_set_task_dependencies`) or give each its own `test_env`.
+  - `test_without_cleanup`: an open agent ticket with a `test_env` whose acceptance criteria never
+    say it cleans up (teardown, tear down, tear-down, tears down, torn down, cleanup, clean up,
+    clean-up or cleaned up; any case). Add a criterion that it tears down everything it started.
+  Both read the ticket's effective `test_env` metadata (project → epic → story → ticket, the
+  nearest level wins). Values are trimmed and lowercased, so `Local-Compose ` and `local-compose`
+  are one environment, and a missing, null, `false` or blank value means no environment.
+  Completed tickets and human tickets are never flagged.
   - `awaiting_approval`: in a project that requires plan approval, tickets nobody has approved
     yet, by ID. A person approves them in My work (`approve_url`); agents can't, so it is a
     warning for the person, not NO-GO, and not something the planner fixes. While any wait, the
