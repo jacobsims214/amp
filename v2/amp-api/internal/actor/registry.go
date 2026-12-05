@@ -2,7 +2,9 @@ package actor
 
 import (
 	"fmt"
+	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/asynkron/protoactor-go/actor"
 	"github.com/simstech/amp-api/internal/domain"
@@ -28,7 +30,14 @@ type Registry struct {
 	routers map[int]*actor.PID // project → its router (with place)
 	owners  map[int]string     // project → its owner's address, when not here
 	spawns  int                // names restarted project actors uniquely
+
+	touchWait time.Duration // Touch's deadline; 0 means TouchTimeout (tests shorten it)
 }
+
+// TouchTimeout is how long Touch waits for a project actor to answer its
+// ping. The scheduled-ticket loop touches projects one after another, so an
+// unbounded wait on one stuck project would stall every project behind it.
+const TouchTimeout = ChildReplyTimeout
 
 func NewRegistry(system *actor.ActorSystem, repo *repository.Repo, h *hub.Hub) *Registry {
 	return &Registry{
@@ -102,13 +111,25 @@ func (r *Registry) spawnLocked(projectID int) (*actor.PID, error) {
 }
 
 // Touch makes sure the project's actor is running somewhere (e.g. so its
-// scheduled tickets unblock on time) and waits until it answers.
+// scheduled tickets unblock on time) and waits until it answers, for at
+// most TouchTimeout. A project that doesn't answer in time is logged and
+// returned as an error wrapping ErrNoReply, so the caller can move on to the
+// next project instead of waiting forever.
 func (r *Registry) Touch(projectID int) error {
-	reply := make(chan ReplySimple, 1)
+	reply := make(chan ReplySimple, 1) // buffered: a late answer doesn't block the actor
 	if err := r.Send(projectID, &MsgPing{ReplyCh: reply}); err != nil {
 		return err
 	}
-	return (<-reply).Err
+	wait := r.touchWait
+	if wait <= 0 {
+		wait = TouchTimeout
+	}
+	res, err := AwaitWithin(reply, wait)
+	if err != nil {
+		slog.Warn("project actor didn't answer a ping in time", "project_id", projectID, "after", wait)
+		return fmt.Errorf("touch project %d: %w", projectID, err)
+	}
+	return res.Err
 }
 
 // Publish sends an event to the UI's live stream (and webhooks and the other
