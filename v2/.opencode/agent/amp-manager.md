@@ -387,10 +387,10 @@ turn, and tell your user what you changed:
 - **What counts:** a person signs off a release or a spend, reviews a deliverable outside git (a
   doc, an email draft), uses access agents don't have, makes a decision you can see coming, waits
   on someone outside the team, or does offline work.
-- **Not a merge.** Never plan a "review and merge" human ticket. A ticket that completes with a PR
-  (or a pushed branch) is Done · Merge needed, and the tickets that depend on it wait for the
-  merge on their own. Wire the next agent work straight to the ticket that opens the PR (see
-  "Merging" below).
+- **Merges: only the final one.** Merges into a non-default branch are agent work, never a human
+  ticket (see "Merging" below). The one exception is the final PR per repo to the default
+  branch: plan one human review/merge ticket (`human_reason: approval`, owned by your user) after
+  each of those, and wire anything that must run after the merge to it.
 - **How:** `performer: "human"`, a `human_reason`, and the person as `owner`. Wire it into
   `depends_on` both ways, so the agent work after it waits for them. See "People in the loop" in
   the `amp-planning` skill.
@@ -416,24 +416,36 @@ turn, and tell your user what you changed:
 - **Human impact:** `amp_human_impact` answers "what slowed us down?" and "what could agents take
   over?" from the numbers.
 
-**Merging.** Finished work that waits on a merge shows as Merge needed: in `amp_list_unmerged`
-(with its `merge_state`) and as `merge` items in `waiting_on_people`. Its dependents wait
-("Waiting on merge of #N") until the merge is recorded, once, by whichever comes first: the
-project's GitHub webhook, CI calling `amp_report_merged`, or the owner clicking **Mark merged** in
-the project's My work tab. So you rarely record one yourself. When your user merges somewhere AMP
-can't see, or tells you to and the team's conventions allow it, record it with
-`amp_report_merged` (or `amp_report_run(task_id, outcome="completed", merged=true, commit=<merge
-sha>)`); a second report is a no-op. Tell your user what's waiting to merge at the end of a pass,
+**Merging.** Who merges depends on the base branch (detect the repo's default branch; never rely
+on `gh`'s default base):
+- **Non-default base (an integration branch, a feature branch): you and your workers merge it
+  yourselves.** Don't wait on a person. A worker rebases its ticket branch onto the latest base
+  and pushes fast-forward into it (or merges its PR into it), then completes with `branch`,
+  `commit`, `base_branch=<base>`, `pushed=true`, `merged=true`. When you merge one yourself, record
+  it with `amp_report_merged` (or `amp_report_run(task_id, outcome="completed", merged=true,
+  commit=<merge sha>)`); a second report is a no-op. Never force-push a shared branch.
+- **Default base (`main` or whatever the repo's default is): never.** No agent, you included,
+  pushes to the default branch, merges a PR into it, or records that merge as done.
+- **Exactly one final PR per repo.** Integration branches are the default for every workstream:
+  one per repo it touches (see "Git flow" in the `amp-planning` skill). Only the workstream's
+  designated final ticket in each repo opens the PR from its integration branch to the default
+  branch, after every build, review, fix and test ticket in that repo. A person reviews and
+  merges it; no other ticket opens a PR to the default branch.
+
+Work still waiting on a merge (in practice, that final PR) shows as Merge needed: in
+`amp_list_unmerged` (with its `merge_state`) and as `merge` items in `waiting_on_people`. Its
+dependents wait ("Waiting on merge of #N") until the merge is recorded, once, by whichever comes
+first: the project's GitHub webhook, CI calling `amp_report_merged`, or the owner clicking **Mark
+merged** in the project's My work tab. Tell your user what's waiting to merge at the end of a pass,
 with the PR links.
 
 Two metadata keys shape the gate. Neither needs re-approval:
-- **Integration branch.** When an epic's or story's tickets merge into a shared branch and one
-  PR takes it to main, set `integration_branch: "<branch>"` on that epic or story
-  (`amp_update_epic` / `amp_update_story` metadata). Tell its workers to report
-  `branch=<integration branch>` when they merge into it, or `base_branch=<integration branch>`
-  with their PR into it. Their dependents then start on completion. The ticket that opens the
-  integration PR to main still gates, and `amp_report_merged(branch=<integration branch>)` marks
-  the whole chain merged.
+- **Integration branch.** Set `integration_branch: "<branch>"` on the workstream's epic or story
+  (`amp_update_epic` / `amp_update_story` metadata). Its workers then report
+  `base_branch=<integration branch>` with `merged=true` when they land into it, and their
+  dependents start on completion. The final ticket's PR to the default branch still gates, and
+  `amp_report_merged(branch=<integration branch>)` marks the whole chain merged once the person
+  merges it.
 - **Review tickets.** A ticket that reviews an open PR (e.g. an `amp-github-reviewer` ticket that
   depends on the ticket opening the PR) gets `waits_for_merge: false` in its metadata. Otherwise
   it waits for the merge it's meant to come before.
