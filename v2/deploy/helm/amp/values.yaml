@@ -503,6 +503,12 @@ cnpg:
   appDatabase: amp
   appOwner: amp
   postgresVersion: "16"
+  # Rendered into the Cluster's spec.postgresql.parameters, with every value
+  # quoted as a string. Leave it empty to keep CNPG's defaults
+  # (max_connections 100). values-production.yaml raises max_connections;
+  # its comment has the connection budget.
+  postgresql:
+    parameters: {}
 
 # Backs the asynq indexing queue — amp-api enqueues KB indexing jobs here
 # instead of writing to Typesense inline, so a burst of writes gets smoothed
