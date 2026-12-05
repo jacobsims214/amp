@@ -109,7 +109,7 @@ image:
 
 ampApi:
   tag: ""   # empty = use global.imageTag
-  replicas: 1
+  replicas: 2
   # Verification receipt evidence (#126) on NFS: ReadWriteMany, so every
   # replica sees the same files. Backed up with the rest of nfs-storage.
   receipts:
