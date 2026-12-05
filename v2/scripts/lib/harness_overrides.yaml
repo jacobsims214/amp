@@ -217,6 +217,15 @@ files:
         replace: "then run what's in `ready_to_dispatch`\n  with `amp_run_ticket` (see the dispatch loop below). On a project that doesn't require plan\n  approval those are ready to run as they are."
       - find: "plan; don't explore. Check the board and KB once"
         replace: "plan; don't explore. Read the **amp-planning** skill first\n  (one `read` of its SKILL.md in your available skills). Check the board and KB once"
+      # #6133: the global skill() rule would leave this sentence starting lowercase.
+      - find: "git history to plan a brand-new project. `skill(\"amp-planning\")` has the detail."
+        replace: "git history to plan a brand-new project. The **amp-planning** skill has the detail."
+      # #6133: the harness manager's `bash` is read-only, so it can't land a merge itself; workers
+      # do (they get base_branch/merged right), and the manager only records one that went unrecorded.
+      - find: "you and your workers merge it\n  yourselves.** Don't wait on a person. A worker rebases its ticket branch onto the latest base\n"
+        replace: "your workers merge it\n  themselves.** Don't wait on a person, and don't land one yourself: your `bash` is read-only.\n  A worker rebases its ticket branch onto the latest base\n"
+      - find: "When you merge one yourself, record\n  it with `amp_report_merged` (or `amp_report_run(task_id, outcome=\"completed\", merged=true,\n"
+        replace: "When such a merge\n  went unrecorded (a worker left out `merged=true`), record it with `amp_report_merged` (or\n  `amp_report_run(task_id, outcome=\"completed\", merged=true,\n"
       - paragraph: 'skill("amp-planning")` for the full protocol'
         with: |
           Skills aren't preloaded: read one (its SKILL.md, listed in your available skills) when the
@@ -377,8 +386,10 @@ files:
           **The dispatch ID is filled in for you.** The harness injects it into your `amp_complete_task`
           and `amp_block_task` calls, so AMP records "completed by <you>" rather than a closeout. Pass it
           yourself too if you happen to have it (it's in your context block): it is never harmful. Your
-          model, tokens, git details and the run outcome are reported automatically as well — report them
-          only if you know something the harness can't (a PR opened after you finished, for instance).
+          model, tokens, `branch`, `commit`, `pushed` and the run outcome are reported automatically as
+          well. The harness can't know `base_branch`, `merged` or `pr_url`: pass those yourself (on an
+          integration branch, `base_branch=<integration branch>` and `merged=true` once you pushed into
+          it), and anything else it can't see (a PR opened after you finished goes on `amp_report_run`).
       - paragraph: "**Check the `dispatch_id` too.**"
         with: |
           **Check the ticket really is this run's.** The harness dispatched it to you and claimed it
@@ -395,6 +406,21 @@ files:
         replace: ""
       - find: "**Claude Code, or any harness with a shell**"
         replace: "**With your `bash` tool**"
+
+  skills/git-workflow/SKILL.md:
+    body:
+      # #6133: in the harness, amp_run_ticket makes the worker's worktree from the manager's
+      # checkout (HEAD), not from the integration branch, so the worker moves onto it first.
+      - paragraph: "**Integration branch (the default).** Every workstream has one integration branch per repo it"
+        with: |
+          **Integration branch (the default).** Every workstream has one integration branch per repo it
+          touches, named in the epic's `integration_branch` metadata and its KB decision doc. An AMP ticket
+          works on its own branch (`amp-<id>`, in a worktree at `.worktrees/<id>`) based on the latest
+          `origin/<integration branch>`, not on the default branch. In amp-harness, `amp_run_ticket`
+          already made that worktree, from the manager's checkout: before your first edit, `git fetch`
+          and `git rebase origin/<integration branch>`, then check `git log --oneline
+          origin/<integration branch>..HEAD` lists nothing that isn't yours. Only when a workstream has
+          no integration branch (the user said so) do you work from the default branch.
 
   skills/amp-mcp/SKILL.md:
     body:
