@@ -73,7 +73,7 @@ use crate::selection::{Pos, Selection};
 use crate::slash::CommandMenu;
 use crate::transcript::{
     AssistantBlock, Block, THINKING_HINT, THINKING_HINT_KEY, ThinkingDisplay, ToolBlock,
-    ToolDisplay, ToolGroup, UserBlock, WrapText,
+    ToolDisplay, ToolGroup, Transcript, UserBlock, WrapText,
 };
 use rpi_agent::{AgentEvent, AgentMessage};
 use rpi_ai::types::{AssistantMessage, Content, StopReason, Usage};
@@ -126,7 +126,8 @@ pub struct SessionParts {
 /// The chat screen's components and transcript state.
 pub struct ChatView {
     header: Arc<Container>,
-    transcript: Arc<Container>,
+    /// The transcript, its joined render cached per revision (AMP #6089).
+    transcript: Arc<Transcript>,
     /// Holds the transcript, or a worker's while its session is shown (#2252).
     transcript_slot: Arc<Container>,
     /// The worker session's bar, under the header (empty: 0 lines).
@@ -228,7 +229,7 @@ impl ChatView {
         // Inside the Conversation box, above the transcript: the current ticket's line.
         let header = Arc::new(Container::new());
         header.add_child(Arc::new(TicketLine(chrome.clone())));
-        let transcript = Arc::new(Container::new());
+        let transcript = Arc::new(Transcript::new());
         let transcript_slot = Arc::new(Container::new());
         transcript_slot.add_child(transcript.clone());
         // The transcript's entries keep their own one-column padding inside the box. While the
@@ -700,6 +701,7 @@ impl ChatView {
         self.mouse = on;
         if let Some(last) = &self.last_thinking {
             last.set_hint(Some(self.thinking_hint()));
+            self.transcript.bump();
         }
     }
 
@@ -716,6 +718,7 @@ impl ChatView {
     pub fn toggle_thinking(&self) -> Option<bool> {
         let expanded = self.last_thinking.as_ref()?.toggle_thinking();
         if expanded.is_some() {
+            self.transcript.bump();
             self.clear_selection();
         }
         expanded
@@ -789,6 +792,7 @@ impl ChatView {
             .as_any()
             .downcast_ref::<AssistantBlock>()?
             .toggle_section(section)?;
+        self.transcript.bump();
         self.clear_selection();
         if expanded && following {
             // A layout first, so the scroll view knows the new height (it stays at the end).
@@ -1041,6 +1045,7 @@ impl ChatView {
             return false;
         }
         banner.set_text(text.replacen(from, to, 1));
+        self.transcript.bump();
         self.scroll.touch();
         true
     }
@@ -1263,6 +1268,12 @@ impl ChatView {
 
     pub fn apply(&mut self, event: &AgentEvent) {
         self.scroll.touch();
+        // AMP #6089: every event may change an entry the transcript has cached (a call's
+        // result, a message ending), so the cache is rebuilt on the next frame. A streamed
+        // update changes only the reply in progress, which is live (drawn every frame), so it
+        // leaves the settled entries' rows alone. Bumped after the change, so a frame drawn in
+        // between can't cache the old rows under the new revision.
+        let bump = !matches!(event, AgentEvent::MessageUpdate { .. });
         let at = self.event_time();
         self.chrome.observe(event);
         match event {
@@ -1361,6 +1372,9 @@ impl ChatView {
             }
             _ => {}
         }
+        if bump {
+            self.transcript.bump();
+        }
     }
 
     fn add_usage(&self, usage: &Usage) {
@@ -1396,6 +1410,7 @@ impl ChatView {
                 && !Arc::ptr_eq(old, component)
             {
                 old.set_hint(None);
+                self.transcript.bump();
             }
             component.set_hint(Some(self.thinking_hint()));
             self.last_thinking = Some(Arc::clone(component));
@@ -1650,9 +1665,17 @@ fn collect_headers(
         }
         return component.render(width).len();
     }
-    if let Some(container) = component.as_any().downcast_ref::<Container>() {
+    let children = if let Some(transcript) = component.as_any().downcast_ref::<Transcript>() {
+        Some(transcript.get_children())
+    } else {
+        component
+            .as_any()
+            .downcast_ref::<Container>()
+            .map(Container::get_children)
+    };
+    if let Some(children) = children {
         let mut rows = 0;
-        for child in container.get_children() {
+        for child in children {
             rows += collect_headers(&child, width, base + rows, out);
         }
         return rows;

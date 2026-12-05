@@ -30,7 +30,7 @@ use std::{
     any::Any,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1422,6 +1422,21 @@ impl ToolBlock {
         *self.live_row.lock().unwrap_or_else(|e| e.into_inner()) = Some(row);
     }
 
+    /// Done (completed or failed) with no live row: its rows change only when the view changes
+    /// it ([`Transcript`]'s cache, AMP #6089).
+    fn is_settled(&self) -> bool {
+        let done = self
+            .inner
+            .lock()
+            .map(|i| matches!(i.state, ToolState::Completed | ToolState::Failed))
+            .unwrap_or(false);
+        done && self
+            .live_row
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+
     /// The live row at `width` (with its gutter), if there is one now.
     fn live_rows(&self, width: usize) -> Option<String> {
         let row = self
@@ -1879,6 +1894,178 @@ impl Component for ToolGroup {
     }
 }
 
+/// Whether `entry` draws the same rows until something changes it through the view (AMP #6089):
+/// a finished message, a tool group whose calls are all done and have no live row, a plain
+/// block. Live entries, such as a reply still streaming, a running call's clock, a dispatch's
+/// worker row, or a type this doesn't know, are drawn fresh on every frame.
+fn is_settled(entry: &dyn Component) -> bool {
+    let any = entry.as_any();
+    if any.is::<WrapText>() || any.is::<UserBlock>() {
+        return true;
+    }
+    if let Some(message) = any.downcast_ref::<AssistantBlock>() {
+        return message.finished.load(Ordering::Relaxed);
+    }
+    if let Some(group) = any.downcast_ref::<ToolGroup>() {
+        let calls = group.calls.lock().unwrap_or_else(|e| e.into_inner());
+        return calls.iter().all(|call| call.is_settled());
+    }
+    false
+}
+
+/// A run of the transcript's joined render: settled entries' rows, shared, or one live entry
+/// drawn per frame.
+#[derive(Clone)]
+enum Run {
+    Settled(Arc<[String]>),
+    Live(Arc<dyn Component>),
+}
+
+/// What [`Transcript`]'s cached render was made for, and the runs it made.
+struct Joined {
+    width: usize,
+    theme: u64,
+    density: crate::density::Density,
+    revision: u64,
+    /// Each entry's address and whether it was settled, in order.
+    shape: Vec<(usize, bool)>,
+    runs: Vec<Run>,
+}
+
+/// The transcript (AMP #6089): its entries, stacked like a [`Container`], with their joined
+/// render cached per (width, theme revision, density, transcript revision). A repaint with
+/// nothing changed copies the shared rows of each run of settled entries once instead of asking
+/// every entry for its rows; live entries (see [`is_settled`]) are drawn fresh every time, so a
+/// streaming reply or a running call's clock never freezes.
+///
+/// The revision goes up on every change made through it ([`Self::add_child`], [`Self::clear`],
+/// [`Component::invalidate`]) and on [`Self::bump`], which the view calls for a change it makes
+/// inside an entry that may be settled (a tool result, a thinking hint, a toggled section).
+#[derive(Default)]
+pub struct Transcript {
+    entries: Container,
+    revision: AtomicU64,
+    cache: Mutex<Option<Joined>>,
+    /// How many times the runs were rebuilt (tests).
+    builds: AtomicU64,
+}
+
+impl Transcript {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Something in the transcript changed: the next render rebuilds its runs.
+    pub fn bump(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The transcript revision (goes up on every change).
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn add_child(&self, entry: Arc<dyn Component>) {
+        self.entries.add_child(entry);
+        self.bump();
+    }
+
+    pub fn clear(&self) {
+        self.entries.clear();
+        self.bump();
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = None;
+        }
+    }
+
+    pub fn child_count(&self) -> usize {
+        self.entries.child_count()
+    }
+
+    pub fn get_children(&self) -> Vec<Arc<dyn Component>> {
+        self.entries.get_children()
+    }
+
+    /// The runs for `width`: the cached ones when nothing changed, else rebuilt and cached.
+    fn runs(&self, width: usize) -> Vec<Run> {
+        let entries = self.entries.get_children();
+        let shape: Vec<(usize, bool)> = entries
+            .iter()
+            .map(|e| (Arc::as_ptr(e) as *const () as usize, is_settled(e.as_ref())))
+            .collect();
+        let theme = theme_revision();
+        let density = crate::density::get();
+        let revision = self.revision();
+        if let Ok(cache) = self.cache.lock()
+            && let Some(j) = cache.as_ref()
+            && j.width == width
+            && j.theme == theme
+            && j.density == density
+            && j.revision == revision
+            && j.shape == shape
+        {
+            return j.runs.clone();
+        }
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        let mut runs = Vec::new();
+        let mut settled: Vec<String> = Vec::new();
+        for (entry, &(_, is_settled)) in entries.iter().zip(&shape) {
+            if is_settled {
+                settled.extend(entry.render(width));
+                continue;
+            }
+            if !settled.is_empty() {
+                runs.push(Run::Settled(std::mem::take(&mut settled).into()));
+            }
+            runs.push(Run::Live(Arc::clone(entry)));
+        }
+        if !settled.is_empty() {
+            runs.push(Run::Settled(settled.into()));
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = Some(Joined {
+                width,
+                theme,
+                density,
+                revision,
+                shape,
+                runs: runs.clone(),
+            });
+        }
+        runs
+    }
+}
+
+impl Component for Transcript {
+    fn render(&self, width: usize) -> Vec<String> {
+        let runs = self.runs(width);
+        let mut rows = Vec::with_capacity(
+            runs.iter()
+                .map(|r| match r {
+                    Run::Settled(rows) => rows.len(),
+                    Run::Live(_) => 0,
+                })
+                .sum(),
+        );
+        for run in runs {
+            match run {
+                Run::Settled(settled) => rows.extend_from_slice(&settled),
+                Run::Live(entry) => rows.extend(entry.render(width)),
+            }
+        }
+        rows
+    }
+
+    fn invalidate(&self) {
+        self.entries.invalidate();
+        self.bump();
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1963,6 +2150,133 @@ mod tests {
                 Segment::Prose("a".into()),
                 Segment::Block("~~~\ncode\n```\nmore".into()),
             ]
+        );
+    }
+
+    /// A transcript with a banner, a bubble, a finished reply and a finished call.
+    fn settled_transcript() -> Transcript {
+        let t = Transcript::new();
+        t.add_child(Arc::new(WrapText::new("banner", 1, 1)));
+        t.add_child(Arc::new(UserBlock::new("hello")));
+        let reply = AssistantBlock::new();
+        reply.update_blocks(&[Block::Text("an answer".into())]);
+        reply.finish();
+        t.add_child(Arc::new(reply));
+        let group = ToolGroup::new(Arc::new(ToolDisplay::default()));
+        group.push(finished("get_task", "#1", "ok", 12));
+        t.add_child(Arc::new(group));
+        t
+    }
+
+    /// The same rows a plain container joins.
+    fn joined(t: &Transcript, width: usize) -> Vec<String> {
+        t.get_children()
+            .iter()
+            .flat_map(|c| c.render(width))
+            .collect()
+    }
+
+    #[test]
+    fn transcript_repaint_with_nothing_changed_reuses_the_cached_rows() {
+        let t = settled_transcript();
+        let first = t.render(60);
+        assert_eq!(first, joined(&t, 60));
+        assert_eq!(t.builds.load(Ordering::Relaxed), 1);
+        for _ in 0..5 {
+            assert_eq!(t.render(60), first);
+        }
+        assert_eq!(
+            t.builds.load(Ordering::Relaxed),
+            1,
+            "no rebuild per repaint"
+        );
+        // One run holds every settled entry's rows.
+        let runs = t.runs(60);
+        assert_eq!(runs.len(), 1);
+        assert!(matches!(&runs[0], Run::Settled(rows) if rows.len() == first.len()));
+    }
+
+    #[test]
+    fn transcript_cache_is_rebuilt_for_a_new_width_or_a_change() {
+        let t = settled_transcript();
+        t.render(60);
+        let narrow = t.render(30);
+        assert_eq!(narrow, joined(&t, 30));
+        assert_eq!(t.builds.load(Ordering::Relaxed), 2);
+        let before = t.revision();
+        t.add_child(Arc::new(WrapText::new("a notice", 1, 1)));
+        assert!(t.revision() > before, "adding an entry bumps the revision");
+        let rows = t.render(30);
+        assert!(plain_rows(&rows).iter().any(|r| r.contains("a notice")));
+        assert_eq!(t.builds.load(Ordering::Relaxed), 3);
+        let before = t.revision();
+        t.invalidate();
+        assert!(t.revision() > before, "invalidate bumps the revision");
+        t.clear();
+        assert!(t.render(30).is_empty());
+    }
+
+    #[test]
+    fn transcript_draws_a_streaming_reply_fresh_on_every_frame() {
+        let t = settled_transcript();
+        let reply = Arc::new(AssistantBlock::new());
+        reply.update_blocks(&[Block::Text("first words".into())]);
+        t.add_child(reply.clone());
+        let rows = plain_rows(&t.render(60));
+        assert!(rows.iter().any(|r| r.contains("first words")));
+        let builds = t.builds.load(Ordering::Relaxed);
+        // A streamed update with no bump: the settled rows stay cached, the reply is redrawn.
+        reply.update_blocks(&[Block::Text("first words and more".into())]);
+        let rows = plain_rows(&t.render(60));
+        assert!(
+            rows.iter().any(|r| r.contains("first words and more")),
+            "{rows:#?}"
+        );
+        assert_eq!(
+            t.builds.load(Ordering::Relaxed),
+            builds,
+            "the settled runs are reused"
+        );
+        assert!(matches!(t.runs(60).last(), Some(Run::Live(_))));
+        // Finished, it settles into the cache.
+        reply.finish();
+        t.bump();
+        let rows = t.render(60);
+        assert_eq!(rows, joined(&t, 60));
+        assert!(t.runs(60).iter().all(|r| matches!(r, Run::Settled(_))));
+    }
+
+    #[test]
+    fn transcript_keeps_running_and_live_row_calls_live() {
+        let t = settled_transcript();
+        let group = Arc::new(ToolGroup::new(Arc::new(ToolDisplay::default())));
+        let running = Arc::new(ToolBlock::new("list_tasks", ""));
+        running.set_running();
+        group.push(running.clone());
+        t.add_child(group.clone());
+        assert!(matches!(t.runs(60).last(), Some(Run::Live(_))));
+        // Its result settles it: the shape changes, so the cache is rebuilt even with no bump.
+        running.set_result("3 tickets", "{}", false);
+        assert!(t.runs(60).iter().all(|r| matches!(r, Run::Settled(_))));
+        assert_eq!(t.render(60), joined(&t, 60));
+        // A dispatch's worker row is drawn every frame.
+        let worker = Arc::new(ToolBlock::new("dispatch_task", "#2"));
+        worker.set_result("dispatched", "{}", false);
+        let row = Arc::new(Mutex::new("worker: starting".to_owned()));
+        let source = Arc::clone(&row);
+        worker.set_live_row(Arc::new(move |_| source.lock().ok().map(|r| r.clone())));
+        group.push(worker);
+        t.bump();
+        assert!(
+            plain_rows(&t.render(60))
+                .iter()
+                .any(|r| r.contains("worker: starting"))
+        );
+        *row.lock().unwrap() = "worker: done".to_owned();
+        assert!(
+            plain_rows(&t.render(60))
+                .iter()
+                .any(|r| r.contains("worker: done"))
         );
     }
 
