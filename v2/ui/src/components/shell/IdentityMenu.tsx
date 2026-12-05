@@ -38,10 +38,15 @@ export function IdentityMenu({
   // Collapsed, the 72px rail (overflow-x-hidden) would crush and clip the
   // menu, so it is portaled to <body> and fixed above the account button,
   // starting at the rail's left edge (#6171). Expanded, it stays in place.
+  // railPos is only meaningful while open and collapsed, so it is read
+  // through placedPos rather than reset in the effect (a sync setState in an
+  // effect trips react-hooks/set-state-in-effect). On reopen the layout
+  // effect re-measures before paint, so a stale value is never shown.
   const [railPos, setRailPos] = useState<CSSProperties | null>(null)
+  const placedPos = open && collapsed ? railPos : null
 
   useLayoutEffect(() => {
-    if (!open || !collapsed) { setRailPos(null); return }
+    if (!open || !collapsed) return
     const place = () => {
       const r = button.current?.getBoundingClientRect()
       if (!r) return
@@ -79,11 +84,11 @@ export function IdentityMenu({
   // It waits for railPos: until placed, the menu is visibility:hidden and
   // cannot take focus.
   useEffect(() => {
-    if (!open || !collapsed || !railPos || focusedIn.current) return
+    if (!placedPos || focusedIn.current) return
     focusedIn.current = true
     const first = menu.current?.querySelector<HTMLElement>(FOCUSABLE)
     ;(first ?? menu.current)?.focus()
-  }, [open, collapsed, railPos])
+  }, [placedPos])
   useEffect(() => {
     if (open || !focusedIn.current) return
     focusedIn.current = false
@@ -107,7 +112,7 @@ export function IdentityMenu({
   const menuEl = open && (
     <div ref={menu} id={menuId} role="group" aria-label="Your account"
       tabIndex={collapsed ? -1 : undefined} onKeyDown={trapTab}
-      style={collapsed ? (railPos ?? { visibility: 'hidden' }) : undefined}
+      style={collapsed ? (placedPos ?? { visibility: 'hidden' }) : undefined}
       className={collapsed
         ? 'fixed w-56 z-50 outline-none bg-surface border border-line shadow-lg py-1'
         : 'absolute bottom-full left-2 right-2 mb-1 z-50 bg-surface border border-line shadow-lg py-1'}>
