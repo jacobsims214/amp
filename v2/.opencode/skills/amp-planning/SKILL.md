@@ -95,6 +95,22 @@ A correctly sized task:
 - One layer = one task (model, repo, HTTP handler, and frontend component are four tasks)
 - One component = one task (`CrudModal` component is separate from wiring it into `Board.tsx`)
 
+### Time-box every ticket — hard rule
+
+**A ticket must be finishable in one short worker session: roughly under 30 minutes.** If you
+can't see a worker reading the ticket, making the change, running its focused check, and
+committing inside that window, split it before dispatch. A worker that runs long loses context,
+stalls on a slow command, or gets returned by AMP's timeout — and the work in it is invisible
+until it finishes.
+
+- **Long-running steps are their own tickets — never bundled into an implementation ticket.** A
+  full test-suite run (`cargo test --workspace`, `make check`, `go test ./...`, the whole e2e
+  suite), a full build, CI watching, or a docker/kube/compose environment bring-up each get a
+  dedicated ticket that depends on the implementation tickets. Implementation tickets run only
+  the focused check for what they changed (one package's tests, one crate's `cargo check`).
+- **"Build the whole feature" is a story, not a ticket.** If the outcome is a feature, a screen,
+  an endpoint set, or a subsystem, create a story and break it into tickets per layer and file.
+
 ### Description size limit — hard rule
 
 **Worker descriptions must fit in ~20 lines.** Small models have limited context.
