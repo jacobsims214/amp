@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { ChevronUp, KeyRound, LogIn, LogOut } from 'lucide-react'
@@ -15,6 +15,8 @@ import { Avatar } from '../ui/Avatar'
 function signInHref(): string {
   return `/oauth2/start?rd=${encodeURIComponent(window.location.pathname + window.location.search)}`
 }
+
+const FOCUSABLE = 'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 export function IdentityMenu({
   me,
@@ -32,6 +34,7 @@ export function IdentityMenu({
   const button = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
   const menuId = useId()
+  const focusedIn = useRef(false) // collapsed: focus was moved into the menu (#6172)
   // Collapsed, the 72px rail (overflow-x-hidden) would crush and clip the
   // menu, so it is portaled to <body> and fixed above the account button,
   // starting at the rail's left edge (#6171). Expanded, it stays in place.
@@ -54,13 +57,48 @@ export function IdentityMenu({
     if (!open) return
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node
-      if (!root.current?.contains(t) && !menu.current?.contains(t)) setOpen(false)
+      if (root.current?.contains(t) || menu.current?.contains(t)) return
+      // Collapsed, focus goes back to the button on close (#6172). A click on
+      // something focusable keeps focus there; a click on blank page would
+      // blur to <body> after we close, so that default is cancelled.
+      if (collapsed && focusedIn.current) {
+        if ((t as Element).closest?.(`${FOCUSABLE}, input, select, textarea, [contenteditable="true"]`)) focusedIn.current = false
+        else e.preventDefault()
+      }
+      setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey)
     return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey) }
+  }, [open, collapsed])
+
+  // Collapsed, the portalled menu sits at the end of <body>, far from the
+  // button in tab order, so keyboard focus is moved into it on open, kept
+  // there while it is open, and handed back to the button on close (#6172).
+  // It waits for railPos: until placed, the menu is visibility:hidden and
+  // cannot take focus.
+  useEffect(() => {
+    if (!open || !collapsed || !railPos || focusedIn.current) return
+    focusedIn.current = true
+    const first = menu.current?.querySelector<HTMLElement>(FOCUSABLE)
+    ;(first ?? menu.current)?.focus()
+  }, [open, collapsed, railPos])
+  useEffect(() => {
+    if (open || !focusedIn.current) return
+    focusedIn.current = false
+    button.current?.focus()
   }, [open])
+
+  const trapTab = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!collapsed || e.key !== 'Tab' || !menu.current) return
+    const items = Array.from(menu.current.querySelectorAll<HTMLElement>(FOCUSABLE))
+    if (items.length === 0) { e.preventDefault(); return }
+    const first = items[0], last = items[items.length - 1]
+    const at = document.activeElement
+    if (e.shiftKey && (at === first || at === menu.current)) { e.preventDefault(); last.focus() }
+    else if (!e.shiftKey && (at === last || at === menu.current)) { e.preventDefault(); first.focus() }
+  }
 
   const local = !!me.local_dev
   const signedIn = me.user_id != null
@@ -68,9 +106,10 @@ export function IdentityMenu({
 
   const menuEl = open && (
     <div ref={menu} id={menuId} role="group" aria-label="Your account"
+      tabIndex={collapsed ? -1 : undefined} onKeyDown={trapTab}
       style={collapsed ? (railPos ?? { visibility: 'hidden' }) : undefined}
       className={collapsed
-        ? 'fixed w-56 z-50 bg-surface border border-line shadow-lg py-1'
+        ? 'fixed w-56 z-50 outline-none bg-surface border border-line shadow-lg py-1'
         : 'absolute bottom-full left-2 right-2 mb-1 z-50 bg-surface border border-line shadow-lg py-1'}>
       <div className="px-3 py-2 grid gap-0.5 border-b border-line">
         <span className="text-[13px] font-semibold text-ink truncate">{me.name || me.email}</span>
