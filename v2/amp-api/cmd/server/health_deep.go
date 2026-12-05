@@ -9,26 +9,26 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simstech/amp-api/internal/actor"
 )
 
 // deepHealthPath is the deep liveness probe (AMP #6150). Unlike /health,
 // which only proves the process serves HTTP, it fails when a project actor
 // is wedged, so a liveness probe can restart a replica that is up but no
-// longer doing work. It also reports database pool exhaustion in the body,
+// longer doing work. Wedged means one message has been in progress longer
+// than actor.WedgeAfter (AMP #6177); a slow ping alone never fails it, since
+// under DB slowness or heavy traffic every actor on every replica answers
+// late together and restarting them all fixes nothing. It also reports database pool exhaustion in the body,
 // but that never fails the probe (AMP #6174): pool pressure comes from the
 // shared database and hits every replica at once, and restarting them all
 // together cannot fix it.
 const deepHealthPath = "/health/deep"
 
 // deepPingTimeout is how long each loaded project actor gets to answer the
-// probe's ping. Short: the probe runs every few seconds, and a healthy actor
-// answers a ping as soon as it reaches the front of its mailbox.
+// probe's ping. A late answer only lists the actor in slow_actors: a ping
+// queues behind every message already in the mailbox, and one message may
+// legitimately run for a minute or more (see actor.WedgeAfter).
 const deepPingTimeout = time.Second
-
-// deepMissLimit is how many probes in a row a project actor may miss before
-// the replica reports itself unhealthy. One miss can be a long but legitimate
-// message ahead of the ping; two in a row means the actor is stuck.
-const deepMissLimit = 2
 
 // poolSnapshot is the subset of pgxpool.Stat the probe reports.
 type poolSnapshot struct {
@@ -51,24 +51,33 @@ func snapshotPool(s *pgxpool.Stat) poolSnapshot {
 	}
 }
 
-// deepHealth serves /health/deep. It keeps state between probes: how many
-// probes in a row each project actor has missed, and the pool counters from
-// the previous probe (exhaustion is judged on what changed since then).
+// deepHealth serves /health/deep. It keeps the pool counters from the
+// previous probe between probes (exhaustion is judged on what changed since
+// then).
 type deepHealth struct {
 	// pingLoaded pings the project actors running here (never spawning
 	// one) and returns each one's error, nil when it answered in time.
 	pingLoaded func(timeout time.Duration) map[int]error
+	// busyLoaded returns, per project actor running here that is handling
+	// a message, how long that message has been in progress.
+	busyLoaded func() map[int]time.Duration
 	// poolStat returns the database pool's counters; nil skips the check.
-	poolStat func() poolSnapshot
-	timeout  time.Duration
+	poolStat   func() poolSnapshot
+	timeout    time.Duration
+	wedgeAfter time.Duration
 
-	mu       sync.Mutex // one probe at a time: they share misses and prev
-	misses   map[int]int
+	mu       sync.Mutex // one probe at a time: they share prevPool
 	prevPool *poolSnapshot
 }
 
-func newDeepHealth(pingLoaded func(time.Duration) map[int]error, poolStat func() poolSnapshot) *deepHealth {
-	return &deepHealth{pingLoaded: pingLoaded, poolStat: poolStat, timeout: deepPingTimeout, misses: map[int]int{}}
+func newDeepHealth(pingLoaded func(time.Duration) map[int]error, busyLoaded func() map[int]time.Duration, poolStat func() poolSnapshot) *deepHealth {
+	return &deepHealth{
+		pingLoaded: pingLoaded,
+		busyLoaded: busyLoaded,
+		poolStat:   poolStat,
+		timeout:    deepPingTimeout,
+		wedgeAfter: actor.WedgeAfter,
+	}
 }
 
 type deepHealthBody struct {
@@ -98,25 +107,23 @@ func (d *deepHealth) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 func (d *deepHealth) check() deepHealthBody {
 	body := deepHealthBody{Status: "ok"}
 
+	// Wedged: one message in progress past wedgeAfter. Read before pinging,
+	// so the ping's wait doesn't age the stamps.
+	wedged := map[int]bool{}
+	if d.busyLoaded != nil {
+		for id, age := range d.busyLoaded() {
+			if age > d.wedgeAfter {
+				wedged[id] = true
+				body.WedgedActors = append(body.WedgedActors, id)
+			}
+		}
+	}
+	// Slow: didn't answer the ping in time. Reported, never failing.
 	results := d.pingLoaded(d.timeout)
 	body.ActorsLoaded = len(results)
 	for id, err := range results {
-		if err == nil {
-			delete(d.misses, id)
-			continue
-		}
-		d.misses[id]++
-		if d.misses[id] >= deepMissLimit {
-			body.WedgedActors = append(body.WedgedActors, id)
-		} else {
+		if err != nil && !wedged[id] {
 			body.SlowActors = append(body.SlowActors, id)
-		}
-	}
-	// A project no longer loaded (stopped, passivated, handed over) starts
-	// from zero if it comes back.
-	for id := range d.misses {
-		if _, ok := results[id]; !ok {
-			delete(d.misses, id)
 		}
 	}
 	sort.Ints(body.WedgedActors)

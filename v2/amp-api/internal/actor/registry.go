@@ -43,6 +43,12 @@ type Registry struct {
 	used map[int]*atomic.Int64
 	now  func() time.Time // the clock; tests move it
 
+	// busy is, per project actor running here, when the message it is
+	// handling started (UnixNano), or 0 while it is idle. busyMiddleware
+	// writes it from the actor's goroutine; BusyLoaded reads it for
+	// /health/deep (AMP #6177).
+	busy map[int]*atomic.Int64
+
 	touchWait time.Duration                   // Touch's deadline; 0 means TouchTimeout (tests shorten it)
 	newActor  func(projectID int) actor.Actor // nil: NewProjectActor (tests swap it)
 }
@@ -66,6 +72,7 @@ func NewRegistry(system *actor.ActorSystem, repo *repository.Repo, h *hub.Hub) *
 		routers: make(map[int]*actor.PID),
 		owners:  make(map[int]string),
 		used:    make(map[int]*atomic.Int64),
+		busy:    make(map[int]*atomic.Int64),
 		now:     time.Now,
 	}
 }
@@ -122,6 +129,7 @@ func (r *Registry) PassivateIdle(idle time.Duration) int {
 		}
 		delete(r.owners, id)
 		delete(r.used, id)
+		delete(r.busy, id)
 		ids = append(ids, id)
 	}
 	r.mu.Unlock()
@@ -197,12 +205,17 @@ func (r *Registry) Get(projectID int) (*actor.PID, error) {
 
 // spawnLocked starts a project's actor; r.mu must be held.
 func (r *Registry) spawnLocked(projectID int) (*actor.PID, error) {
-	props := actorProps(func() actor.Actor {
+	// The project actor also records when its current message started, so
+	// /health/deep can tell a wedged actor from a busy one (AMP #6177).
+	// Each spawn gets its own stamp: an old actor still stopping can't
+	// clear or set the new one's.
+	busy := new(atomic.Int64)
+	props := actor.PropsFromProducer(func() actor.Actor {
 		if r.newActor != nil {
 			return r.newActor(projectID)
 		}
 		return NewProjectActor(projectID, r.repo, r.hub)
-	})
+	}, actor.WithReceiverMiddleware(busyMiddleware(busy, r.now), RecoverMiddleware(nil)))
 
 	// Every spawn gets a fresh name: a project whose actor was stopped
 	// (passivated, or its replica lost and regained it) may be started again
@@ -215,6 +228,7 @@ func (r *Registry) spawnLocked(projectID int) (*actor.PID, error) {
 	}
 
 	r.actors[projectID] = pid
+	r.busy[projectID] = busy
 	r.stampLocked(projectID)
 	return pid, nil
 }

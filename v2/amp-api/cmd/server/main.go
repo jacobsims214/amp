@@ -481,11 +481,12 @@ func main() {
 			fmt.Fprint(w, `{"status":"ok"}`)
 		}
 	})
-	// Deep liveness (#6150): 503 when a loaded project actor misses two
-	// pings in a row. Database pool exhaustion is reported in the body but
-	// never fails it (#6174). Only pings actors already running here; never
+	// Deep liveness (#6150): 503 when a loaded project actor has been on
+	// one message longer than actor.WedgeAfter (#6177); slow pings are only
+	// reported. Database pool exhaustion is reported in the body but never
+	// fails it (#6174). Only looks at actors already running here; never
 	// spawns or wakes one.
-	mux.Handle(deepHealthPath, newDeepHealth(registry.PingLoaded, func() poolSnapshot {
+	mux.Handle(deepHealthPath, newDeepHealth(registry.PingLoaded, registry.BusyLoaded, func() poolSnapshot {
 		return snapshotPool(repo.PoolStat())
 	}))
 

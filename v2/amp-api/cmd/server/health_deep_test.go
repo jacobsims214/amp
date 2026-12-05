@@ -23,33 +23,65 @@ func probe(t *testing.T, h http.Handler) (int, deepHealthBody) {
 	return rec.Code, body
 }
 
-// A project actor that misses one ping is only slow; missing two probes in
-// a row makes the replica unhealthy (503); answering again clears it.
+// A project actor busy on one message for 30s (below WedgeAfter) misses
+// every ping, but is only slow: /health/deep stays 200 across repeated
+// probes, so a DB slowdown can't restart every replica together (AMP #6177).
+func TestDeepHealthBusyActorStaysHealthy(t *testing.T) {
+	ping := func(time.Duration) map[int]error {
+		return map[int]error{1: nil, 7: fmt.Errorf("ping project 7: %w", actor.ErrNoReply)}
+	}
+	busy := func() map[int]time.Duration { return map[int]time.Duration{7: 30 * time.Second} }
+	h := newDeepHealth(ping, busy, nil)
+
+	for i := range 5 {
+		code, body := probe(t, h)
+		if code != http.StatusOK || body.Status != "ok" || len(body.WedgedActors) != 0 ||
+			len(body.SlowActors) != 1 || body.SlowActors[0] != 7 {
+			t.Fatalf("probe %d: %d %+v, want 200 with project 7 slow only", i+1, code, body)
+		}
+	}
+}
+
+// A project actor stuck on one message past WedgeAfter makes the replica
+// unhealthy (503) and is listed in wedged_actors (not slow_actors); once the
+// message finishes it is healthy again.
 func TestDeepHealthWedgedActor(t *testing.T) {
-	wedged := true
+	stuck := true
 	ping := func(time.Duration) map[int]error {
 		res := map[int]error{1: nil, 7: nil}
-		if wedged {
-			res[7] = fmt.Errorf("touch project 7: %w", actor.ErrNoReply)
+		if stuck {
+			res[7] = fmt.Errorf("ping project 7: %w", actor.ErrNoReply)
 		}
 		return res
 	}
-	h := newDeepHealth(ping, nil)
+	busy := func() map[int]time.Duration {
+		if stuck {
+			return map[int]time.Duration{7: actor.WedgeAfter + time.Second}
+		}
+		return nil
+	}
+	h := newDeepHealth(ping, busy, nil)
 
 	code, body := probe(t, h)
-	if code != http.StatusOK || body.Status != "ok" || len(body.SlowActors) != 1 || body.SlowActors[0] != 7 {
-		t.Fatalf("first miss: %d %+v, want 200 with project 7 slow", code, body)
+	if code != http.StatusServiceUnavailable || body.Status != "unhealthy" ||
+		len(body.WedgedActors) != 1 || body.WedgedActors[0] != 7 || len(body.SlowActors) != 0 {
+		t.Fatalf("stuck past WedgeAfter: %d %+v, want 503 with project 7 wedged", code, body)
 	}
-	code, body = probe(t, h)
-	if code != http.StatusServiceUnavailable || body.Status != "unhealthy" || len(body.WedgedActors) != 1 || body.WedgedActors[0] != 7 {
-		t.Fatalf("second miss: %d %+v, want 503 with project 7 wedged", code, body)
-	}
-	wedged = false
+	stuck = false
 	if code, body = probe(t, h); code != http.StatusOK || len(body.WedgedActors) != 0 {
 		t.Fatalf("after recovery: %d %+v, want 200", code, body)
 	}
 	if body.ActorsLoaded != 2 || body.Goroutines <= 0 {
 		t.Errorf("body = %+v, want 2 actors loaded and a goroutine count", body)
+	}
+}
+
+// The threshold sits well above the worst bounded handler chain (a load,
+// child waits of up to ~35s after #6175, and a write).
+func TestDeepHealthWedgeAfterAboveBoundedHandlers(t *testing.T) {
+	chain := 2*actor.RepoCallTimeout + 35*time.Second
+	if actor.WedgeAfter < 3*chain {
+		t.Errorf("WedgeAfter = %s, want at least 3x the bounded chain (%s)", actor.WedgeAfter, 3*chain)
 	}
 }
 
@@ -60,7 +92,7 @@ func TestDeepHealthWithRealRegistry(t *testing.T) {
 	sys := protoactor.NewActorSystem()
 	defer sys.Shutdown()
 	reg := actor.NewRegistry(sys, nil, nil)
-	h := newDeepHealth(reg.PingLoaded, nil)
+	h := newDeepHealth(reg.PingLoaded, reg.BusyLoaded, nil)
 	h.timeout = 20 * time.Millisecond
 
 	if code, body := probe(t, h); code != http.StatusOK || body.ActorsLoaded != 0 {
@@ -71,7 +103,7 @@ func TestDeepHealthWithRealRegistry(t *testing.T) {
 func TestDeepHealthPoolExhaustion(t *testing.T) {
 	ping := func(time.Duration) map[int]error { return nil }
 	cur := poolSnapshot{MaxConns: 4, TotalConns: 4, AcquiredConns: 4, EmptyAcquireCount: 10}
-	h := newDeepHealth(ping, func() poolSnapshot { return cur })
+	h := newDeepHealth(ping, nil, func() poolSnapshot { return cur })
 
 	// First probe has no baseline: full but not judged exhausted.
 	if code, body := probe(t, h); code != http.StatusOK || body.Pool == nil || body.Pool.AcquiredConns != 4 {
@@ -98,7 +130,7 @@ func TestDeepHealthPoolExhaustion(t *testing.T) {
 // /health/deep, like /health and /ready, is reachable without a token.
 func TestDeepHealthBypassesAuth(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.Handle(deepHealthPath, newDeepHealth(func(time.Duration) map[int]error { return nil }, nil))
+	mux.Handle(deepHealthPath, newDeepHealth(func(time.Duration) map[int]error { return nil }, nil, nil))
 	h := authExceptHealth(nil, mux)
 	if code, _ := probe(t, h); code != http.StatusOK {
 		t.Fatalf("unauthenticated /health/deep = %d, want 200", code)
