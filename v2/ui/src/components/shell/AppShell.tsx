@@ -93,7 +93,7 @@ function NavItem({ to, label, icon, badge, end = false, title, className, childr
           aria-label={title || label}
         >
           {title || label}
-          {badge ? <span className="ml-1.5 amp-num text-[11px] text-white/80">{badge}</span> : null}
+          {badge ? <span className="ml-1.5 amp-num text-[11px] text-bg/80">{badge}</span> : null}
           <Tooltip.Arrow className="fill-ink" width={10} height={5} />
         </Tooltip.Content>
       </Tooltip.Portal>
