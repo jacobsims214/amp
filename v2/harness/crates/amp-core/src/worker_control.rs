@@ -1315,9 +1315,11 @@ pub trait WorkerOutputSource: Send + Sync {
 
 impl WorkerOutputSource for Supervisor {
     fn worker_feed(&self, task_id: i64) -> Option<(Arc<WorkerFeed>, bool)> {
-        let feed = self.feed(task_id)?;
-        let live = self.session(task_id).is_some_and(|s| s.is_live());
-        Some((feed, live))
+        // A finished worker whose in-memory feed was evicted (AMP #6181) is read back from its
+        // session file; with that file gone too it reads as finished with nothing left to show.
+        let session = self.session(task_id)?;
+        let feed = self.feed_or_replay(task_id).unwrap_or_else(WorkerFeed::new);
+        Some((feed, session.is_live()))
     }
 }
 
@@ -1501,9 +1503,16 @@ pub fn worker_output(source: &dyn WorkerOutputSource, task_id: i64, tail: usize)
     };
     let (events, _) = feed.tail(tail.saturating_mul(WORKER_OUTPUT_READ_FACTOR));
     let entries = render_tail(&events, tail);
-    let note = entries
-        .is_empty()
-        .then(|| format!("the worker on #{task_id} has no output yet."));
+    let note = entries.is_empty().then(|| {
+        if live {
+            format!("the worker on #{task_id} has no output yet.")
+        } else {
+            format!(
+                "the worker on #{task_id} has finished and none of its output is left to show \
+                 (its session file is gone)."
+            )
+        }
+    });
     WorkerOutput {
         task_id,
         status: if live {
