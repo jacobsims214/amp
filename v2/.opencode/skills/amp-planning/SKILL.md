@@ -260,6 +260,42 @@ Test:   #35 e2e: UI flows on local compose        ← blocked by #34  (same test
   Tell the worker to label what it starts with `amp.ticket=<id>` so the proof is a filter, not a
   guess. A test ticket that leaves its env running is not done, even if every test passed.
 
+### Git flow: one integration branch per workstream per repo (the default)
+
+Every workstream (an epic, or a story run as its own stream) gets an **integration branch in
+each repo it touches**. This is the default, not opt-in. Plan without one only when the user
+says to (for example, a single one-line fix they want as its own PR).
+
+- **Name it and record it.** Pick one name (e.g. `dev/<epic-slug>` or
+  `dev/session-<date>`), cut it from the latest default branch in every repo the workstream
+  touches, and set `integration_branch: "<branch>"` metadata on the epic. Write the branch,
+  the repos and the rules to a KB decision doc that every ticket references.
+- **Agents land their own work on it.** Each ticket works on its own branch (e.g. `amp-<id>`, in
+  a worktree), rebases onto the latest integration branch, and pushes fast-forward into it: no
+  PR needed for a non-default branch. It completes with `branch`, `commit`,
+  `base_branch=<integration branch>`, `pushed=true`, `merged=true`. Workers never push to the
+  default branch, never open a PR to it, and never force-push the integration branch.
+- **Exactly one PR per repo to the default branch.** The last agent ticket of the workstream
+  in each repo opens the PR from that repo's integration branch to the default branch (detect
+  the default branch; never rely on `gh`'s default base). It `depends_on` every build, review,
+  fix and test ticket that lands in that repo. No other ticket opens a PR to the default branch.
+- **A human review/merge ticket follows each of those PRs.** Plan a human ticket
+  (`human_reason: approval`, owned by the user) per final PR: "Review and merge PR <repo>:
+  <integration branch> → <default>". Anything that must run after the merge (a deploy, a
+  cleanup) `depends_on` it. This is the one place a merge is a human ticket (see "People in the
+  loop" below).
+- **Multiple repos.** Each repo gets its own integration branch (same name in each, so the
+  metadata stays one value), its own final PR ticket and its own human merge ticket. Say the repo
+  in every ticket's description and in the "Files touched" paths. When one repo's change needs
+  another's first (an API before the client that calls it), wire the final PR tickets and the
+  human merge tickets with `depends_on` in that order and say the merge order in the human
+  tickets' briefs.
+
+```
+Repo api:  #40 build → #41 build → #42 review → #43 test → #44 PR dev/x → main → #45 human: merge api PR
+Repo web:  #50 build → #51 review → #52 test → #53 PR dev/x → main (depends_on #45) → #54 human: merge web PR
+```
+
 ### Plan the whole graph up front — not in installments
 
 Before you dispatch anything, plan every ticket needed to reach the outcome the person asked
@@ -319,14 +355,19 @@ recorded once, by whichever comes first: the GitHub webhook, CI calling `amp_rep
 the owner clicking **Mark merged** in the project's My work tab. So wire the next agent work
 straight to the agent ticket that opens the PR; never plan a "review and merge" ticket between
 them. (A project can turn this off with `require_merge`; then dependents start on completion.)
+**The one exception:** the final PR from a workstream's integration branch to the default branch
+is followed by a human review/merge ticket (see "Git flow" above). It is the user's review of the
+whole workstream, not a per-ticket merge.
 
 Two plan shapes need the next ticket before the merge to main. Mark them with metadata (inherited
 project → epic → story → ticket; it never needs re-approval):
-- **Integration branch:** the epic's or story's tickets merge into a shared branch, and one PR
-  takes it to main. Set `integration_branch: "<branch>"` on the epic or story, and tell its
-  workers to report `branch=<it>` (merged in) or `base_branch=<it>` (a PR into it). Each ticket
-  then releases the next on completion and stays unmerged until the integration branch merges.
-  The ticket that opens the integration PR to main still gates whatever comes after it.
+- **Integration branch (the default shape):** the workstream's tickets merge into a shared
+  branch per repo, and one PR per repo takes it to the default branch. Set
+  `integration_branch: "<branch>"` on the epic, and tell its workers to report
+  `base_branch=<it>` with `merged=true` (pushed into it) or `base_branch=<it>` alone (a PR into
+  it). Each ticket then releases the next on completion and stays unmerged until the
+  integration branch merges. The ticket that opens the integration PR to the default branch still
+  gates whatever comes after it, and the human merge ticket follows it.
 - **Review of an open PR:** give the review ticket `waits_for_merge: false`. It starts once the
   PR's ticket is done; the PR's other dependents still wait for the merge.
 
@@ -345,7 +386,8 @@ project → epic → story → ticket; it never needs re-approval):
 - **A question that comes up mid-work.** A worker blocks its own ticket with the question
   (`amp_block_task`), and you answer it. Human tickets are steps you can see at plan time.
 - **Merging a PR.** A done ticket with a PR shows Merge needed, and its dependents wait on the
-  merge (above). Its owner records it, or the webhook or CI does.
+  merge (above). Its owner records it, or the webhook or CI does. Except the final
+  integration-branch PR to the default branch: that one gets a human `approval` ticket.
 - **Approving a mockup.** That's the design ticket's artifact review.
 - **Approving the plan.** Each person approves their own tickets in AMP's web UI (the project's
   My work tab, "Approve"); a lead may approve on someone's behalf. It isn't a ticket, and no agent
