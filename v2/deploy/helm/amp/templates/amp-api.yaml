@@ -274,10 +274,16 @@ spec:
             httpGet: { path: /ready, port: rest }
             initialDelaySeconds: 5
             periodSeconds: 5
+          # Deep liveness (AMP #6150/#6152): /health/deep answers 503 only after
+          # two consecutive missed checks (1s per-actor deadline), and kubelet
+          # needs 3 failed probes 20s apart on top, so a restart takes about a
+          # minute of a truly wedged process, never one slow probe.
           livenessProbe:
-            httpGet: { path: /health, port: rest }
+            httpGet: { path: /health/deep, port: rest }
             initialDelaySeconds: 10
-            periodSeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
           volumeMounts:
             {{- if $receiptsLocal }}
             - name: receipts
