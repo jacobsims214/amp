@@ -57,9 +57,10 @@ files:
             - '  amp_manage_team_members: deny'
             - '  amp_manage_teams: deny'
             - '  amp_audit_log: deny'
-        # #4255: the manager's self-management (#4252/#4253) and worker-control (#4233/#4240) tools.
+        # #4255: the manager's self-management (#4252/#4253) and worker-control (#4233/#4240, steer/
+        # peek #6120) tools.
         # The manager has no catch-all deny, so these allows only document intent; every worker
-        # role below denies the same six (policy.rs refuses worker control to children anyway, and
+        # role below denies the same eight (policy.rs refuses worker control to children anyway, and
         # workers never get the manager's extra tools: defence in depth).
         - after: '  amp_audit_log: deny'
           lines:
@@ -69,6 +70,8 @@ files:
             - '  amp_stop_worker: allow'
             - '  amp_restart_worker: allow'
             - '  amp_resume_worker: allow'
+            - '  amp_steer_worker: allow'
+            - '  amp_worker_output: allow'
     body:
       - paragraph: "Your working set is: the full `amp_*` MCP tool surface"
         with: |
@@ -253,6 +256,8 @@ files:
             - '  amp_stop_worker: deny'
             - '  amp_restart_worker: deny'
             - '  amp_resume_worker: deny'
+            - '  amp_steer_worker: deny'
+            - '  amp_worker_output: deny'
     body:
       - find: "- **opencode**: the AMP plugin's `amp_publish_artifact_file(path, task_id, title)` tool.\n"
         replace: ""
@@ -559,7 +564,7 @@ harness_skills:
 
       ## If these tools are missing or denied
 
-      The built-in manager has all six because its `permission:` block allows each one by name.
+      The built-in manager has all eight because its `permission:` block allows each one by name.
       Permission rules are read last match wins, and `ask` counts as deny (nobody can answer a
       permission prompt). So a customised manager role (an `amp-manager.md` under
       `~/.config/amp-harness/agents/` or `.amp/harness/agents/`) with a catch-all such as `"*": deny`
@@ -574,6 +579,8 @@ harness_skills:
         amp_stop_worker: allow
         amp_restart_worker: allow
         amp_resume_worker: allow
+        amp_steer_worker: allow
+        amp_worker_output: allow
       ```
 
 global:
