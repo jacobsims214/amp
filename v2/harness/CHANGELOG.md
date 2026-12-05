@@ -5,7 +5,7 @@ from AMP's server images, and follows [Semantic Versioning](https://semver.org/)
 tagged `harness-vX.Y.Z`. The versioning and compatibility policy is D14 in the AMP project 2 KB,
 `decisions/amp-harness-architecture.md`. How to cut a release: [RELEASING.md](RELEASING.md).
 
-## [0.5.0] - unreleased
+## [0.5.0] - 2026-12-05
 
 Long sessions stay fast and quiet: the chat no longer fills with remote-control reconnect lines,
 the transcript repaints from a cache and memory stays bounded. The manager's wake cap is
