@@ -209,6 +209,13 @@ pub struct ChatView {
     /// The hit-test rects of the last layout pass (AMP #6108): mouse events at the same screen
     /// size reuse them instead of laying the whole screen out again.
     hits: Mutex<Option<HitRects>>,
+    /// Every box whose height moves the transcript or the Message box (AMP #6180): the root's
+    /// rows other than the Conversation box's middle, measured at the screen's width, and the
+    /// lines above the transcript inside the box, measured at the transcript's width.
+    /// [`Self::dock_shape`] renders them (never the transcript) to tell whether the last
+    /// layout's rects still hold.
+    dock: Vec<Arc<dyn Component>>,
+    above_transcript: Vec<Arc<dyn Component>>,
     /// Full layout passes so far (AMP #6108): how the tests prove a drag lays nothing out.
     layouts: AtomicUsize,
 }
@@ -218,6 +225,9 @@ pub struct ChatView {
 struct HitRects {
     /// The `(width, height)` the screen was laid out at: any other size lays out again.
     size: (usize, usize),
+    /// The heights of the boxes around the transcript then ([`ChatView::dock_shape`]): any
+    /// other heights (the editor grew, a menu or status line opened) lay out again (AMP #6180).
+    shape: u64,
     /// The transcript's scroll view.
     scroll: Option<rpi_tui::LayoutRect>,
     /// The Message box.
@@ -361,9 +371,12 @@ impl ChatView {
         };
         let no_titles: TitlesFn = Arc::new(|_| Titles::default());
         let drawn = Arc::new(AtomicBool::new(true));
+        let header_pad: Arc<dyn Component> = Arc::new(Pad(header.clone()));
+        let session_pad: Arc<dyn Component> = Arc::new(Pad(session_slot.clone()));
+        let above_transcript = vec![header_pad.clone(), session_pad.clone()];
         let inside = VStack::from_children(vec![
-            StackChild::Entry(StackEntry::new(Arc::new(Pad(header.clone()))).shrink(0)),
-            StackChild::Entry(StackEntry::new(Arc::new(Pad(session_slot.clone()))).shrink(0)),
+            StackChild::Entry(StackEntry::new(header_pad).shrink(0)),
+            StackChild::Entry(StackEntry::new(session_pad).shrink(0)),
             StackChild::Entry(
                 StackEntry::new(scroll.view().clone())
                     .basis(0)
@@ -397,16 +410,32 @@ impl ChatView {
             .shrink(0),
         ]);
 
+        // Every row but the Conversation box's middle (the transcript, which takes what the rest
+        // leaves) is the dock AMP #6180 fingerprints for the mouse hit-tests.
+        let gap_row: Arc<dyn Component> = Arc::new(gap.clone());
+        let top_edge: Arc<dyn Component> =
+            Arc::new(BorderRow::new(true, header_titles, padding.clone()));
+        let bottom_edge: Arc<dyn Component> =
+            Arc::new(BorderRow::new(false, no_titles, padding.clone()));
+        let status_row = inset(status.clone());
+        let menu_row = inset(menu_slot);
+        let amp_status_row = inset(amp_status.clone());
+        let footer_row = inset(footer.clone());
+        let dock = vec![
+            gap_row.clone(),
+            top_edge.clone(),
+            bottom_edge.clone(),
+            status_row.clone(),
+            panel_box.clone(),
+            menu_row.clone(),
+            strip_box.clone(),
+            editor_box.clone(),
+            amp_status_row.clone(),
+            footer_row.clone(),
+        ];
         let root = VStack::from_children(vec![
-            StackChild::Entry(StackEntry::new(Arc::new(gap.clone())).shrink(0)),
-            StackChild::Entry(
-                StackEntry::new(Arc::new(BorderRow::new(
-                    true,
-                    header_titles,
-                    padding.clone(),
-                )))
-                .shrink(0),
-            ),
+            StackChild::Entry(StackEntry::new(gap_row).shrink(0)),
+            StackChild::Entry(StackEntry::new(top_edge).shrink(0)),
             StackChild::Entry(
                 StackEntry::new(Arc::new(middle))
                     .basis(0)
@@ -414,19 +443,16 @@ impl ChatView {
                     .shrink(1)
                     .min_size(1),
             ),
-            StackChild::Entry(
-                StackEntry::new(Arc::new(BorderRow::new(false, no_titles, padding.clone())))
-                    .shrink(0),
-            ),
-            StackChild::Entry(StackEntry::new(inset(status.clone()))),
+            StackChild::Entry(StackEntry::new(bottom_edge).shrink(0)),
+            StackChild::Entry(StackEntry::new(status_row)),
             StackChild::Entry(StackEntry::new(panel_box).shrink(1)),
-            StackChild::Entry(StackEntry::new(inset(menu_slot)).shrink(1)),
+            StackChild::Entry(StackEntry::new(menu_row).shrink(1)),
             StackChild::Entry(StackEntry::new(strip_box).shrink(1)),
             StackChild::Entry(StackEntry::new(editor_box.clone()).shrink(0).min_size(3)),
-            StackChild::Entry(StackEntry::new(inset(amp_status.clone())).shrink(0)),
+            StackChild::Entry(StackEntry::new(amp_status_row).shrink(0)),
             // #2882 (artifact #26): no blank row under the footer; the boxes already separate
             // the screen, and the row goes to the conversation.
-            StackChild::Entry(StackEntry::new(inset(footer.clone()))),
+            StackChild::Entry(StackEntry::new(footer_row)),
         ]);
         Self {
             header,
@@ -472,6 +498,8 @@ impl ChatView {
             event_time: None,
             feed: Mutex::new(None),
             hits: Mutex::new(None),
+            dock,
+            above_transcript,
             layouts: AtomicUsize::new(0),
         }
     }
@@ -521,34 +549,59 @@ impl ChatView {
         let frame = rpi_tui::render_layout_frame(self.root(), width, height);
         self.layouts.fetch_add(1, Ordering::Relaxed);
         let view: Arc<dyn Component> = self.scroll.view().clone();
+        let scroll = find_box(&frame.root, &view);
         let hits = HitRects {
             size: (width, height),
-            scroll: find_box(&frame.root, &view),
+            shape: self.dock_shape(width, scroll.map(|r| r.width)),
+            scroll,
             editor: find_box(&frame.root, &self.editor_box),
         };
         *self.hits.lock().unwrap_or_else(|e| e.into_inner()) = Some(hits);
         frame
     }
 
+    /// A fingerprint of the heights of every box that moves the transcript or the Message box
+    /// on a `width`-wide screen (AMP #6180): the dock's rows (the gap, the Conversation box's
+    /// edges, the status slot, a panel, the slash menu, the Workers box, the Message box with
+    /// the editor's lines, the AMP status line, the footer) at `width`, and the ticket line and
+    /// session bar above the transcript at its width `inner`. The transcript itself is never
+    /// rendered, so this stays cheap enough for every mouse event.
+    fn dock_shape(&self, width: usize, inner: Option<usize>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for c in &self.dock {
+            c.render(width).len().hash(&mut hasher);
+        }
+        if let Some(inner) = inner {
+            for c in &self.above_transcript {
+                c.render(inner).len().hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
     /// Where the transcript and the Message box are on a `width` x `height` screen, for mouse
-    /// hit-tests (AMP #6108). The last layout's rects at the same size are reused, so a drag
-    /// (dozens of events a second) lays nothing out: they are the screen the person is
-    /// pointing at, since the terminal loop repaints after every event it handles. A new size
-    /// (a resize) or a change of the screen's shape ([`Self::invalidate_layout`]) lays it out
-    /// again.
+    /// hit-tests (AMP #6108). The terminal loop paints through rpi-tui, never through
+    /// [`Self::layout`], so these rects are not refreshed by painting: they are the last
+    /// layout's, kept only while the screen's shape is provably the same. They are reused when
+    /// the size matches and [`Self::dock_shape`] (the heights of every box around the
+    /// transcript, rendered without the transcript) is unchanged, so a drag (dozens of events a
+    /// second) lays nothing out. A new size, any change of the dock's heights (the editor grew,
+    /// the slash menu, a status, the AMP status line, the Workers box or the ticket line came
+    /// or went, AMP #6180), or [`Self::invalidate_layout`] lays the screen out again.
     fn hit_rects(&self, width: usize, height: usize) -> HitRects {
-        if let Some(hits) = *self.hits.lock().unwrap_or_else(|e| e.into_inner())
+        let cached = *self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hits) = cached
             && hits.size == (width, height)
+            && hits.shape == self.dock_shape(width, hits.scroll.map(|r| r.width))
         {
             return hits;
         }
-        let view: Arc<dyn Component> = self.scroll.view().clone();
-        let frame = self.layout(width, height);
-        HitRects {
-            size: (width, height),
-            scroll: find_box(&frame.root, &view),
-            editor: find_box(&frame.root, &self.editor_box),
-        }
+        self.layout(width, height);
+        self.hits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("layout records the rects")
     }
 
     /// The screen's shape changed (a session shown, the box's sides dropped, the gap resized):
@@ -1975,6 +2028,53 @@ mod tests {
             view.editor_hit(80, 24, row, 5);
         }
         assert_eq!(view.layout_count(), before, "a drag laid the screen out");
+    }
+
+    /// AMP #6180: the terminal paints through rpi-tui, never through `layout`, so nothing
+    /// repaints the cached rects when the dock changes height without a resize. Growing the
+    /// editor from one line to five must move the hit-tests with it: every row lands where a
+    /// fresh view with the same text says it does, with no render in between.
+    #[test]
+    fn view_hit_tests_follow_the_editor_growing() {
+        let lines: Vec<String> = (0..60).map(|i| format!("message {i}")).collect();
+        let view = ChatView::new();
+        for line in &lines {
+            view.add_user(line);
+        }
+        view.editor().set_text("one");
+        view.editor_hit(80, 30, 0, 0);
+
+        let grown = "one\ntwo\nthree\nfour\nfive";
+        view.editor().set_text(grown);
+        let fresh = ChatView::new();
+        for line in &lines {
+            fresh.add_user(line);
+        }
+        fresh.editor().set_text(grown);
+
+        for row in 0..30 {
+            for column in [0, 3, 6, 40, 79] {
+                assert_eq!(
+                    view.editor_hit(80, 30, row, column),
+                    fresh.editor_hit(80, 30, row, column),
+                    "editor_hit at row {row}, column {column}"
+                );
+                assert_eq!(
+                    view.content_pos(80, 30, row, column),
+                    fresh.content_pos(80, 30, row, column),
+                    "content_pos at row {row}, column {column}"
+                );
+            }
+        }
+        // Then the rects are reused again: a drag over the grown screen lays nothing out.
+        let before = view.layout_count();
+        view.content_pos_clamped(80, 30, 10, 5);
+        view.editor_hit(80, 30, 27, 6);
+        assert_eq!(
+            view.layout_count(),
+            before,
+            "an unchanged screen laid out again"
+        );
     }
 
     /// AMP #6108: after a resize the hit-tests lay the screen out once at the new size and land
