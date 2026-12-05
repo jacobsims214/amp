@@ -159,8 +159,14 @@ data:
                             - match: { path: "/api/events" }
                               route: { cluster: amp_api_rest, timeout: 0s }
                             {{- include "amp.relayBrowserRoutes" . | nindent 28 }}
+                            # Regular (non-streaming) REST calls get a bounded 60s response timeout
+                            # (#6141) so a hung upstream frees the client instead of holding it open.
+                            # Only these streaming routes keep timeout: 0s (unbounded):
+                            #   /mcp, /mcp/*                   MCP streamable-HTTP / SSE sessions (above)
+                            #   /api/events                    UI live-board SSE stream (above)
+                            #   /api/sessions/{id}/events      remote-control relay SSE (amp.relayBrowserRoutes)
                             - match: { prefix: "/api" }
-                              route: { cluster: amp_api_rest }
+                              route: { cluster: amp_api_rest, timeout: 60s }
                             - match: { prefix: "/authadmin" }
                               route: { cluster: amp_authadmin }
                             - match: { prefix: "/" }
@@ -367,8 +373,14 @@ data:
                             - match: { path: "/api/events" }
                               route: { cluster: amp_api_rest, timeout: 0s }
                             {{- include "amp.relayBrowserRoutes" . | nindent 28 }}
+                            # Regular (non-streaming) REST calls get a bounded 60s response timeout
+                            # (#6141) so a hung upstream frees the client instead of holding it open.
+                            # Only these streaming routes keep timeout: 0s (unbounded):
+                            #   /mcp, /mcp/*                   MCP streamable-HTTP / SSE sessions (above)
+                            #   /api/events                    UI live-board SSE stream (above)
+                            #   /api/sessions/{id}/events      remote-control relay SSE (amp.relayBrowserRoutes)
                             - match: { prefix: "/api" }
-                              route: { cluster: amp_api_rest }
+                              route: { cluster: amp_api_rest, timeout: 60s }
                             - match: { prefix: "/authadmin" }
                               route: { cluster: amp_authadmin }
                             - match: { prefix: "/" }
