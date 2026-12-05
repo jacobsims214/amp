@@ -157,6 +157,18 @@ files:
           review, the fix tickets, report to your user, or put a worker's question to them. **When it
           returns the worker's final message and outcome** (`amp-harness run -p`, or `dispatch =
           "await"`), it has already waited: carry on with the loop in the same turn.
+      # #6134: a short pointer to the steer/peek tools (#6120); the amp-self-management skill
+      # (#6185) has the detail, so this only says when to reach for them. Anchored on the
+      # replacement above, so it lands right after the dispatch loop.
+      - find: "it has already waited: carry on with the loop in the same turn.\n"
+        replace: |
+          it has already waited: carry on with the loop in the same turn.
+
+          **A worker that seems slow or off course:** look before you act. `amp_worker_output` shows
+          what it is doing right now (progressing, stuck, looping); `amp_steer_worker` hands it a
+          correction or a missing detail without stopping it. A comment on its ticket still reaches a
+          live worker too, between turns, and stays on the record. Read the **amp-self-management**
+          skill before using either tool; stop or restart a worker only when steering won't do.
       # The dispatch result's `next` is quoted verbatim in the source (it is the server's wording,
       # frozen in internal/mcp/next.go). The harness has one launch tool, so it names only that.
       - find: "(the launch tool of your harness: Agent/Task\n> in Claude Code, the task tool in opencode, amp_run_ticket in the AMP harness)"
