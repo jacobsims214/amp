@@ -264,6 +264,10 @@ pub async fn run(args: ChatArgs) -> Result<(), CliError> {
     shell.set_auto_resume(load_auto_resume(&args)?);
     // #2891: a launched worker that ends while the chat is idle starts the manager's next turn.
     shell.set_wake_on_worker_end(load_wake_on_worker_end(&args)?);
+    // AMP #6091: `[manager] wake_limit` / `wake_window_minutes` cap the turns the manager starts
+    // by itself; the default limit, 0, never caps.
+    let (wake_limit, wake_window) = load_wake_limit(&args)?;
+    shell.set_wake_limit(wake_limit, wake_window);
     // A suggested first prompt (new project: seed the KB; new user: the AMP guide). Nothing is
     // sent until the person presses Enter.
     if let Some(text) = outcome.and_then(|o| o.prefill) {
@@ -760,6 +764,24 @@ fn load_wake_on_worker_end(args: &ChatArgs) -> Result<bool, CliError> {
         .map_err(CliError::usage)
 }
 
+/// `[manager] wake_limit` and `wake_window_minutes` (AMP #6091): each from its env override
+/// (`AMP_HARNESS_WAKE_LIMIT`, `AMP_HARNESS_WAKE_WINDOW_MINUTES`), then config.toml, else 0 (no
+/// cap) and 10 minutes.
+fn load_wake_limit(args: &ChatArgs) -> Result<(usize, Duration), CliError> {
+    let env = |k: &str| std::env::var(k).ok();
+    wake_limit_from(&env, config_text(args).as_deref()).map_err(CliError::usage)
+}
+
+/// [`load_wake_limit`]'s resolution, as the arguments [`amp_tui::Shell::set_wake_limit`] takes.
+fn wake_limit_from(
+    env: &dyn Fn(&str) -> Option<String>,
+    config: Option<&str>,
+) -> Result<(usize, Duration), String> {
+    let limit = amp_core::approval_wait::resolve_wake_limit(env, config)?;
+    let minutes = amp_core::approval_wait::resolve_wake_window_minutes(env, config)?;
+    Ok((limit as usize, Duration::from_secs(u64::from(minutes) * 60)))
+}
+
 /// Box glyphs in ASCII (#2882): `AMP_HARNESS_ASCII`, then config.toml `[tui] ascii`, else by
 /// the terminal (`TERM=dumb`, a locale that isn't UTF-8).
 fn load_ascii(args: &ChatArgs) -> Result<bool, CliError> {
@@ -1045,10 +1067,41 @@ fn git_branch(cwd: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{confirm_channel, exit_line, parse_size, session_banner, session_id, tilde};
+    use super::{
+        confirm_channel, exit_line, parse_size, session_banner, session_id, tilde, wake_limit_from,
+    };
     use std::path::Path;
 
     use amp_core::approval::{ConfirmRequest, Confirmed, DenyReason, confirm_or_deny};
+
+    /// AMP #6119: `[manager] wake_limit` / `wake_window_minutes` resolve to what
+    /// `Shell::set_wake_limit` (and so the `WakeGuard`) gets: defaults 0 (no cap) and 10
+    /// minutes, config.toml values, the env overriding config, and a bad value is an error.
+    #[test]
+    fn wake_limit_settings_resolve_to_the_shell_setter_arguments() {
+        use std::time::Duration;
+        let none = |_: &str| None;
+        assert_eq!(
+            wake_limit_from(&none, None),
+            Ok((0, Duration::from_secs(600)))
+        );
+        let cfg = "[manager]\nwake_limit = 5\nwake_window_minutes = 15\n";
+        assert_eq!(
+            wake_limit_from(&none, Some(cfg)),
+            Ok((5, Duration::from_secs(900)))
+        );
+        let env = |k: &str| match k {
+            "AMP_HARNESS_WAKE_LIMIT" => Some("7".to_string()),
+            "AMP_HARNESS_WAKE_WINDOW_MINUTES" => Some("2".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            wake_limit_from(&env, Some(cfg)),
+            Ok((7, Duration::from_secs(120)))
+        );
+        assert!(wake_limit_from(&none, Some("[manager]\nwake_window_minutes = 0\n")).is_err());
+        assert!(wake_limit_from(&none, Some("[manager]\nwake_limit = -1\n")).is_err());
+    }
 
     fn write_request() -> ConfirmRequest {
         ConfirmRequest::self_management(
