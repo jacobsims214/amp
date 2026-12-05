@@ -1514,7 +1514,6 @@ impl Inner {
 // Rows
 // ------------------------------------------------------------------------------------------------
 
-/// A dim column-header row: (title, width); width 0 is the last, flexible column.
 /// `/config`'s `[manager] wake_limit` and `wake_window_minutes` rows (AMP #6125): `(key, value,
 /// source)`. Each value is what chat resolves (env, then config.toml, else the default, via
 /// [`amp_core::approval_wait`], as `chat::load_wake_limit` does); an invalid one shows the
@@ -1562,6 +1561,7 @@ fn manager_wake_rows(
     ]
 }
 
+/// A dim column-header row: (title, width); width 0 is the last, flexible column.
 fn header(columns: &[(&str, usize)]) -> InfoRow {
     InfoRow::new(
         columns
