@@ -13,3 +13,6 @@ v2/plugins/opencode/package-lock.json
 
 # In-repo git worktrees (session working rules); never commit them
 .worktrees/
+
+# Local AMP project config (root only; v2/.amp.json stays tracked)
+/.amp.json
