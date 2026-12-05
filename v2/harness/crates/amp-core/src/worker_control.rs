@@ -3,6 +3,8 @@
 //! (#4240) stop it if it is live, wait until it is not, and run the ticket again through the
 //! normal dispatch path ([`Supervisor::launch`]: a new `amp_dispatch_task`, a claim with the new
 //! dispatch_id, a ledger record), so a second live worker on one ticket stays impossible.
+//! `amp_steer_worker` (#6092) hands a message to a running worker through
+//! [`Supervisor::steer_worker`] without stopping it.
 //!
 //! Register them with [`tools`], next to the supervisor's `amp_run_ticket`, both when the
 //! manager's session is built and on `/reload`; nothing else needs to change when a tool is added.
@@ -33,8 +35,8 @@ use crate::{
     policy::{RESTART_WORKER_TOOL, RESUME_WORKER_TOOL, STOP_WORKER_TOOL},
     run_report::ResumeMode,
     supervisor::{
-        ControlNote, DispatchMode, RunRequest, RunTicketError, StopBy, StopError, Supervisor,
-        TicketHold, WorkerSessionInfo, task_id_arg,
+        ControlNote, DispatchMode, RunRequest, RunTicketError, SteerError, StopBy, StopError,
+        Supervisor, TicketHold, WorkerSessionInfo, task_id_arg,
     },
 };
 
@@ -51,6 +53,7 @@ pub fn tools(sup: &Arc<Supervisor>) -> Vec<HarnessTool> {
         HarnessTool::new(Arc::new(StopWorkerTool::new(Arc::clone(sup)))),
         HarnessTool::new(Arc::new(RelaunchTool::restart(Arc::clone(sup)))),
         HarnessTool::new(Arc::new(RelaunchTool::resume(Arc::clone(sup)))),
+        HarnessTool::new(Arc::new(SteerWorkerTool::new(Arc::clone(sup)))),
     ]
 }
 
@@ -995,6 +998,286 @@ impl AgentTool for RelaunchTool {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// #6092 (inbox #8): amp_steer_worker.
+// ------------------------------------------------------------------------------------------------
+
+/// The manager's message to one of its running workers (#6092). Not yet in
+/// [`crate::policy::WORKER_CONTROL_TOOLS`]: adding it there also needs the manager's permission
+/// and the self-management skill (the asset tests require both), which is a follow-up.
+pub const STEER_WORKER_TOOL: &str = "amp_steer_worker";
+
+/// The longest message `amp_steer_worker` takes, in characters.
+pub const STEER_MESSAGE_MAX_CHARS: usize = 4000;
+
+/// Who a manager's steer is from, as the worker's report names an undelivered one.
+pub const MANAGER_STEER_FROM: &str = "manager";
+
+/// What [`steer_worker`] hands messages to: the [`Supervisor`], or a fake in tests.
+#[async_trait::async_trait]
+pub trait SteerTarget: Send + Sync {
+    async fn steer(&self, task_id: i64, text: &str, from: &str) -> Result<(), SteerError>;
+}
+
+#[async_trait::async_trait]
+impl SteerTarget for Supervisor {
+    async fn steer(&self, task_id: i64, text: &str, from: &str) -> Result<(), SteerError> {
+        self.steer_worker(task_id, text, from).await
+    }
+}
+
+/// What a steer found or did (`status` in the tool's result), one per [`SteerError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerStatus {
+    /// Queued: the worker's model reads it before its next model call.
+    Delivered,
+    /// The worker is waiting for a slot or still being built: try again shortly.
+    NotReady,
+    /// This chat has no worker on that ticket.
+    NotFound,
+    /// The worker has already finished.
+    Finished,
+    /// The worker is being stopped.
+    Stopping,
+    /// The worker's amp_complete_task/amp_block_task is in flight.
+    Closing,
+    /// The worker has closed its ticket.
+    Closed,
+    /// The worker's harness refused the message.
+    Failed,
+}
+
+impl SteerStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::NotReady => "not_ready",
+            Self::NotFound => "not_found",
+            Self::Finished => "finished",
+            Self::Stopping => "stopping",
+            Self::Closing => "closing",
+            Self::Closed => "closed",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn of(e: &SteerError) -> Self {
+        match e {
+            SteerError::NotReady(_) => Self::NotReady,
+            SteerError::NotFound(_) => Self::NotFound,
+            SteerError::Finished(_) => Self::Finished,
+            SteerError::Stopping(_) => Self::Stopping,
+            SteerError::Closing(_) => Self::Closing,
+            SteerError::Closed(_) => Self::Closed,
+            SteerError::Failed(..) => Self::Failed,
+        }
+    }
+
+    /// Whether the supervisor still holds a live (queued or running) worker on the ticket.
+    pub fn live(self) -> bool {
+        !matches!(self, Self::NotFound | Self::Finished)
+    }
+}
+
+/// `amp_steer_worker`'s result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SteerResult {
+    pub task_id: i64,
+    /// Always `"steer"`.
+    pub action: &'static str,
+    pub status: SteerStatus,
+    /// Whether this chat has a live (queued or running) worker on the ticket.
+    pub live: bool,
+    /// Whether the message was queued for the worker.
+    pub delivered: bool,
+    /// Whether the same steer may succeed if sent again shortly (only `not_ready`).
+    pub retryable: bool,
+    /// The supervisor's refusal, when there was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// What the manager should know, in words.
+    pub note: String,
+}
+
+/// The manager's message, normalized: trimmed, required, at most [`STEER_MESSAGE_MAX_CHARS`].
+/// Line breaks are kept: a message may be a short list.
+pub fn normalize_message(message: &str) -> Result<String, String> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("message is required: say what the worker should know or change".into());
+    }
+    let n = message.chars().count();
+    if n > STEER_MESSAGE_MAX_CHARS {
+        return Err(format!(
+            "message is {n} characters; keep it to {STEER_MESSAGE_MAX_CHARS}"
+        ));
+    }
+    Ok(message.to_owned())
+}
+
+/// The steering text a worker gets for the manager's `message`: a fixed header and footer around
+/// it, so the worker knows who sent it and that its ticket is unchanged.
+pub fn manager_envelope(task_id: i64, message: &str) -> String {
+    format!(
+        "[message from your manager about #{task_id}, sent with amp_steer_worker]\n{message}\n\
+         [end of message] This is guidance on the ticket you are working, not a new task. Take \
+         it into account and continue; finish with amp_complete_task or amp_block_task as usual."
+    )
+}
+
+/// Hands the manager's `message` (already normalized) to the worker on `task_id`, wrapped in
+/// [`manager_envelope`]. Never closes, stops or dispatches anything.
+pub async fn steer_worker(target: &dyn SteerTarget, task_id: i64, message: &str) -> SteerResult {
+    let text = manager_envelope(task_id, message);
+    match target.steer(task_id, &text, MANAGER_STEER_FROM).await {
+        Ok(()) => SteerResult {
+            task_id,
+            action: "steer",
+            status: SteerStatus::Delivered,
+            live: true,
+            delivered: true,
+            retryable: false,
+            error: None,
+            note: format!(
+                "the worker on #{task_id} has your message; it reads it before its next model \
+                 call (after any tool calls it is running now)."
+            ),
+        },
+        Err(e) => {
+            let status = SteerStatus::of(&e);
+            let note = match status {
+                SteerStatus::NotReady => format!(
+                    "the worker on #{task_id} is not running yet (waiting for a slot or still \
+                     starting); send the message again shortly."
+                ),
+                SteerStatus::NotFound => format!(
+                    "#{task_id} has no worker in this chat. amp_steer_worker only reaches \
+                     workers this chat started with amp_run_ticket; nothing was sent."
+                ),
+                SteerStatus::Finished | SteerStatus::Closed => format!(
+                    "the worker on #{task_id} has already finished or closed its ticket; \
+                     nothing was sent. Comment on the ticket or use amp_resume_worker instead."
+                ),
+                SteerStatus::Stopping => {
+                    format!("the worker on #{task_id} is stopping; nothing was sent.")
+                }
+                SteerStatus::Closing => format!(
+                    "the worker on #{task_id} is closing its ticket; nothing was sent. Its end \
+                     arrives in your worker summaries."
+                ),
+                SteerStatus::Failed | SteerStatus::Delivered => {
+                    format!("the message could not be given to the worker on #{task_id}.")
+                }
+            };
+            SteerResult {
+                task_id,
+                action: "steer",
+                status,
+                live: status.live(),
+                delivered: false,
+                retryable: e.is_retryable(),
+                error: Some(e.to_string()),
+                note,
+            }
+        }
+    }
+}
+
+/// `amp_steer_worker {task_id, message}`: the manager talks to one of its running workers.
+pub struct SteerWorkerTool {
+    target: Arc<dyn SteerTarget>,
+    schema: Tool,
+}
+
+impl SteerWorkerTool {
+    pub fn new(sup: Arc<Supervisor>) -> Self {
+        Self::with_target(sup)
+    }
+
+    /// The tool on any [`SteerTarget`] (tests use a fake).
+    pub fn with_target(target: Arc<dyn SteerTarget>) -> Self {
+        let schema = Tool {
+            name: STEER_WORKER_TOOL.to_owned(),
+            description: format!(
+                "Send a message to a worker you started with amp_run_ticket that is still \
+                 running in this chat: a correction, a missing detail, an answer to something it \
+                 asked on its ticket. It does not stop, restart or close anything: the worker \
+                 reads the message before its next model call (after the tool calls it is \
+                 running now) and carries on with its ticket. Returns `live` (whether this chat \
+                 has a worker on that ticket), `delivered`, and `status`: delivered, not_ready \
+                 (still queued or starting; `retryable` is true, send it again shortly), \
+                 not_found (no worker on that ticket in this chat), finished, stopping, closing, \
+                 closed or failed. To change course completely use amp_restart_worker; to stop \
+                 it use amp_stop_worker. Message at most {STEER_MESSAGE_MAX_CHARS} characters."
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer", "description": "REQUIRED. The ticket whose worker to message."},
+                    "message": {"type": "string", "description": format!("REQUIRED. What the worker should know or change (at most {STEER_MESSAGE_MAX_CHARS} characters).")}
+                },
+                "required": ["task_id", "message"],
+                "additionalProperties": false
+            })
+            .into(),
+            constrained_sampling: None,
+        };
+        Self { target, schema }
+    }
+}
+
+impl std::fmt::Debug for SteerWorkerTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SteerWorkerTool").finish_non_exhaustive()
+    }
+}
+
+/// `amp_steer_worker`'s arguments: `task_id` may come as a string.
+fn parse_steer_args(params: &Value) -> Result<(i64, String), String> {
+    if !params.is_object() {
+        return Err(format!("arguments must be a JSON object, not {params}"));
+    }
+    let task_id = match params.get("task_id") {
+        None | Some(Value::Null) => return Err("task_id is required".into()),
+        Some(v) => task_id_arg(params)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| format!("task_id must be a ticket id, not {v}"))?,
+    };
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok((task_id, normalize_message(message)?))
+}
+
+#[async_trait::async_trait]
+impl AgentTool for SteerWorkerTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        "Message worker"
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        _signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, ToolError> {
+        let (task_id, message) = parse_steer_args(&params).map_err(ToolError::Validation)?;
+        let out = steer_worker(self.target.as_ref(), task_id, &message).await;
+        let value = serde_json::to_value(&out).unwrap_or(Value::Null);
+        let mut result =
+            AgentToolResult::text(serde_json::to_string_pretty(&value).unwrap_or_default());
+        result.details = value;
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1204,5 +1487,150 @@ mod tests {
         assert!(take().is_none(), "a concurrent second call is refused");
         drop(first);
         assert!(take().is_some(), "free again once the first call ended");
+    }
+
+    // -- #6092: amp_steer_worker ------------------------------------------------------------
+
+    /// A supervisor stand-in: the tickets with a live worker, each with the queue of messages
+    /// it was handed (text, from), and the tickets whose worker has finished.
+    #[derive(Default)]
+    struct FakeWorkers {
+        live: Mutex<std::collections::HashMap<i64, Vec<(String, String)>>>,
+        finished: HashSet<i64>,
+        not_ready: HashSet<i64>,
+    }
+
+    #[async_trait::async_trait]
+    impl SteerTarget for FakeWorkers {
+        async fn steer(&self, task_id: i64, text: &str, from: &str) -> Result<(), SteerError> {
+            if self.not_ready.contains(&task_id) {
+                return Err(SteerError::NotReady(task_id));
+            }
+            match self.live.lock().unwrap().get_mut(&task_id) {
+                Some(queue) => {
+                    queue.push((text.to_owned(), from.to_owned()));
+                    Ok(())
+                }
+                None if self.finished.contains(&task_id) => Err(SteerError::Finished(task_id)),
+                None => Err(SteerError::NotFound(task_id)),
+            }
+        }
+    }
+
+    async fn call_steer(target: Arc<dyn SteerTarget>, args: Value) -> Result<Value, ToolError> {
+        let tool = SteerWorkerTool::with_target(target);
+        assert_eq!(tool.schema().name, STEER_WORKER_TOOL);
+        tool.execute("call-1", args, CancellationToken::new(), Arc::new(|_| {}))
+            .await
+            .map(|r| r.details)
+    }
+
+    #[test]
+    fn steer_schema_requires_task_id_and_message() {
+        let tool = SteerWorkerTool::with_target(Arc::new(FakeWorkers::default()));
+        let schema = serde_json::to_value(&tool.schema().parameters).unwrap();
+        assert_eq!(schema["required"], json!(["task_id", "message"]));
+        assert_eq!(schema["additionalProperties"], json!(false));
+        assert_eq!(tool.schema().name, "amp_steer_worker");
+    }
+
+    #[test]
+    fn steer_arguments_need_a_positive_task_id_and_a_message() {
+        assert_eq!(
+            parse_steer_args(&json!({"task_id": "#42", "message": "  use pgx\n not sqlx "}))
+                .unwrap(),
+            (42, "use pgx\n not sqlx".to_owned())
+        );
+        assert!(parse_steer_args(&json!({"message": "x"})).is_err());
+        assert!(parse_steer_args(&json!({"task_id": -1, "message": "x"})).is_err());
+        assert!(parse_steer_args(&json!({"task_id": 4, "message": " \n "})).is_err());
+        assert!(parse_steer_args(&json!({"task_id": 4})).is_err());
+        let long = "x".repeat(STEER_MESSAGE_MAX_CHARS + 1);
+        assert!(parse_steer_args(&json!({"task_id": 4, "message": long})).is_err());
+    }
+
+    /// A live worker's queue gets the manager's message, wrapped, from "manager"; the result says
+    /// it was live and delivered.
+    #[tokio::test]
+    async fn steering_a_live_worker_enqueues_the_message() {
+        let fake = Arc::new(FakeWorkers::default());
+        fake.live.lock().unwrap().insert(6092, Vec::new());
+        let out = call_steer(
+            fake.clone(),
+            json!({"task_id": 6092, "message": "the schema moved to v2; read it first"}),
+        )
+        .await
+        .expect("answers");
+        assert_eq!(out["status"], "delivered");
+        assert_eq!(out["live"], true);
+        assert_eq!(out["delivered"], true);
+        assert_eq!(out["action"], "steer");
+        assert!(out.get("error").is_none(), "{out}");
+
+        let queue = fake.live.lock().unwrap()[&6092].clone();
+        assert_eq!(queue.len(), 1, "exactly one message queued");
+        let (text, from) = &queue[0];
+        assert_eq!(from, MANAGER_STEER_FROM);
+        assert!(
+            text.contains("the schema moved to v2; read it first"),
+            "{text}"
+        );
+        assert!(
+            text.starts_with("[message from your manager about #6092"),
+            "{text}"
+        );
+        assert!(text.contains("not a new task"), "{text}");
+    }
+
+    /// A ticket with no worker in this chat is a clear not_found error, and nothing is queued.
+    #[tokio::test]
+    async fn steering_an_unknown_task_returns_a_clear_error() {
+        let fake = Arc::new(FakeWorkers::default());
+        fake.live.lock().unwrap().insert(1, Vec::new());
+        let out = call_steer(fake.clone(), json!({"task_id": 999, "message": "hello"}))
+            .await
+            .expect("answers");
+        assert_eq!(out["status"], "not_found");
+        assert_eq!(out["live"], false);
+        assert_eq!(out["delivered"], false);
+        assert_eq!(out["retryable"], false);
+        assert_eq!(out["error"], "#999 has no worker in this chat");
+        assert!(
+            out["note"]
+                .as_str()
+                .unwrap()
+                .contains("no worker in this chat"),
+            "{out}"
+        );
+        assert!(fake.live.lock().unwrap()[&1].is_empty(), "nothing queued");
+    }
+
+    #[tokio::test]
+    async fn steer_statuses_say_whether_the_worker_is_live_and_retryable() {
+        let fake = FakeWorkers {
+            finished: HashSet::from([5]),
+            not_ready: HashSet::from([6]),
+            ..FakeWorkers::default()
+        };
+        let done = steer_worker(&fake, 5, "x").await;
+        assert_eq!(
+            (done.status, done.live, done.retryable),
+            (SteerStatus::Finished, false, false)
+        );
+        let queued = steer_worker(&fake, 6, "x").await;
+        assert_eq!(
+            (queued.status, queued.live, queued.retryable),
+            (SteerStatus::NotReady, true, true)
+        );
+        for (e, s) in [
+            (SteerError::Stopping(1), SteerStatus::Stopping),
+            (SteerError::Closing(1), SteerStatus::Closing),
+            (SteerError::Closed(1), SteerStatus::Closed),
+            (SteerError::Failed(1, "x".into()), SteerStatus::Failed),
+        ] {
+            assert_eq!(SteerStatus::of(&e), s);
+            assert!(s.live(), "{s:?}");
+            assert_eq!(serde_json::to_value(s).unwrap(), s.as_str());
+        }
     }
 }
