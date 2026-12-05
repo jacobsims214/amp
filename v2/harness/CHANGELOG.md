@@ -5,6 +5,57 @@ from AMP's server images, and follows [Semantic Versioning](https://semver.org/)
 tagged `harness-vX.Y.Z`. The versioning and compatibility policy is D14 in the AMP project 2 KB,
 `decisions/amp-harness-architecture.md`. How to cut a release: [RELEASING.md](RELEASING.md).
 
+## [0.5.0] - unreleased
+
+Long sessions stay fast and quiet: the chat no longer fills with remote-control reconnect lines,
+the transcript repaints from a cache and memory stays bounded. The manager's wake cap is
+configurable and unlimited by default, and the manager can steer a running worker and read its
+latest output.
+
+### Added
+
+- `[manager] wake_limit` and `wake_window_minutes` in `config.toml` (env
+  `AMP_HARNESS_WAKE_LIMIT` / `AMP_HARNESS_WAKE_WINDOW_MINUTES`) set how many times worker events
+  may wake the manager within the window. `wake_limit = 0`, the default, means unlimited (the old
+  fixed cap was 5 wakes in 10 minutes). `config check` refuses negative, non-integer and
+  out-of-range values, and `/config` shows both settings (inbox #8; #6091, #6109, #6110, #6119,
+  #6125).
+- Manager tool `amp_steer_worker {task_id, message}` hands a message to a running worker between
+  turns, in a fixed manager envelope, and reports whether it was delivered (#6092, #6120).
+- Manager tool `amp_worker_output {task_id, tail?}` returns the newest events (default 40, at most
+  200) of a live or finished worker as one line each, so the manager can check a slow worker
+  without stopping it (#6111, #6120). Both new tools are allowed for the manager and denied to
+  workers (#6183), and the manager prompt and `amp-self-management` skill cover them (#6134,
+  #6185).
+
+### Changed
+
+- Refreshed bundled planning, git and testing guidance: plan the whole graph up front with small
+  time-boxed tickets, Build → Review → Fix → Test with shared test environments and mandatory
+  teardown, and agents land their work on a non-default integration branch while one final PR per
+  repo goes to the default branch for a person to merge (inbox #4, #5, #6; #6136).
+- Bundled agents and skills refreshed from AMP: `amp-designer`, `amp-design-tools`,
+  `amp-execution` and `amp-mcp` cover publishing a local file as an artifact through a one-time
+  upload URL (#4937, 649f67c1).
+
+### Fixed
+
+- Remote-control reconnects no longer post "lost its connection; reconnecting" and "Remote
+  control reconnected." lines to the chat; the footer's REMOTE ON / REMOTE OFFLINE badge already
+  shows the state (inbox #2; #6088).
+- Long-session TUI performance: the transcript caches its rendered rows per revision and draws
+  only live entries fresh, selection repaints only the changed rows in sight, mouse hit-tests
+  reuse the last layout (and re-lay out when the dock changes height), wheel scroll and selection
+  drags repaint over the cached rows, and finished dispatch groups and static notices settle into
+  the cache (inbox #7; #6089, #6107, #6108, #6118, #6180, #6182).
+- Memory stays bounded in multi-day sessions: a worker's event feed keeps at most 2000 entries,
+  and feeds are kept for only the 32 most recently finished workers (inbox #7; #6090, #6181).
+- A third identical tool call in a row is refused instead of run, so the model sees a distinct
+  error rather than another identical success; the run continues and stops only if the model keeps
+  repeating (#199, #5624).
+- The remote pairing QR code is drawn at ordinary terminal sizes such as 80x24; only the width
+  decides whether it fits (#4901, f3500896).
+
 ## [0.4.0] - 2026-11-15
 
 The manager can control its running workers and manage its own agents, skills and MCP servers
