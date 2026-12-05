@@ -44,6 +44,7 @@ func New(ctx context.Context, dsn string) (*Repo, error) {
 	if !hasPoolMaxConns(dsn) && cfg.MaxConns < MinDefaultPoolConns {
 		cfg.MaxConns = MinDefaultPoolConns
 	}
+	applyDBWaitBounds(cfg)
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect to postgres: %w", err)
@@ -53,6 +54,79 @@ func New(ctx context.Context, dsn string) (*Repo, error) {
 	}
 	return &Repo{db: pool}, nil
 }
+
+// Default bounds on how long amp-api waits on Postgres (#6140). Without
+// them one stuck statement, a lock queue behind a long transaction, or an
+// exhausted pool holds a request (and its pooled connection) indefinitely,
+// and over days that starves the pool. Each server-side default yields to a
+// value the DSN sets (statement_timeout=…, lock_timeout=…, or -c in options).
+const (
+	DefaultStatementTimeout = "30s"
+	DefaultLockTimeout      = "10s"
+	// DefaultAcquireTimeout bounds waiting for a free pooled connection.
+	DefaultAcquireTimeout = 10 * time.Second
+	// DefaultConnectTimeout bounds dialing a new connection when the DSN
+	// sets no connect_timeout.
+	DefaultConnectTimeout = 10 * time.Second
+)
+
+// applyDBWaitBounds sets the default statement_timeout and lock_timeout as
+// startup parameters of every connection the pool opens (and of the
+// dedicated connections TryNamedLock copies from this config), a connect
+// timeout, and a deadline on acquiring a pooled connection.
+//
+// The LISTEN connection (Listen, cluster.go) is unaffected: it blocks in
+// WaitForNotification, which runs no statement, so statement_timeout never
+// fires; its one statement, LISTEN, takes no lock. RunMigrations turns both
+// timeouts off for its own session (see there).
+func applyDBWaitBounds(cfg *pgxpool.Config) {
+	rp := cfg.ConnConfig.RuntimeParams
+	for name, def := range map[string]string{
+		"statement_timeout": DefaultStatementTimeout,
+		"lock_timeout":      DefaultLockTimeout,
+	} {
+		if _, set := rp[name]; !set && !strings.Contains(rp["options"], name) {
+			rp[name] = def
+		}
+	}
+	if cfg.ConnConfig.ConnectTimeout == 0 {
+		cfg.ConnConfig.ConnectTimeout = DefaultConnectTimeout
+	}
+	if cfg.ConnConfig.Tracer == nil {
+		cfg.ConnConfig.Tracer = acquireDeadline{limit: DefaultAcquireTimeout}
+	}
+}
+
+// acquireDeadline bounds pgxpool.Pool.Acquire. pgxpool (v5.7) has no
+// acquire-timeout setting, but Acquire waits with the context its
+// AcquireTracer's TraceAcquireStart returns, and only for the acquire:
+// Query, Exec and Begin go on with the caller's own context. So a deadline
+// added here limits the wait for a free connection without shortening the
+// work done on it. TraceAcquireEnd releases the timer.
+type acquireDeadline struct{ limit time.Duration }
+
+type acquireCancelKey struct{}
+
+func (a acquireDeadline) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	if d, ok := ctx.Deadline(); ok && time.Until(d) <= a.limit {
+		return ctx
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.limit)
+	return context.WithValue(ctx, acquireCancelKey{}, cancel)
+}
+
+func (acquireDeadline) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireEndData) {
+	if cancel, ok := ctx.Value(acquireCancelKey{}).(context.CancelFunc); ok {
+		cancel()
+	}
+}
+
+// pgx.QueryTracer is the type of ConnConfig.Tracer; queries aren't traced.
+func (acquireDeadline) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (acquireDeadline) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // hasPoolMaxConns reports whether dsn (URL or keyword/value form) sets
 // pool_max_conns.
@@ -92,6 +166,30 @@ func (r *Repo) RunMigrations(ctx context.Context, migrations []Migration) error 
 		return fmt.Errorf("acquire connection: %w", err)
 	}
 	defer conn.Release()
+
+	// The pool's statement_timeout and lock_timeout (applyDBWaitBounds) don't
+	// fit migrations: a replica waits on the advisory lock for as long as
+	// another replica migrates (lock_timeout covers advisory locks too), and
+	// a backfill may run longer than a request should. Turn both off for
+	// this session, and restore the connection's defaults before it goes
+	// back to the pool (deferred after Release, so it runs first).
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(rctx, `RESET statement_timeout`); err != nil {
+			conn.Conn().Close(rctx) //nolint:errcheck // a closed conn is dropped by the pool, not reused without the timeouts
+			return
+		}
+		if _, err := conn.Exec(rctx, `RESET lock_timeout`); err != nil {
+			conn.Conn().Close(rctx) //nolint:errcheck
+		}
+	}()
+	if _, err := conn.Exec(ctx, `SET statement_timeout = 0`); err != nil {
+		return fmt.Errorf("disable statement_timeout for migrations: %w", err)
+	}
+	if _, err := conn.Exec(ctx, `SET lock_timeout = 0`); err != nil {
+		return fmt.Errorf("disable lock_timeout for migrations: %w", err)
+	}
 
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLockKey); err != nil {
 		return fmt.Errorf("migration lock: %w", err)
