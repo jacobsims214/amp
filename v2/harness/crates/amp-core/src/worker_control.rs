@@ -1317,7 +1317,7 @@ impl WorkerOutputSource for Supervisor {
         // A finished worker whose in-memory feed was evicted (AMP #6181) is read back from its
         // session file; with that file gone too it reads as finished with nothing left to show.
         let session = self.session(task_id)?;
-        let feed = self.feed_or_replay(task_id).unwrap_or_else(WorkerFeed::new);
+        let feed = self.feed_or_replay(task_id).unwrap_or_default();
         Some((feed, session.is_live()))
     }
 }
