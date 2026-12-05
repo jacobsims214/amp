@@ -49,6 +49,15 @@ function Group({ children, collapsed }: { children: React.ReactNode; collapsed?:
 // A motion-enabled nav item. Collapsed, it renders just the icon and wraps it
 // in an accessible tooltip. Declared outside AppShell so its React state is
 // stable across renders.
+/** A project's 3-letter abbreviation chip, the rail's stand-in for its name. */
+function ProjectChip({ name }: { name: string }) {
+  return (
+    <span className="h-[18px] min-w-[26px] px-1 rounded-sm bg-surface-3 border border-line flex items-center justify-center amp-num text-[9px] font-semibold leading-none text-ink-2 select-none" aria-hidden="true">
+      {projectAbbreviation(name)}
+    </span>
+  )
+}
+
 function NavItem({ to, label, icon, badge, end = false, title, className, children, rail, shouldReduceMotion }: {
   to: string
   label: string
@@ -145,6 +154,8 @@ export function AppShell() {
     return [...pinned, ...rest].filter(p => String(p.id) !== currentId).slice(0, RAIL_PROJECTS)
   }, [rail, projects, currentId])
 
+  const currentProject = currentId != null ? projects.find(p => String(p.id) === currentId) : undefined
+
   const widthTransition = useMemo(() => ({
     width: { duration: shouldReduceMotion ? 0 : 0.25, ease: 'easeInOut' as const },
   }), [shouldReduceMotion])
@@ -202,6 +213,10 @@ export function AppShell() {
             {rail && currentId != null && (
               <>
                 <Group collapsed>Project</Group>
+                {currentProject && (
+                  <NavItem {...item} end to={`/project/${currentId}`} label={currentProject.name} title={currentProject.name}
+                    icon={<ProjectChip name={currentProject.name} />} />
+                )}
                 {PROJECT_VIEWS.map(v => (
                   <NavItem {...item} key={v.label} to={viewLink(currentId, v.view, location.search)} label={v.label} icon={v.icon}
                     badge={v.badge ? waitIn(currentId) : undefined} />
@@ -213,7 +228,7 @@ export function AppShell() {
                 <Group collapsed>Projects</Group>
                 {railProjects.map(p => (
                   <NavItem {...item} key={p.id} to={`/project/${p.id}`} label={p.name} title={p.name} badge={waitIn(p.id) || undefined}
-                    icon={<span className="h-[18px] min-w-[26px] px-1 rounded-sm bg-surface-3 border border-line flex items-center justify-center amp-num text-[9px] font-semibold leading-none text-ink-2 select-none" aria-hidden="true">{projectAbbreviation(p.name)}</span>} />
+                    icon={<ProjectChip name={p.name} />} />
                 ))}
               </>
             )}
