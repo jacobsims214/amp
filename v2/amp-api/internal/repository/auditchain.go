@@ -112,6 +112,10 @@ func (r *Repo) ReadAuditChain(ctx context.Context, key string, start func(*audit
 	}, row)
 }
 
+// AuditChainReadStatementTimeout is the statement_timeout ReadAuditChainAfter
+// sets for its own transaction in place of the pool default (#6176).
+const AuditChainReadStatementTimeout = "15min"
+
 // ReadAuditChainAfter is ReadAuditChain where start, having seen the head
 // and checkpoints, says which rows to read: those after the seq it returns
 // (0: all), for verifying incrementally from where a previous verification
@@ -122,6 +126,14 @@ func (r *Repo) ReadAuditChainAfter(ctx context.Context, key string, start func(*
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// A full verification streams the whole chain since its latest anchor
+	// in one statement, and statement_timeout counts the time the row
+	// callback spends hashing too: on a large chain that outlasts the pool's
+	// DefaultStatementTimeout (applyDBWaitBounds, #6140). Lift it for this
+	// read-only transaction only; SET LOCAL ends with it (#6176).
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '`+AuditChainReadStatementTimeout+`'`); err != nil {
+		return fmt.Errorf("audit chain statement_timeout: %w", err)
+	}
 	var head *auditchain.Head
 	var h auditchain.Head
 	err = tx.QueryRow(ctx, `SELECT seq, hash FROM audit_chain_heads WHERE chain_key = $1`, key).Scan(&h.Seq, &h.Hash)
