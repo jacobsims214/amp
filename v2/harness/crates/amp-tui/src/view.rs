@@ -944,6 +944,13 @@ impl ChatView {
         &self.menu
     }
 
+    /// The transcript's revision ([`Transcript::revision`]): it goes up on every change to its
+    /// settled entries. The terminal loop compares it around a wheel or drag event to decide
+    /// whether the frame can reuse the scroll view's cached rows (AMP #6118).
+    pub fn transcript_revision(&self) -> u64 {
+        self.transcript.revision()
+    }
+
     /// The transcript's scroll position: PageUp/PageDown, Ctrl+U/Ctrl+D, End, the wheel, and
     /// the "↓ new output" pill (#2185).
     pub fn scroll(&self) -> &TranscriptScroll {

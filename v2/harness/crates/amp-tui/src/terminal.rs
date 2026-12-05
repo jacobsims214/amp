@@ -219,6 +219,80 @@ fn repaint(shell: &mut Shell, tui: &TuiAltScreen) {
     tui.request_render(false);
 }
 
+/// [`repaint`] for a frame that only moves the transcript's viewport (AMP #6118): the layout and
+/// the dock are drawn fresh, but the scroll view repaints from the rows it cached at the last
+/// full render instead of rendering the transcript again. Only for frames where
+/// [`mouse_frame`] says the cached rows are still right.
+fn repaint_viewport(shell: &mut Shell, tui: &TuiAltScreen) {
+    shell.sync_focus();
+    fit_height(shell);
+    tui.request_render_reusing_scroll_content();
+}
+
+/// What the transcript's scroll content depends on, taken before and after a mouse event
+/// (AMP #6118) to decide whether the frame can reuse the scroll view's cached rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScrollStamp {
+    /// The selection's highlight is painted into the scroll content.
+    selection: Option<crate::selection::Selection>,
+    /// Goes up whenever a settled transcript entry changes (#6089).
+    revision: u64,
+    /// The viewport: the selection layer paints only the rows in sight (#6107).
+    top: usize,
+    at_end: bool,
+}
+
+impl ScrollStamp {
+    fn of(view: &crate::view::ChatView) -> Self {
+        Self {
+            selection: view.selection(),
+            revision: view.transcript_revision(),
+            top: view.scroll().top(),
+            at_end: view.scroll().at_end(),
+        }
+    }
+}
+
+/// How to paint after a wheel or left-button event (AMP #6118).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseFrame {
+    /// Render the transcript again ([`repaint`]).
+    Full,
+    /// Move the viewport over the cached rows ([`repaint_viewport`]).
+    Viewport,
+}
+
+/// Whether a mouse event's frame can reuse the scroll view's cached rows: only when the event
+/// left the transcript and the selection alone, and, with a selection on screen, did not move
+/// the viewport either (the selection layer paints only the rows in sight, #6107, so a scroll
+/// over cached rows would show the newly visible selected rows without their highlight).
+///
+/// A press (Down) always renders in full: it drops a selection or is a click, which can change
+/// anything. A drag or release counts only while a selection exists; with none it is a click
+/// release or a press that never moved, so it renders in full as before. New output that
+/// arrives meanwhile is not this frame's concern: its event asks for a full render, and the
+/// scheduler merges a parked full frame with a reuse request into a full one.
+fn mouse_frame(kind: MouseEventKind, before: &ScrollStamp, after: &ScrollStamp) -> MouseFrame {
+    if before.revision != after.revision || before.selection != after.selection {
+        return MouseFrame::Full;
+    }
+    let moved = before.top != after.top || before.at_end != after.at_end;
+    let reuse = match kind {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            after.selection.is_none() || !moved
+        }
+        MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+            after.selection.is_some() && !moved
+        }
+        _ => false,
+    };
+    if reuse {
+        MouseFrame::Viewport
+    } else {
+        MouseFrame::Full
+    }
+}
+
 /// The blank rows above and below the chat for the terminal's height (#2344). Returns whether
 /// they changed.
 fn fit_height(shell: &Shell) -> bool {
@@ -419,8 +493,16 @@ async fn event_loop(
                     }
                     Event::Mouse(mouse) => {
                         if tui.handle_scroll_to_end_indicator_mouse_event(&mouse) {
+                            // rpi-tui jumped to the end over the cached rows. With a selection,
+                            // its rows that were out of sight have no highlight in that cache
+                            // (#6107 paints only the rows in sight): render in full instead (the
+                            // scheduler merges the two requests into one full frame).
+                            if shell.view().selection().is_some() {
+                                tui.request_render(false);
+                            }
                             continue;
                         }
+                        let before = ScrollStamp::of(shell.view());
                         match mouse.kind {
                             // The wheel keeps a selection's anchor: it is in content cells.
                             MouseEventKind::ScrollUp => shell.view().scroll().scroll_by(-WHEEL_LINES),
@@ -441,8 +523,13 @@ async fn event_loop(
                             }
                             _ => continue,
                         }
-                        // A full render: a selection change can't reuse the cached rows.
-                        repaint(shell, tui);
+                        // AMP #6118: a scroll, or a drag that left the selection as it was,
+                        // repaints over the cached rows; a selection or transcript change
+                        // renders in full.
+                        match mouse_frame(mouse.kind, &before, &ScrollStamp::of(shell.view())) {
+                            MouseFrame::Viewport => repaint_viewport(shell, tui),
+                            MouseFrame::Full => repaint(shell, tui),
+                        }
                     }
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         // AMP #4217: Esc and editing keys drop a selection; the key goes on.
@@ -607,6 +694,153 @@ mod tests {
         assert!(RESTORE_SEQ.contains("\x1b[?2004l"));
         // #2344: and the terminal's own cursor shape.
         assert!(RESTORE_SEQ.contains(&cursor_default()));
+    }
+
+    use crate::selection::{Pos, Selection};
+    use crossterm::event::MouseEventKind as K;
+
+    const WHEEL: K = K::ScrollUp;
+    const DRAG: K = K::Drag(MouseButton::Left);
+    const UP: K = K::Up(MouseButton::Left);
+    const DOWN: K = K::Down(MouseButton::Left);
+
+    fn stamp(selection: Option<Selection>, revision: u64, top: usize) -> ScrollStamp {
+        ScrollStamp {
+            selection,
+            revision,
+            top,
+            at_end: false,
+        }
+    }
+
+    fn sel(head: usize) -> Option<Selection> {
+        Some(Selection::new(Pos::new(2, 0), Pos::new(head, 4)))
+    }
+
+    /// AMP #6118: which mouse frames reuse the scroll view's cached rows.
+    #[test]
+    fn mouse_frame_reuses_the_cached_rows_only_when_the_content_is_unchanged() {
+        use MouseFrame::{Full, Viewport};
+        let cases = [
+            (
+                "wheel, no selection",
+                WHEEL,
+                stamp(None, 7, 40),
+                stamp(None, 7, 37),
+                Viewport,
+            ),
+            (
+                "wheel past the start",
+                WHEEL,
+                stamp(None, 7, 0),
+                stamp(None, 7, 0),
+                Viewport,
+            ),
+            (
+                "wheel, selection in the cache",
+                WHEEL,
+                stamp(sel(5), 7, 40),
+                stamp(sel(5), 7, 37),
+                Full,
+            ),
+            (
+                "wheel, new output landed",
+                WHEEL,
+                stamp(None, 7, 40),
+                stamp(None, 8, 37),
+                Full,
+            ),
+            (
+                "drag, same cell",
+                DRAG,
+                stamp(sel(5), 7, 40),
+                stamp(sel(5), 7, 40),
+                Viewport,
+            ),
+            (
+                "drag, selection grew",
+                DRAG,
+                stamp(sel(5), 7, 40),
+                stamp(sel(6), 7, 40),
+                Full,
+            ),
+            (
+                "drag at the edge scrolled",
+                DRAG,
+                stamp(sel(5), 7, 40),
+                stamp(sel(5), 7, 39),
+                Full,
+            ),
+            (
+                "drag, no selection",
+                DRAG,
+                stamp(None, 7, 40),
+                stamp(None, 7, 40),
+                Full,
+            ),
+            (
+                "release where the drag ended",
+                UP,
+                stamp(sel(5), 7, 40),
+                stamp(sel(5), 7, 40),
+                Viewport,
+            ),
+            (
+                "release extended it",
+                UP,
+                stamp(sel(5), 7, 40),
+                stamp(sel(6), 7, 40),
+                Full,
+            ),
+            (
+                "release, copy error added",
+                UP,
+                stamp(sel(5), 7, 40),
+                stamp(sel(5), 8, 40),
+                Full,
+            ),
+            (
+                "click release",
+                UP,
+                stamp(None, 7, 40),
+                stamp(None, 7, 40),
+                Full,
+            ),
+            ("press", DOWN, stamp(None, 7, 40), stamp(None, 7, 40), Full),
+        ];
+        for (name, kind, before, after, want) in cases {
+            assert_eq!(mouse_frame(kind, &before, &after), want, "{name}");
+        }
+    }
+
+    /// AMP #6118: the stamp follows the real view: the wheel moves only the viewport, while new
+    /// output and a selection change what the scroll view must render.
+    #[test]
+    fn scroll_stamp_sees_output_and_selection_but_the_wheel_only_moves_the_view() {
+        let view = crate::view::ChatView::new();
+        for i in 0..80 {
+            view.add_user(&format!("line {i}"));
+        }
+        view.render_frame(80, 24);
+        let before = ScrollStamp::of(&view);
+        view.scroll().scroll_by(-WHEEL_LINES);
+        let after = ScrollStamp::of(&view);
+        assert_eq!(mouse_frame(WHEEL, &before, &after), MouseFrame::Viewport);
+
+        view.add_user("new output while scrolled up");
+        let landed = ScrollStamp::of(&view);
+        assert_ne!(landed.revision, after.revision);
+        assert_eq!(mouse_frame(WHEEL, &after, &landed), MouseFrame::Full);
+
+        view.select_start(Pos::new(3, 0));
+        view.select_extend(Pos::new(4, 2));
+        let selected = ScrollStamp::of(&view);
+        view.scroll().scroll_by(-WHEEL_LINES);
+        assert_eq!(
+            mouse_frame(WHEEL, &selected, &ScrollStamp::of(&view)),
+            MouseFrame::Full,
+            "a selection's highlight is painted only for the rows in sight"
+        );
     }
 
     #[test]
