@@ -2722,7 +2722,8 @@ const agentLabelDesc = "The agent you will launch to work it: your harness's sub
 
 // performerDesc is the performer field's help on the create tools.
 const performerDesc = "Optional. 'agent' (default: dispatched to an agent) or 'human': its owner does it and marks it done in AMP; agents never dispatch it. " +
-	"A human ticket needs description and acceptance_criteria written for the person; merges are not human tickets (a ticket finished with a PR is Merge needed)."
+	"A human ticket needs description and acceptance_criteria written for the person; merges are not human tickets (a ticket finished with a PR is Merge needed), " +
+	"except a person's review/merge step for a workstream's final PR to the default branch, linked with merge_for."
 
 // askProp is the ask field: input only, it drafts a judgment ticket's decision doc.
 func askProp() map[string]interface{} {
