@@ -281,8 +281,11 @@ says to (for example, a single one-line fix they want as its own PR).
   fix and test ticket that lands in that repo. No other ticket opens a PR to the default branch.
 - **A human review/merge ticket follows each of those PRs.** Plan a human ticket
   (`human_reason: approval`, owned by the user) per final PR: "Review and merge PR <repo>:
-  <integration branch> → <default>". Anything that must run after the merge (a deploy, a
-  cleanup) `depends_on` it. This is the one place a merge is a human ticket (see "People in the
+  <integration branch> → <default>", with `metadata: {"merge_for": <ref or id of the final PR
+  ticket>}` (a ref in the same `amp_create_tasks` batch works when the PR ticket is listed first),
+  so My work folds it into that PR's Merge card, `amp_check_plan` doesn't flag it
+  `unlinked_merge_step`, and a merge recorded by GitHub, CI or Mark merged completes it. Anything
+  that must run after the merge (a deploy, a cleanup) `depends_on` it. This is the one place a merge is a human ticket (see "People in the
   loop" below).
 - **Multiple repos.** Each repo gets its own integration branch (same name in each, so the
   metadata stays one value), its own final PR ticket and its own human merge ticket. Say the repo
@@ -292,8 +295,8 @@ says to (for example, a single one-line fix they want as its own PR).
   tickets' briefs.
 
 ```
-Repo api:  #40 build → #41 build → #42 review → #43 test → #44 PR dev/x → main → #45 human: merge api PR
-Repo web:  #50 build → #51 review → #52 test → #53 PR dev/x → main (depends_on #45) → #54 human: merge web PR
+Repo api:  #40 build → #41 build → #42 review → #43 test → #44 PR dev/x → main → #45 human: merge api PR (merge_for #44)
+Repo web:  #50 build → #51 review → #52 test → #53 PR dev/x → main (depends_on #45) → #54 human: merge web PR (merge_for #53)
 ```
 
 ### Plan the whole graph up front — not in installments
@@ -356,8 +359,8 @@ the owner clicking **Mark merged** in the project's My work tab. So wire the nex
 straight to the agent ticket that opens the PR; never plan a "review and merge" ticket between
 them. (A project can turn this off with `require_merge`; then dependents start on completion.)
 **The one exception:** the final PR from a workstream's integration branch to the default branch
-is followed by a human review/merge ticket (see "Git flow" above). It is the user's review of the
-whole workstream, not a per-ticket merge.
+is followed by a human review/merge ticket (see "Git flow" above), linked to the PR ticket with
+`merge_for`. It is the user's review of the whole workstream, not a per-ticket merge.
 
 Two plan shapes need the next ticket before the merge to main. Mark them with metadata (inherited
 project → epic → story → ticket; it never needs re-approval):
@@ -387,7 +390,8 @@ project → epic → story → ticket; it never needs re-approval):
   (`amp_block_task`), and you answer it. Human tickets are steps you can see at plan time.
 - **Merging a PR.** A done ticket with a PR shows Merge needed, and its dependents wait on the
   merge (above). Its owner records it, or the webhook or CI does. Except the final
-  integration-branch PR to the default branch: that one gets a human `approval` ticket.
+  integration-branch PR to the default branch: that one gets a human `approval` ticket carrying
+  `merge_for: <the final PR ticket's ref or id>`.
 - **Approving a mockup.** That's the design ticket's artifact review.
 - **Approving the plan.** Each person approves their own tickets in AMP's web UI (the project's
   My work tab, "Approve"); a lead may approve on someone's behalf. It isn't a ticket, and no agent

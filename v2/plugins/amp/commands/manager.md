@@ -346,7 +346,9 @@ turn, and tell your user what you changed:
 - **Merges: only the final one.** Merges into a non-default branch are agent work, never a human
   ticket (see "Merging" below). The one exception is the final PR per repo to the default
   branch: plan one human review/merge ticket (`human_reason: approval`, owned by your user) after
-  each of those, and wire anything that must run after the merge to it.
+  each of those, with `metadata: {"merge_for": <ref or id of that final PR ticket>}` (so
+  check_plan doesn't flag `unlinked_merge_step` and a recorded merge completes it), and wire
+  anything that must run after the merge to it.
 - **How:** `performer: "human"`, a `human_reason`, and the person as `owner`. Wire it into
   `depends_on` both ways, so the agent work after it waits for them. See "People in the loop" in
   the `amp-planning` skill.
@@ -381,7 +383,10 @@ on `gh`'s default base):
   it with `amp_report_merged` (or `amp_report_run(task_id, outcome="completed", merged=true,
   commit=<merge sha>)`); a second report is a no-op. Never force-push a shared branch.
 - **Default base (`main` or whatever the repo's default is): never.** No agent, you included,
-  pushes to the default branch, merges a PR into it, or records that merge as done.
+  pushes to the default branch or merges a PR into it; a person does. When your user tells you
+  they merged it, record that with `amp_report_merged` (the merge commit, or
+  `branch=<integration branch>` for the whole chain). Never pass `base_branch=<default>` with
+  `merged=true`: AMP holds that run as Merge needed.
 - **Exactly one final PR per repo.** Integration branches are the default for every workstream:
   one per repo it touches (see "Git flow" in the `amp-planning` skill). Only the workstream's
   designated final ticket in each repo opens the PR from its integration branch to the default
@@ -391,8 +396,9 @@ on `gh`'s default base):
 Work still waiting on a merge (in practice, that final PR) shows as Merge needed: in
 `amp_list_unmerged` (with its `merge_state`) and as `merge` items in `waiting_on_people`. Its
 dependents wait ("Waiting on merge of #N") until the merge is recorded, once, by whichever comes
-first: the project's GitHub webhook, CI calling `amp_report_merged`, or the owner clicking **Mark
-merged** in the project's My work tab. Tell your user what's waiting to merge at the end of a pass,
+first: the project's GitHub webhook, CI calling `amp_report_merged`, the owner clicking **Mark
+merged** in the project's My work tab, or you calling `amp_report_merged` when the person tells
+you they merged it. Tell your user what's waiting to merge at the end of a pass,
 with the PR links.
 
 Two metadata keys shape the gate. Neither needs re-approval:
