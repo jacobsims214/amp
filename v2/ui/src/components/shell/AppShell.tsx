@@ -203,7 +203,7 @@ export function AppShell() {
                 <Group collapsed>Project</Group>
                 {PROJECT_VIEWS.map(v => (
                   <NavItem {...item} key={v.label} to={viewLink(currentId, v.view, location.search)} label={v.label} icon={v.icon}
-                    badge={v.badge ? waitIn(currentId) : undefined} className="pl-5" />
+                    badge={v.badge ? waitIn(currentId) : undefined} />
                 ))}
               </>
             )}
