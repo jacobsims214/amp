@@ -302,6 +302,13 @@ impl SelectionLayer {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The last render's work as (rows stripped, rows painted) (#6107; read by the
+    /// long-transcript regression test, AMP #6124).
+    pub fn last_work(&self) -> (usize, usize) {
+        let state = self.state();
+        (state.stripped, state.painted)
+    }
+
     /// Button down at content cell `at`: a pending press, nothing selected or painted yet.
     pub fn start(&self, at: selection::Pos) {
         self.state().press = Some(Press::down(at));

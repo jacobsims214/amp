@@ -951,6 +951,18 @@ impl ChatView {
         self.transcript.revision()
     }
 
+    /// How many times the transcript rebuilt its joined rows ([`Transcript::builds`]); a
+    /// repaint or a scroll with nothing changed adds none (AMP #6124).
+    pub fn transcript_builds(&self) -> u64 {
+        self.transcript.builds()
+    }
+
+    /// The selection layer's last render as (rows stripped, rows painted)
+    /// ([`SelectionLayer::last_work`], AMP #6124).
+    pub fn selection_work(&self) -> (usize, usize) {
+        self.selection.last_work()
+    }
+
     /// The transcript's scroll position: PageUp/PageDown, Ctrl+U/Ctrl+D, End, the wheel, and
     /// the "↓ new output" pill (#2185).
     pub fn scroll(&self) -> &TranscriptScroll {

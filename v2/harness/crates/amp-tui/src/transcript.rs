@@ -1965,6 +1965,12 @@ impl Transcript {
         self.revision.load(Ordering::Acquire)
     }
 
+    /// How many times the joined runs were rebuilt: a repaint with nothing changed adds none
+    /// (instrumentation for the long-transcript regression test, AMP #6124).
+    pub fn builds(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
+    }
+
     pub fn add_child(&self, entry: Arc<dyn Component>) {
         self.entries.add_child(entry);
         self.bump();
