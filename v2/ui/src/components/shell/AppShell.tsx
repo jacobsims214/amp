@@ -88,7 +88,7 @@ function NavItem({ to, label, icon, badge, end = false, title, className, childr
         <Tooltip.Content
           side="right"
           sideOffset={8}
-          className="z-50 px-2 py-1 bg-ink text-on-ink text-[12px] rounded-sm shadow-[0_2px_8px_rgba(22,24,27,0.16)] select-none"
+          className="z-50 px-2 py-1 bg-ink text-bg text-[12px] rounded-sm shadow-[0_2px_8px_rgba(22,24,27,0.16)] select-none"
           aria-label={title || label}
         >
           {title || label}
