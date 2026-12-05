@@ -274,10 +274,11 @@ spec:
             httpGet: { path: /ready, port: rest }
             initialDelaySeconds: 5
             periodSeconds: 5
-          # Deep liveness (AMP #6150/#6152): /health/deep answers 503 only after
-          # two consecutive missed checks (1s per-actor deadline), and kubelet
-          # needs 3 failed probes 20s apart on top, so a restart takes about a
-          # minute of a truly wedged process, never one slow probe.
+          # Deep liveness (AMP #6150/#6152, #6177): /health/deep answers 503
+          # only when a project actor has been stuck on one message for longer
+          # than actor.WedgeAfter (5 minutes); a slow or busy actor never fails
+          # it. Kubelet then needs 3 failed probes 20s apart on top, so a
+          # restart takes 5+ minutes of a truly wedged actor, never one slow probe.
           livenessProbe:
             httpGet: { path: /health/deep, port: rest }
             initialDelaySeconds: 10
