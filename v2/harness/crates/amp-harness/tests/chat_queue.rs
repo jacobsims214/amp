@@ -47,7 +47,7 @@ use amp_core::{
     supervisor::{DispatchMode, ManagerContext, Supervisor, SupervisorConfig, WorkerHooks},
 };
 use amp_mcp::{AmpMcpClient, ClientOptions};
-use amp_tui::{Shell, ShellInfo, WAKE_LIMIT, WAKE_PROMPT};
+use amp_tui::{Shell, ShellInfo, WAKE_PROMPT, WAKE_WINDOW};
 use common::{MockAmp, Running, spawn};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rpi_agent::AgentEvent;
@@ -935,12 +935,16 @@ async fn a_remote_prompt_in_the_queue_takes_the_end_instead_of_a_wake() {
     link.disable().await;
 }
 
+/// The cap the loop-guard test sets (AMP #6110: the default, 0, never caps).
+const WAKE_LIMIT: usize = 5;
+
 /// AMP #2891's loop guard: a manager that launches another worker on every turn, each ending at
 /// once, gets WAKE_LIMIT automatic turns and then a warning, not an endless loop. The last end
 /// waits for the person, whose prompt carries it and lets automatic turns start again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_loop_guard_stops_automatic_turns_until_the_person_speaks() {
     let mut r = rig("wake-loop").await;
+    r.shell.set_wake_limit(WAKE_LIMIT, WAKE_WINDOW);
     for id in LOOP..LOOP + 20 {
         r.open_gate(id);
     }

@@ -669,10 +669,9 @@ pub const WAKE_PROMPT: &str = "[amp-harness] Workers you launched have ended: th
 /// #2891): ends that land close together give one turn.
 pub const WAKE_SETTLE: Duration = Duration::from_millis(500);
 
-/// The loop guard on automatic turns (AMP #2891): at most [`WAKE_LIMIT`] of them within
-/// [`WAKE_WINDOW`] with no prompt from the person. One more pauses waking until the person sends
-/// a prompt; the ends wait for that prompt's turn, as when the switch is off.
-pub const WAKE_LIMIT: usize = 5;
+/// The default window of the loop guard on automatic turns (AMP #2891, #6110): `[manager]
+/// wake_window_minutes`' default. The limit itself is a runtime setting ([`WakeGuard::new`],
+/// [`Shell::set_wake_limit`]) whose default, 0, means no cap.
 pub const WAKE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// The transcript line above an automatic turn (AMP #2891): what started it, so it is not taken
@@ -689,12 +688,13 @@ pub fn wake_notice(ended: usize) -> String {
     )
 }
 
-/// The warning when the loop guard stops waking the manager (AMP #2891).
-pub fn wake_paused_notice(ended: usize) -> String {
+/// The warning when the loop guard stops waking the manager (AMP #2891): the `limit` and
+/// `window` it tripped on (AMP #6110).
+pub fn wake_paused_notice(ended: usize, limit: usize, window: Duration) -> String {
     format!(
-        "⏸ The manager started {WAKE_LIMIT} turns by itself in the last {} minutes with no \
+        "⏸ The manager started {limit} turns by itself in the last {} minutes with no \
          prompt from you, so it stops waking for worker ends. {} for your next prompt.",
-        WAKE_WINDOW.as_secs() / 60,
+        window.as_secs() / 60,
         if ended == 1 {
             "One ended worker waits".to_owned()
         } else {
@@ -703,11 +703,17 @@ pub fn wake_paused_notice(ended: usize) -> String {
     )
 }
 
-/// The loop guard on the automatic turns worker ends start (AMP #2891). A prompt from the person
-/// resets it ([`WakeGuard::reset`]).
-#[derive(Debug, Default)]
+/// The loop guard on the automatic turns worker ends start (AMP #2891): at most `limit` of them
+/// within `window` with no prompt from the person; one more pauses waking until the person sends
+/// a prompt, and the ends wait for that prompt's turn, as when the switch is off. A `limit` of 0
+/// (the default, AMP #6110) never caps. A prompt from the person resets it ([`WakeGuard::reset`]).
+#[derive(Debug)]
 pub struct WakeGuard {
-    /// When the automatic turns since the person's last prompt started, within [`WAKE_WINDOW`].
+    /// How many automatic turns may start within `window`; 0 = unlimited.
+    limit: usize,
+    /// The window `limit` counts automatic turns in.
+    window: Duration,
+    /// When the automatic turns since the person's last prompt started, within `window`.
     times: std::collections::VecDeque<Instant>,
     /// Tripped: no automatic turn until the person's next prompt.
     paused: bool,
@@ -724,19 +730,57 @@ pub enum WakeVerdict {
     Paused,
 }
 
+impl Default for WakeGuard {
+    /// Unlimited, with the default window ready for when a limit is set.
+    fn default() -> Self {
+        Self::new(0, WAKE_WINDOW)
+    }
+}
+
 impl WakeGuard {
+    /// A guard allowing `limit` automatic turns within `window`; `limit` 0 never caps.
+    pub fn new(limit: usize, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            times: std::collections::VecDeque::new(),
+            paused: false,
+        }
+    }
+
+    /// Changes the cap (AMP #6110). The turns already counted keep counting against the new one;
+    /// a guard that already tripped stays paused until the person's prompt.
+    pub fn set_limit(&mut self, limit: usize, window: Duration) {
+        self.limit = limit;
+        self.window = window;
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
     pub fn allow(&mut self, now: Instant) -> WakeVerdict {
         if self.paused {
             return WakeVerdict::Paused;
         }
+        if self.limit == 0 {
+            // Unlimited: nothing to count (and nothing to grow).
+            self.times.clear();
+            return WakeVerdict::Wake;
+        }
+        let window = self.window;
         while self
             .times
             .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= WAKE_WINDOW)
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
         {
             self.times.pop_front();
         }
-        if self.times.len() >= WAKE_LIMIT {
+        if self.times.len() >= self.limit {
             self.paused = true;
             return WakeVerdict::Trip;
         }
@@ -3842,6 +3886,13 @@ impl Shell {
         self.wake_on_end = on;
     }
 
+    /// `[manager] wake_limit` / `wake_window_minutes` (AMP #6091, #6110): at most `limit`
+    /// automatic turns within `window` with no prompt from the person; `limit` 0 (the default)
+    /// never caps.
+    pub fn set_wake_limit(&mut self, limit: usize, window: Duration) {
+        self.wake_guard.set_limit(limit, window);
+    }
+
     /// Whether the loop guard has stopped automatic turns until the person's next prompt.
     pub fn wake_paused(&self) -> bool {
         self.wake_guard.is_paused()
@@ -3881,7 +3932,11 @@ impl Shell {
         match self.wake_guard.allow(now) {
             WakeVerdict::Paused => false,
             WakeVerdict::Trip => {
-                self.view.add_warning(&wake_paused_notice(pending));
+                self.view.add_warning(&wake_paused_notice(
+                    pending,
+                    self.wake_guard.limit(),
+                    self.wake_guard.window(),
+                ));
                 true
             }
             WakeVerdict::Wake => {
@@ -7208,40 +7263,84 @@ mod tests {
         assert_eq!(request_overhead(0, &conversation), 0);
     }
 
-    /// AMP #2891's loop guard: at most WAKE_LIMIT automatic turns within WAKE_WINDOW; the next
-    /// trips it once and it stays paused (silently) until the person's prompt resets it. Turns
-    /// older than the window stop counting.
+    /// AMP #2891's loop guard: at most `limit` automatic turns within the window; the next trips
+    /// it once and it stays paused (silently) until the person's prompt resets it. Turns older
+    /// than the window stop counting. AMP #6110: the limit and window are runtime settings.
     #[test]
     fn the_wake_guard_caps_automatic_turns_until_the_person_speaks() {
-        use super::{WAKE_LIMIT, WAKE_WINDOW, WakeGuard, WakeVerdict};
+        use super::{WakeGuard, WakeVerdict};
         use std::time::{Duration, Instant};
 
+        const LIMIT: usize = 3;
+        let window = Duration::from_secs(4 * 60);
         let t0 = Instant::now();
-        let mut g = WakeGuard::default();
-        for i in 0..WAKE_LIMIT {
+        let mut g = WakeGuard::new(LIMIT, window);
+        for i in 0..LIMIT {
             assert_eq!(
                 g.allow(t0 + Duration::from_secs(i as u64)),
                 WakeVerdict::Wake
             );
         }
+        // The N+1th within the window trips it.
         assert_eq!(g.allow(t0 + Duration::from_secs(30)), WakeVerdict::Trip);
         assert!(g.is_paused());
         // Paused stays paused, even once the window has passed: only the person resumes it.
-        assert_eq!(g.allow(t0 + WAKE_WINDOW * 2), WakeVerdict::Paused);
+        assert_eq!(g.allow(t0 + window * 2), WakeVerdict::Paused);
         g.reset();
         assert!(!g.is_paused());
-        assert_eq!(g.allow(t0 + WAKE_WINDOW * 2), WakeVerdict::Wake);
+        assert_eq!(g.allow(t0 + window * 2), WakeVerdict::Wake);
 
         // Spread out over more than the window, automatic turns go on: a long plan whose
         // workers take minutes each never trips it.
-        let mut g = WakeGuard::default();
-        let every = WAKE_WINDOW / WAKE_LIMIT as u32 + Duration::from_secs(1);
-        for i in 0..(WAKE_LIMIT * 3) {
+        let mut g = WakeGuard::new(LIMIT, window);
+        let every = window / LIMIT as u32 + Duration::from_secs(1);
+        for i in 0..(LIMIT * 3) {
             assert_eq!(
                 g.allow(t0 + every * i as u32),
                 WakeVerdict::Wake,
                 "turn {i}"
             );
+        }
+
+        // A tighter window counts only what falls inside it.
+        let mut g = WakeGuard::new(2, Duration::from_secs(60));
+        assert_eq!(g.allow(t0), WakeVerdict::Wake);
+        assert_eq!(g.allow(t0 + Duration::from_secs(61)), WakeVerdict::Wake);
+        assert_eq!(g.allow(t0 + Duration::from_secs(62)), WakeVerdict::Wake);
+        assert_eq!(g.allow(t0 + Duration::from_secs(63)), WakeVerdict::Trip);
+    }
+
+    /// AMP #6110: limit 0 (the default) never caps, however many automatic turns start at once;
+    /// setting a limit later caps from there, and setting 0 again lifts it.
+    #[test]
+    fn the_wake_guard_with_limit_zero_never_pauses() {
+        use super::{WAKE_WINDOW, WakeGuard, WakeVerdict};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut g = WakeGuard::default();
+        assert_eq!((g.limit(), g.window()), (0, WAKE_WINDOW));
+        for i in 0..1_000u64 {
+            assert_eq!(
+                g.allow(t0 + Duration::from_millis(i)),
+                WakeVerdict::Wake,
+                "turn {i}"
+            );
+        }
+        assert!(!g.is_paused());
+        let mut g = WakeGuard::new(0, Duration::from_secs(60));
+        for _ in 0..100 {
+            assert_eq!(g.allow(t0), WakeVerdict::Wake);
+        }
+
+        g.set_limit(2, Duration::from_secs(60));
+        assert_eq!(g.allow(t0), WakeVerdict::Wake);
+        assert_eq!(g.allow(t0), WakeVerdict::Wake);
+        assert_eq!(g.allow(t0), WakeVerdict::Trip);
+        g.reset();
+        g.set_limit(0, Duration::from_secs(60));
+        for _ in 0..100 {
+            assert_eq!(g.allow(t0), WakeVerdict::Wake);
         }
     }
 
@@ -7262,8 +7361,12 @@ mod tests {
         );
         assert!(one.contains("not a prompt from you"), "{one}");
         assert!(wake_notice(3).contains("3 workers you launched"));
-        let paused = wake_paused_notice(2);
+        let paused = wake_paused_notice(2, 7, std::time::Duration::from_secs(15 * 60));
         assert!(paused.contains("stops waking"), "{paused}");
+        assert!(
+            paused.contains("started 7 turns by itself in the last 15 minutes"),
+            "{paused}"
+        );
         assert!(
             paused.contains("2 ended workers wait for your next prompt"),
             "{paused}"
