@@ -556,24 +556,53 @@ fn check_workers(inputs: &Inputs) -> Vec<Problem> {
     }
 }
 
-/// `[manager]` (#2425, #2891): `auto_resume_on_approval` and `wake_on_worker_end`, booleans.
+/// `[manager]` (#2425, #2891, #6109): `auto_resume_on_approval` and `wake_on_worker_end`
+/// (booleans), `wake_limit` (0 or more, 0 = unlimited) and `wake_window_minutes` (1 or more). Each
+/// setting is checked on its own so every bad value is reported, not only the first; a problem
+/// that isn't about one setting (an unknown key, `[manager]` not a table) is reported once.
 fn check_manager(inputs: &Inputs) -> Vec<Problem> {
+    use crate::approval_wait as aw;
     let Some(text) = &inputs.user_text else {
         return Vec::new();
     };
     let Ok(doc) = toml::from_str::<toml::Table>(text) else {
         return Vec::new();
     };
-    match crate::approval_wait::manager_auto_resume(&doc)
-        .and_then(|_| crate::approval_wait::manager_wake_on_worker_end(&doc))
-    {
-        Ok(_) => Vec::new(),
-        Err(e) => vec![
+    let results: [(&str, Result<(), String>); 4] = [
+        (
+            "auto_resume_on_approval",
+            aw::manager_auto_resume(&doc).map(|_| ()),
+        ),
+        (
+            "wake_on_worker_end",
+            aw::manager_wake_on_worker_end(&doc).map(|_| ()),
+        ),
+        ("wake_limit", aw::manager_wake_limit(&doc).map(|_| ())),
+        (
+            "wake_window_minutes",
+            aw::manager_wake_window_minutes(&doc).map(|_| ()),
+        ),
+    ];
+    let mut seen: Vec<String> = Vec::new();
+    let mut problems = Vec::new();
+    for (name, result) in results {
+        let Err(e) = result else { continue };
+        if seen.contains(&e) {
+            continue;
+        }
+        let key = if e.starts_with(&format!("[manager] {name}:")) {
+            format!("manager.{name}")
+        } else {
+            "manager".to_string()
+        };
+        problems.push(
             Problem::error("manager", Layer::User, clean(&e))
                 .file(inputs.user_file())
-                .key("manager"),
-        ],
+                .key(key),
+        );
+        seen.push(e);
     }
+    problems
 }
 
 /// `[tools]` and `[secrets]` as a session reads them.
@@ -828,6 +857,58 @@ mod tests {
         );
         assert!(r.ok && r.problems.is_empty(), "{:?}", r.problems);
         assert!(r.user_file_found && r.repo_file_found);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #6109: `[manager] wake_limit` (0 or more) and `wake_window_minutes` (1 or more) are
+    /// checked, and a bad value in each is reported on its own key.
+    #[test]
+    fn manager_wake_keys_are_checked() {
+        let d = dir("manager-wake");
+        let r = run(
+            &d,
+            Some("[manager]\nwake_limit = 0\nwake_window_minutes = 15\n"),
+            None,
+        );
+        assert!(find(&r, "manager").is_empty(), "{:?}", r.problems);
+        let r = run(
+            &d,
+            Some("[manager]\nwake_limit = 25\nwake_window_minutes = \"1\"\n"),
+            None,
+        );
+        assert!(find(&r, "manager").is_empty(), "{:?}", r.problems);
+
+        let r = run(
+            &d,
+            Some("[manager]\nwake_limit = -1\nwake_window_minutes = 0\n"),
+            None,
+        );
+        assert!(!r.ok);
+        let m = find(&r, "manager");
+        assert_eq!(m.len(), 2, "{m:?}");
+        let limit = m
+            .iter()
+            .find(|p| p.key.as_deref() == Some("manager.wake_limit"))
+            .expect("wake_limit problem");
+        assert_eq!(limit.severity, Severity::Error);
+        assert!(limit.message.contains("too small"), "{limit:?}");
+        let window = m
+            .iter()
+            .find(|p| p.key.as_deref() == Some("manager.wake_window_minutes"))
+            .expect("wake_window_minutes problem");
+        assert!(window.message.contains("use 1 or more"), "{window:?}");
+
+        let r = run(&d, Some("[manager]\nwake_limit = \"lots\"\n"), None);
+        let m = find(&r, "manager");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].key.as_deref(), Some("manager.wake_limit"));
+        assert!(m[0].message.contains("not a whole number"), "{:?}", m[0]);
+
+        // An unknown key is one problem, not one per setting.
+        let r = run(&d, Some("[manager]\nwake_limt = 3\n"), None);
+        let m = find(&r, "manager");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].key.as_deref(), Some("manager"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
