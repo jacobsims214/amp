@@ -17,13 +17,62 @@ recorded, by any route.
 The gate decides what merges hold up; the alert policy decides who is told about them. They are
 computed separately, and one never changes the other (see "Alerts are not the gate" below).
 
+## Who merges what
+
+Agents merge into integration branches. A person merges into the default branch, once per repo
+per workstream. This is the default git flow every plan uses (`amp-planning` → "Git flow").
+
+- **Agents land their own work on the workstream's integration branch.** Each ticket works on
+  its own branch (`amp-<id>`, in a worktree), rebases onto the latest integration branch, and
+  pushes fast-forward into it. A non-default branch needs no PR. The ticket completes with
+  `branch`, `commit`, `base_branch=<integration branch>`, `pushed=true` and `merged=true`.
+  The server records that merge itself: the ticket reads merged, the tickets after it start,
+  and no person gets a Merge item.
+- **An agent never merges into the default branch.** Workers don't push to it, don't open a PR
+  to it (except the designated final ticket below), and don't force-push the integration branch.
+  The server enforces the default-branch half. An agent's run or completion that says
+  `merged=true` with `base_branch` set to the default branch is **not** recorded as a merge. That
+  covers `amp_complete_task` and `amp_report_run` called with an agent's token, on an agent
+  ticket. The default branch is the effective `default_branch` metadata when set, else `main` or
+  `master`. The run is stored with `merged=false` and a note, and the ticket stays **Merge
+  needed** for a person (`Service.agentMergeOnDefault`, `holdAgentDefaultMerge` in
+  `v2/amp-api/internal/service/merge.go`; the guard at the top of `RecordRun` in `runs.go`).
+- **Exactly one PR per repo goes to the default branch.** The workstream's last agent ticket in
+  each repo opens it, from that repo's integration branch to the detected default branch. Never
+  rely on `gh`'s default base. A human ticket follows it ("Review and merge PR <repo>:
+  <integration branch> → <default>"), and the user merges it. That is the only merge a person
+  does for the workstream.
+- **Recording a merge a person made still works from every route.** **Mark merged** in the UI,
+  the GitHub webhook, and `amp_report_merged` (CI, or an agent told "I merged it") don't pass
+  through the agent guard. They carry no `base_branch`, so merging the integration PR on GitHub, or
+  `amp_report_merged(branch="<integration branch>", merge_commit=<sha>)`, records the whole chain.
+
+### A workstream across several repos
+
+Each repo the workstream touches gets its own integration branch. Use the same name in every
+repo, so the epic's `integration_branch` metadata stays one value. Each repo also gets its own
+final PR ticket and its own human merge ticket. Every ticket names its repo in its description
+and in its "Files touched" paths. When one repo has to merge first (an API before the client that
+calls it), wire the final PR tickets and the human merge tickets with `depends_on` in that order.
+The human tickets' briefs say the merge order.
+
+```
+Repo api:  #40 build → #41 build → #42 review → #43 test → #44 PR dev/x → main → #45 human: merge api PR
+Repo web:  #50 build → #51 review → #52 test → #53 PR dev/x → main (depends_on #45) → #54 human: merge web PR
+```
+
+Inside each repo, #40–#43 and #50–#52 merge themselves into `dev/x` with `merged=true` and ask
+no one. Only #45 and #54 are a person's merges.
+
 ## Merge needed
 
 When a ticket completes with work that has to be merged, it is **Done · Merge needed**. Work has
 to be merged when its run opened a pull request or pushed a branch (`pr_url`, or `branch` with
 `pushed: true` — recorded via `amp_complete_task` or `amp_report_run`), the project requires merges
 and did when the ticket completed, the work is an agent's (a person's ticket never gates), and the
-work didn't land on the ticket's integration branch.
+work didn't land on the ticket's integration branch. A run that says `merged=true` opens nothing.
+The one exception is an agent's `merged=true` onto the default branch: that is held as Merge
+needed (see "Who merges what").
 
 - **The tickets that depend on it wait for the merge.** They show "Waiting on merge of #N (PR …)"
   and become ready once it's recorded.
@@ -49,11 +98,16 @@ is true:
 | **a rule requires your approval** — the rule box names the ruleset and what it demands | the PR targets another branch, and a repository rule requires *your* approval. **Not reachable today**: AMP can't yet tell whose approval a rule wants (below), so a demanding rule currently lands on unknown | **Review and approve PR #N ↗** only. **Mark merged** and **Not needed** are absent: the approval happens on GitHub, and the webhook records the merge afterwards |
 | **unknown** — warn chip `default: main · rules: unknown`, or `default branch & rules: unknown` | the evidence is missing, stale, partial or ambiguous | the card as it was built, with the warning: **Review PR ↗**, **Mark merged**, **Not needed**. Shown, never hidden |
 
+These arms only apply to work that is still Merge needed. An agent that merged its own work into
+a non-default integration branch and completed with `merged=true` has nothing here: the merge is
+already recorded, so there is no item to classify (see "Who merges what").
+
 Two further outcomes ask nobody, and so never appear as a Merge item at all:
 
 - **Internal** — the PR targets a branch that isn't the default, and complete, fresh evidence
   proves no rule requires anyone. Landing on an integration branch is agent organization: there
-  is no acknowledgement, no chore, and no card. Two things can keep a merge out of this arm: a
+  is no acknowledgement, no chore, and no card. The agent that opened such a PR may merge it
+  itself and record `merged=true`. Two things can keep a merge out of this arm: a
   rule that *does* demand an approval (with AMP unable to attribute it to a person, such a PR lands
   on **unknown**), and an *unprotected* target branch — see "What stays unknown" for why that is
   the common case.
@@ -250,14 +304,16 @@ including after the fact, on tickets whose work is already up.
 An epic or story whose tickets first land on a shared branch, with one PR taking that branch to
 main at the end, sets `integration_branch: "<branch>"`.
 
-- **Reporting the destination is what makes it work.** A worker says `branch=<branch>` when it
-  merged or pushed straight into it, or `base_branch=<branch>` with its `pr_url` when it opened a
-  PR into it. The server reads exactly that (`domain.Run.LandsOn`): a run whose `base_branch` is the
+- **Reporting the destination is what makes it work.** A worker that merged its work into the
+  branch (rebased and pushed fast-forward) reports `base_branch=<branch>`, `pushed=true`,
+  `merged=true`: its ticket reads merged at once. A worker that opened a PR into it reports
+  `base_branch=<branch>` with its `pr_url`. A run with no `base_branch` and no PR whose `branch` is
+  the integration branch also counts as landing there. The server reads exactly that (`domain.Run.LandsOn`): a run whose `base_branch` is the
   integration branch belongs there — so its ticket holds nothing, and the next ticket starts on
   completion. A PR whose head is that branch and whose base is something else, or says nothing, is
   the branch's own PR to main and gates as usual.
-- **It stays unmerged until the branch reaches main.** The ticket is listed by
-  `amp_list_unmerged` with merge state `none` (it awaits a merge, but holds nothing). One
+- **Without `merged=true` it stays unmerged until the branch reaches main.** The ticket is
+  listed by `amp_list_unmerged` with merge state `none` (it awaits a merge, but holds nothing). One
   `amp_report_merged(branch="<branch>")`, or the webhook seeing the integration PR merge, records
   the whole chain.
 - **A correction releases a false gate.** A run reported after completion that turns out to land
@@ -271,7 +327,8 @@ main at the end, sets `integration_branch: "<branch>"`.
   quiet — it is either a rule alert or, while AMP can't attribute the rule to a person, unknown.
 
 **An integration branch is agent organization, not a person's chore.** Landing on it asks nothing
-of anyone. There is no acknowledgement for it, and it never appears as a Merge item.
+of anyone. There is no acknowledgement for it, and it never appears as a Merge item. A person's
+one merge is the integration branch's own PR to the default branch.
 
 ### A review of an open PR
 
@@ -333,7 +390,10 @@ happened.
 3. **Mark merged**, by a person in My work or the ticket panel. Your agent can record it too, with
    `amp_report_run(task_id, outcome="completed", merged=true, commit=<merge sha>)`, when you tell
    it you merged. Recording a merge is a fact about the code, so anyone on the project may report
-   it, and a repeat is a no-op.
+   it, and a repeat is a no-op. The one thing an agent's `amp_report_run` can't do is claim
+   `merged=true` with `base_branch` set to the default branch: that run is held as Merge needed
+   (see "Who merges what"). To record a merge a person made to the default branch, leave
+   `base_branch` out, or use `amp_report_merged` with the merge commit.
 
 `amp_list_unmerged(project_id)` lists the unmerged work: for each done ticket, the run that put it
 up, with the ticket's `merge_state` — `needed` (Merge needed), `abandoned` (the PR was closed
