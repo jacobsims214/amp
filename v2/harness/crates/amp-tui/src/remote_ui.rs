@@ -17,7 +17,8 @@
 //!   1234-5678 [y/N]`. Only this keyboard answers it ([`crate::Shell::key`]); `y` allows, any
 //!   other key (Enter too) refuses, and so does no answer before it expires.
 //! - The link's notices (timeouts, Disconnect, revoke, login problems) go in the transcript as
-//!   they come, and so do the losing and regaining of the connection.
+//!   they come. Losing and regaining the connection only changes the badge (#6088): no chat
+//!   line, so a long session's reconnects don't fill the transcript.
 //! - Remote prompts show tagged `[remote: <device>]` ([`crate::view::ChatView::add_user_tagged`]);
 //!   one that has to wait for the running reply shows as queued.
 
@@ -68,8 +69,6 @@ pub(crate) struct RemoteUi {
     last: RemoteState,
     /// A `/remote` command's call is running.
     pub(crate) busy: bool,
-    /// The chat said the connection was lost (so it says when it is back).
-    lost: bool,
 }
 
 /// What the link's events mean for the chat (applied by the shell).
@@ -95,7 +94,6 @@ impl RemoteUi {
             pending: None,
             last: RemoteState::Off { reason: None },
             busy: false,
-            lost: false,
         }
     }
 
@@ -161,7 +159,7 @@ impl RemoteUi {
             && rx.has_changed().unwrap_or(false)
         {
             let now = rx.borrow_and_update().clone();
-            out.extend(self.transition(&now));
+            self.transition(&now);
             out.push(UiEvent::Badge(badge(&now)));
             self.last = now;
         }
@@ -181,37 +179,17 @@ impl RemoteUi {
         out
     }
 
-    /// Lines for a state change the link doesn't announce itself (it does say why it ended).
-    fn transition(&mut self, now: &RemoteState) -> Vec<UiEvent> {
-        let mut out = Vec::new();
-        match (&self.last, now) {
-            (RemoteState::On(a), RemoteState::On(b)) if a.online && !b.online => {
-                self.lost = true;
-                out.push(UiEvent::Line(
-                    NoticeLevel::Warn,
-                    "Remote control lost its connection to AMP; reconnecting. Paired devices see \
-                     the laptop as offline meanwhile."
-                        .to_owned(),
-                ));
+    /// Cleans up after a state change. Online/offline flips post no chat line (#6088): the
+    /// footer badge shows them, and overnight sessions otherwise fill the chat with reconnect
+    /// noise. The link announces itself why remote control ended.
+    fn transition(&mut self, now: &RemoteState) {
+        if let (RemoteState::On(_), RemoteState::Off { .. }) = (&self.last, now) {
+            self.queue_rx = None;
+            self.queued.clear();
+            if let Some(p) = self.pending.take() {
+                let _ = p.answer.send(false);
             }
-            (RemoteState::On(a), RemoteState::On(b)) if !a.online && b.online && self.lost => {
-                self.lost = false;
-                out.push(UiEvent::Line(
-                    NoticeLevel::Info,
-                    "Remote control reconnected.".to_owned(),
-                ));
-            }
-            (RemoteState::On(_), RemoteState::Off { .. }) => {
-                self.lost = false;
-                self.queue_rx = None;
-                self.queued.clear();
-                if let Some(p) = self.pending.take() {
-                    let _ = p.answer.send(false);
-                }
-            }
-            _ => {}
         }
-        out
     }
 }
 
@@ -591,6 +569,43 @@ mod tests {
             badge(&on(1, false, 0)).unwrap(),
             ("REMOTE OFFLINE · reconnecting".into(), BadgeTone::Warn)
         );
+    }
+
+    /// #6088: going offline and back online posts no transcript line; only the badge changes.
+    #[test]
+    fn reconnects_change_the_badge_without_chat_lines() {
+        let (tx, rx) = watch::channel(on(1, true, 0));
+        let mut ui = RemoteUi::new(Err("test".into()), None);
+        ui.state = Some(rx);
+        let no_devices = || Vec::new();
+        let badges = |events: Vec<UiEvent>| -> Vec<Option<String>> {
+            events
+                .into_iter()
+                .map(|e| match e {
+                    UiEvent::Badge(b) => b.map(|(text, _)| text),
+                    UiEvent::Line(_, line) => panic!("unexpected chat line: {line}"),
+                    UiEvent::Pairing => panic!("unexpected pairing"),
+                })
+                .collect()
+        };
+        // Starts online; the first drain only draws the badge.
+        tx.send_modify(|_| {});
+        assert_eq!(
+            badges(ui.drain(0, &no_devices)),
+            [Some("REMOTE ON · 1 device".to_owned())]
+        );
+        for _ in 0..3 {
+            tx.send(on(1, false, 0)).unwrap();
+            assert_eq!(
+                badges(ui.drain(0, &no_devices)),
+                [Some("REMOTE OFFLINE · reconnecting".to_owned())]
+            );
+            tx.send(on(1, true, 0)).unwrap();
+            assert_eq!(
+                badges(ui.drain(0, &no_devices)),
+                [Some("REMOTE ON · 1 device".to_owned())]
+            );
+        }
     }
 
     /// #4901: the code of a real link is drawn at 80x24 and every wider window; only a window
