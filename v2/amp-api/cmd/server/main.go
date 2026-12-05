@@ -481,6 +481,12 @@ func main() {
 			fmt.Fprint(w, `{"status":"ok"}`)
 		}
 	})
+	// Deep liveness (#6150): 503 when a loaded project actor misses two
+	// pings in a row or the database pool is exhausted. Only pings actors
+	// already running here; never spawns or wakes one.
+	mux.Handle(deepHealthPath, newDeepHealth(registry.PingLoaded, func() poolSnapshot {
+		return snapshotPool(repo.PoolStat())
+	}))
 
 	corsMiddleware := cors.New(cors.Options{
 		AllowedOrigins: []string{"*"},
@@ -564,7 +570,7 @@ func envOrDefault(key, def string) string {
 func authExceptHealth(v *auth.Verifier, next http.Handler) http.Handler {
 	authed := v.Middleware(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" || r.URL.Path == "/ready" || strings.HasPrefix(r.URL.Path, api.GitHubHookPrefix) ||
+		if r.URL.Path == "/health" || r.URL.Path == "/ready" || r.URL.Path == deepHealthPath || strings.HasPrefix(r.URL.Path, api.GitHubHookPrefix) ||
 			strings.HasPrefix(r.URL.Path, api.ReceiptUploadPrefix) || strings.HasPrefix(r.URL.Path, api.ArtifactUploadPrefix) {
 			next.ServeHTTP(w, r)
 			return

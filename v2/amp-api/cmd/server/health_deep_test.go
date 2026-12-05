@@ -1,0 +1,104 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	protoactor "github.com/asynkron/protoactor-go/actor"
+	"github.com/simstech/amp-api/internal/actor"
+)
+
+func probe(t *testing.T, h http.Handler) (int, deepHealthBody) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, deepHealthPath, nil))
+	var body deepHealthBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	return rec.Code, body
+}
+
+// A project actor that misses one ping is only slow; missing two probes in
+// a row makes the replica unhealthy (503); answering again clears it.
+func TestDeepHealthWedgedActor(t *testing.T) {
+	wedged := true
+	ping := func(time.Duration) map[int]error {
+		res := map[int]error{1: nil, 7: nil}
+		if wedged {
+			res[7] = fmt.Errorf("touch project 7: %w", actor.ErrNoReply)
+		}
+		return res
+	}
+	h := newDeepHealth(ping, nil)
+
+	code, body := probe(t, h)
+	if code != http.StatusOK || body.Status != "ok" || len(body.SlowActors) != 1 || body.SlowActors[0] != 7 {
+		t.Fatalf("first miss: %d %+v, want 200 with project 7 slow", code, body)
+	}
+	code, body = probe(t, h)
+	if code != http.StatusServiceUnavailable || body.Status != "unhealthy" || len(body.WedgedActors) != 1 || body.WedgedActors[0] != 7 {
+		t.Fatalf("second miss: %d %+v, want 503 with project 7 wedged", code, body)
+	}
+	wedged = false
+	if code, body = probe(t, h); code != http.StatusOK || len(body.WedgedActors) != 0 {
+		t.Fatalf("after recovery: %d %+v, want 200", code, body)
+	}
+	if body.ActorsLoaded != 2 || body.Goroutines <= 0 {
+		t.Errorf("body = %+v, want 2 actors loaded and a goroutine count", body)
+	}
+}
+
+// Wired to a real Registry with nothing loaded: healthy, and the probe
+// spawns nothing. (A stalled real actor is covered by
+// internal/actor TestPingLoadedFlagsWedgedActorOnlyAmongLoaded.)
+func TestDeepHealthWithRealRegistry(t *testing.T) {
+	sys := protoactor.NewActorSystem()
+	defer sys.Shutdown()
+	reg := actor.NewRegistry(sys, nil, nil)
+	h := newDeepHealth(reg.PingLoaded, nil)
+	h.timeout = 20 * time.Millisecond
+
+	if code, body := probe(t, h); code != http.StatusOK || body.ActorsLoaded != 0 {
+		t.Fatalf("empty registry: %d %+v, want 200 with no actors", code, body)
+	}
+}
+
+func TestDeepHealthPoolExhaustion(t *testing.T) {
+	ping := func(time.Duration) map[int]error { return nil }
+	cur := poolSnapshot{MaxConns: 4, TotalConns: 4, AcquiredConns: 4, EmptyAcquireCount: 10}
+	h := newDeepHealth(ping, func() poolSnapshot { return cur })
+
+	// First probe has no baseline: full but not judged exhausted.
+	if code, body := probe(t, h); code != http.StatusOK || body.Pool == nil || body.Pool.AcquiredConns != 4 {
+		t.Fatalf("first probe: %d %+v, want 200 with pool stats", code, body)
+	}
+	// Full and acquirers kept waiting since the last probe: exhausted.
+	cur.EmptyAcquireCount = 15
+	if code, body := probe(t, h); code != http.StatusServiceUnavailable || !body.PoolExhausted {
+		t.Fatalf("exhausted pool: %d %+v, want 503", code, body)
+	}
+	// Full but nobody waited since: busy, not exhausted.
+	if code, _ := probe(t, h); code != http.StatusOK {
+		t.Fatalf("busy pool with no new waits: %d, want 200", code)
+	}
+	// Free connections: healthy even if waits happened earlier.
+	cur.AcquiredConns, cur.EmptyAcquireCount = 2, 20
+	if code, _ := probe(t, h); code != http.StatusOK {
+		t.Fatalf("pool with free conns: %d, want 200", code)
+	}
+}
+
+// /health/deep, like /health and /ready, is reachable without a token.
+func TestDeepHealthBypassesAuth(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle(deepHealthPath, newDeepHealth(func(time.Duration) map[int]error { return nil }, nil))
+	h := authExceptHealth(nil, mux)
+	if code, _ := probe(t, h); code != http.StatusOK {
+		t.Fatalf("unauthenticated /health/deep = %d, want 200", code)
+	}
+}
