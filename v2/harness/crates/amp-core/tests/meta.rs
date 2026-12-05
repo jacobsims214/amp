@@ -1234,6 +1234,59 @@ async fn a_refresh_stops_at_the_first_timeout_but_not_at_an_amp_error() {
     assert_eq!(meta.snapshot().health.connection, Connection::Ok);
 }
 
+/// AMP #6214: `/ticket N` then `/open`, typed ahead, while the poller is busy with a slow
+/// refresh (legacy MCP, a loaded machine). The poller holds commands until the refresh ends, so
+/// the switch must reach the snapshot before `set_ticket` returns, or `/open` reads no ticket and
+/// opens the project. A later switch also wins over an earlier one still in the queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_switch_is_in_the_snapshot_at_once_even_mid_refresh() {
+    let server = serve(Mock::new(default_board())).await;
+    let mock = &server.mock;
+    mock.delay_ms.store(300, Ordering::SeqCst);
+    let meta = MetaPoller::spawn(
+        Some(client(&server.url).await),
+        MetaOptions {
+            project_marker: None,
+            project_id: Some(2),
+            ticket_id: None,
+            intervals: fast(3_600_000),
+            connector: None,
+            web_url: None,
+        },
+    );
+    // The first refresh is under way (each of its calls takes 300 ms).
+    wait_calls(mock, "the slow first refresh", |m| m.total() >= 1).await;
+
+    meta.set_ticket(Some(2105));
+    assert_eq!(
+        meta.snapshot().ticket_id,
+        Some(2105),
+        "/open right after /ticket 2105"
+    );
+    meta.set_ticket(Some(2106));
+    assert_eq!(meta.snapshot().ticket_id, Some(2106));
+
+    // Once the poller gets to the queued switches, the newest one stands and is fetched.
+    mock.delay_ms.store(0, Ordering::SeqCst);
+    let m = wait_for(&meta, "ticket 2106 loaded", |m| {
+        m.ticket.get().is_some_and(|t| t.id == 2106)
+    })
+    .await;
+    assert_eq!(m.ticket_id, Some(2106));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        meta.snapshot().ticket_id,
+        Some(2106),
+        "an older switch undid a newer one"
+    );
+
+    // `/ticket none` is just as immediate, and clears the old ticket's items.
+    meta.set_ticket(None);
+    let m = meta.snapshot();
+    assert_eq!(m.ticket_id, None);
+    assert!(m.ticket.get().is_none() && m.artifacts.get().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stub_handle_answers_without_amp() {
     let meta = MetaHandle::stub(
