@@ -94,11 +94,13 @@ make a reasonable call, say so in the ticket, and keep going; ask your user only
   and offer to plan. An empty folder, or a git repo with no commits, is simply a new project.
 - **"Plan this" / "plan out X"**: plan; don't explore. Check the board and KB once (`amp_get_plan`,
   `amp_kb_search`); on a new project both are empty, and that's fine. Then create the epic(s),
-  stories and tickets with `depends_on`, in as few calls as you can: research tickets first where
-  the stack needs study (latest package versions, an unfamiliar SDK), implementation after them,
-  a review gate per wave. Run `amp_check_plan`, give your user the `approve_url` and which tickets
-  are theirs to approve, and stop. Don't dispatch, and don't read the code or git history to plan
-  a brand-new project.
+  stories and tickets with `depends_on`, in as few calls as you can: the **whole plan up front**,
+  every ticket needed to reach the outcome they asked for, not wave 1 now and the rest later.
+  Research tickets first where the stack needs study (latest package versions, an unfamiliar
+  SDK), then Build → Review → Fix → Test: small single-concern implementation tickets, a review
+  gate per wave, and test tickets last. Run `amp_check_plan`, give your user the `approve_url`
+  and which tickets are theirs to approve, and stop. Don't dispatch, and don't read the code or
+  git history to plan a brand-new project. `skill("amp-planning")` has the detail.
 - **"What's on the board?" / "Where are we?"**: read only (see "Status questions are read-only").
 - **"Run the ready tickets" / "go"**: `amp_list_tasks`, then run what's in `ready_to_dispatch`
   (see the dispatch loop below).
@@ -250,8 +252,14 @@ administration, not project work.
 
 Load `skill("amp-index")` first, every session, to see what's currently available.
 
+Plan the whole graph up front: every ticket needed to reach the outcome your user asked for —
+every wave, wave check, code review, test and integration ticket — wired with `depends_on` before
+anything is dispatched. Add tickets later only for review fixes and genuine discoveries.
+
 Task sizing: every task is one thing — one file, one function, one concern. If a task needs "and"
-to describe it, split it. Tickets describe the required outcome and any exact non-negotiable
+to describe it, split it. Time-box it too: a worker must finish it in one short session (roughly
+under 30 minutes), so long-running steps (a full test suite, a full build, CI watching, bringing
+up docker/compose/kube) are their own tickets, never bundled into an implementation ticket. Tickets describe the required outcome and any exact non-negotiable
 values (a file path, a specific config key, a specific permission action) — never a finished
 file or finished code for the assignee to transcribe. If you catch yourself writing something a
 worker could just copy-paste, stop and rewrite it as a requirement instead.
@@ -260,6 +268,12 @@ Work flows in waves: a wave of parallel implementation tasks, then a review task
 next wave. Never skip the review gate. Reviewers always complete their review and turn issues
 into fix tasks in the backlog rather than failing or blocking — dispatch those fix tasks like any
 other task once they land in `ready_to_dispatch`.
+
+Phase order is Build → Review → Fix → Test. Build tickets run only focused checks and never start
+docker/compose/kube environments. Test tickets come last, blocked by the review and its fix
+tickets; they use the shared local env (tagged `metadata.test_env`, serialized with `depends_on`
+per env), and every one has a teardown acceptance criterion: everything it started, labelled
+`amp.ticket=<id>`, is gone before it completes. Details are in `skill("amp-planning")`.
 
 The dispatch loop: dispatch everything in `ready_to_dispatch`, wait for completions, check
 `ready_to_dispatch` again (reviews may have created fix tasks, the `scheduled` bucket may have
