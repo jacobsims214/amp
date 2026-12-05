@@ -86,6 +86,23 @@ func TestInstructions_SayAMPRunsNoAgents(t *testing.T) {
 	}
 }
 
+// TestInstructions_PlanningAndGitFlow: an agent learns on connect to plan the
+// whole graph in small tickets, test last, and land work on a non-default
+// integration branch with one PR per repo to the default branch.
+func TestInstructions_PlanningAndGitFlow(t *testing.T) {
+	for _, want := range []string{
+		"Plan the whole graph to the outcome",
+		"One concern per ticket",
+		"build → wave check/review → fix → test",
+		"Agents merge their own work into a non-default integration branch",
+		"Exactly one PR per repo",
+	} {
+		if !strings.Contains(Instructions, want) {
+			t.Errorf("Instructions lack %q", want)
+		}
+	}
+}
+
 // TestToolText_NoPhantomWorker reads every registered tool the way a client
 // does (its JSON: description, title, every parameter's description) and
 // checks the dispatch wording end to end.
