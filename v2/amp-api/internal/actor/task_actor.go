@@ -48,6 +48,7 @@ type TaskActor struct {
 	scheduleTimer   *time.Timer        // non-nil if task is waiting for start_at
 	selfPID         *actor.PID         // this actor's PID — used to send messages to self
 	actorSystem     *actor.ActorSystem // actor system reference for sending messages from goroutines
+	childWait       time.Duration      // wait on the ProjectActor's fan-out ack; 0 means FanAckTimeout (tests shorten it)
 }
 
 // NewTaskActorFromTask constructs a TaskActor from an already-loaded task.
@@ -132,7 +133,7 @@ func (a *TaskActor) Receive(ctx actor.Context) {
 		closeout, fanned, err := a.handleComplete(ctx, msg)
 		changed := err == nil && was != domain.TaskStateCompleted && a.task.State == domain.TaskStateCompleted
 		reply := ReplyComplete{Task: ptrTask(a.withBlockedBy()), Closeout: closeout, Changed: changed, Err: err}
-		replyAfterFan(fanned, func() { msg.ReplyCh <- reply })
+		replyAfterFan(fanned, childWait(a.childWait, FanAckTimeout), a.log, func() { msg.ReplyCh <- reply })
 
 	case *MsgClaimStart:
 		started, err := a.handleClaimStart(msg)
@@ -258,7 +259,7 @@ func (a *TaskActor) Receive(ctx actor.Context) {
 
 	case *MsgSetMergeState:
 		reply, fanned := a.handleSetMergeState(ctx, msg)
-		replyAfterFan(fanned, func() { msg.ReplyCh <- reply })
+		replyAfterFan(fanned, childWait(a.childWait, FanAckTimeout), a.log, func() { msg.ReplyCh <- reply })
 
 	case *MsgScheduledUnblock:
 		// Timer fired — transition task from blocked to backlog
@@ -1378,6 +1379,14 @@ func (a *TaskActor) handleSetMergeState(ctx actor.Context, msg *MsgSetMergeState
 	return ReplyMergeState{Task: &t, Changed: true}, fan
 }
 
+// FanAckTimeout bounds how long replyAfterFan waits for the ProjectActor to
+// acknowledge a MsgFanDepCompleted (AMP #6178). It sits one 5s tier above
+// EpicReplyTimeout (see await.go): the ProjectActor may be mid-request,
+// waiting up to EpicReplyTimeout on an epic, before it dequeues the fan-out,
+// and a shorter bound would reply before dependents are unblocked. It stays
+// under forwardTimeout (60s) so the caller still gets the actor's reply.
+const FanAckTimeout = EpicReplyTimeout + 5*time.Second
+
 // replyAfterFan answers a caller once the ProjectActor has acknowledged a
 // dependency fan-out, without holding this actor's mailbox while it waits.
 // A TaskActor that blocks on its ProjectActor deadlocks the project whenever
@@ -1385,13 +1394,23 @@ func (a *TaskActor) handleSetMergeState(ctx actor.Context, msg *MsgSetMergeState
 // amp_list_tasks, the board, waiting-on-people), and every later request for
 // the project then hangs. The fan-out only enqueues messages, so the
 // acknowledgement arrives as soon as the ProjectActor is free.
-func replyAfterFan(fan <-chan ReplySimple, reply func()) {
+//
+// The wait is bounded by wait: a ProjectActor that never acknowledges
+// (stopped by PassivateIdle or StopAll while the message was queued, or the
+// message went to dead letters) must not leak this goroutine or leave the
+// caller without its reply. The change is already written, so on timeout
+// the reply is sent anyway and the stall is logged; dependents may then see
+// their unblock a moment later, when the fan-out (if any) runs.
+func replyAfterFan(fan <-chan ReplySimple, wait time.Duration, log *slog.Logger, reply func()) {
 	if fan == nil {
 		reply()
 		return
 	}
 	go func() {
-		<-fan
+		if _, err := AwaitWithin(fan, wait); err != nil {
+			log.Warn("project actor did not acknowledge dependency fan-out in time; replying anyway",
+				"err", err, "wait", wait)
+		}
 		reply()
 	}()
 }
