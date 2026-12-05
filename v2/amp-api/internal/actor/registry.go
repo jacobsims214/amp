@@ -41,6 +41,15 @@ func NewRegistry(system *actor.ActorSystem, repo *repository.Repo, h *hub.Hub) *
 	}
 }
 
+// actorProps builds the Props every AMP actor (project, epic, story, task,
+// and the cluster router) is spawned with: the producer plus
+// RecoverMiddleware, so a panic in Receive is logged and answered with an
+// error reply instead of leaving the caller waiting on a dropped message.
+func actorProps(producer actor.Producer) *actor.Props {
+	return actor.PropsFromProducer(producer,
+		actor.WithReceiverMiddleware(RecoverMiddleware(nil)))
+}
+
 // System exposes the underlying ActorSystem for callers that need to Send messages directly.
 func (r *Registry) System() *actor.ActorSystem { return r.system }
 
@@ -73,7 +82,7 @@ func (r *Registry) Get(projectID int) (*actor.PID, error) {
 
 // spawnLocked starts a project's actor; r.mu must be held.
 func (r *Registry) spawnLocked(projectID int) (*actor.PID, error) {
-	props := actor.PropsFromProducer(func() actor.Actor {
+	props := actorProps(func() actor.Actor {
 		return NewProjectActor(projectID, r.repo, r.hub)
 	})
 

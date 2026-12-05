@@ -110,7 +110,7 @@ func (r *Registry) routerPID(projectID int) (*actor.PID, error) {
 	if pid, ok := r.routers[projectID]; ok {
 		return pid, nil
 	}
-	props := actor.PropsFromProducer(func() actor.Actor { return &router{reg: r, projectID: projectID} })
+	props := actorProps(func() actor.Actor { return &router{reg: r, projectID: projectID} })
 	pid, err := r.system.Root.SpawnNamed(props, fmt.Sprintf("route-%d", projectID))
 	if err != nil {
 		return nil, fmt.Errorf("spawn router for project %d: %w", projectID, err)

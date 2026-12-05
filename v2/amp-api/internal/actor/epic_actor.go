@@ -337,7 +337,7 @@ func (a *EpicActor) loadAndSpawnStories(ctx actor.Context) {
 }
 
 func (a *EpicActor) spawnStoryActor(ctx actor.Context, s domain.Story) *actor.PID {
-	props := actor.PropsFromProducer(func() actor.Actor {
+	props := actorProps(func() actor.Actor {
 		return NewStoryActor(s, ctx.Self(), a.projectPID, a.repo, a.hub)
 	})
 	name := fmt.Sprintf("epic-%d-story-%d", a.epic.ID, s.ID)

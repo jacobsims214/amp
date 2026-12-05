@@ -423,7 +423,7 @@ func (a *ProjectActor) loadAndSpawnEpics(ctx actor.Context) {
 }
 
 func (a *ProjectActor) spawnEpicActor(ctx actor.Context, e domain.Epic) *actor.PID {
-	props := actor.PropsFromProducer(func() actor.Actor {
+	props := actorProps(func() actor.Actor {
 		return NewEpicActor(e, ctx.Self(), a.repo, a.hub)
 	})
 	name := fmt.Sprintf("project-%d-epic-%d", a.projectID, e.ID)

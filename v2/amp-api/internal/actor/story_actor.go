@@ -456,7 +456,7 @@ func (a *StoryActor) adoptTask(ctx actor.Context, taskID int) (*domain.Task, err
 }
 
 func (a *StoryActor) spawnTaskActor(ctx actor.Context, t domain.Task, completedDeps map[int]bool, mergeWaits map[int]string) *actor.PID {
-	props := actor.PropsFromProducer(func() actor.Actor {
+	props := actorProps(func() actor.Actor {
 		ta := NewTaskActorFromTask(t, completedDeps, ctx.Self(), a.projectPID, a.repo, a.hub).(*TaskActor)
 		ta.mergeWaits = mergeWaits
 		return ta
