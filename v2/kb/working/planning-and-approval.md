@@ -1,6 +1,6 @@
 ---
 title: Planning work and approving plans
-tags: [planning, approval, dependencies, plan-check, my-work, approve-view]
+tags: [planning, approval, dependencies, plan-check, my-work, approve-view, ticket-sizing, test-env]
 ---
 
 # Planning work and approving plans
@@ -29,12 +29,40 @@ stays inside an open dialog, and closing it puts focus back on the button that o
 missing name or code is flagged at the field and clears as you type. A new project's code takes
 letters A-Z and digits only, and is suggested from the name until you type your own.
 
+Good plans:
+- **The whole graph, up front.** Before anything is dispatched, the plan has every ticket needed
+  to reach the outcome you asked for: every wave, wave check, code review, test and integration
+  ticket, wired with dependencies. You approve the whole path, and AMP can only run in parallel
+  what is already on the board. Tickets added after dispatch are only review fix tickets and
+  genuine discoveries (something nobody could have known at planning time), and the manager says
+  what it found when it adds them.
+- **Phase order: Build → Review → Fix → Test.** Within a story, runtime testing comes last:
+  1. **Build**: implementation tickets compile and run focused unit tests only; they never start
+     docker, compose or kube environments.
+  2. **Review**: a wave check or code review verifies the build tickets against their acceptance
+     criteria, and the next wave depends on it.
+  3. **Fix**: fix tickets the review created, blocked by it (none if it found nothing).
+  4. **Test**: dedicated test tickets that exercise the change in a running environment, blocked
+     by the review and any fix tickets, so they test the fixed code once instead of the broken
+     code twice.
+- **Test tickets share one environment, serialized, and tear it down.** They use the shared local
+  dev env (the project's compose stack or local kube cluster), not a fresh copy each. Each carries
+  `metadata: {"test_env": "<env name>"}` (e.g. `local-compose`), and test tickets with the same
+  `test_env` are chained with `depends_on` so only one runs against that env at a time; different
+  envs may run in parallel. Every test ticket has a teardown acceptance criterion: everything it
+  started (containers, volumes, networks, pods, namespaces, port-forwards, background processes)
+  is torn down, proven by an empty `docker ps -a --filter label=amp.ticket=<id>` /
+  `kubectl get all -l amp.ticket=<id>`. A test ticket that leaves its env running isn't done,
+  even if every test passed.
+
 Good tickets:
-- **One thing each.** If it needs "and" to describe it, split it.
+- **One concern each, time-boxed.** A ticket is finishable in one short worker session, roughly
+  under 30 minutes: read it, make the change, run its focused check, commit. If it needs "and" to
+  describe it, split it. Long-running steps (a full test-suite run, a full build, CI watching, an
+  environment bring-up) are their own tickets that depend on the implementation tickets, never
+  bundled into one. "Build the whole feature" is a story, not a ticket.
 - **Say the outcome, not the code.** Exact values that matter (a path, a config key) are fine; a
   finished file for the worker to copy isn't.
-- **Waves with review gates.** A wave of parallel tickets, then a review ticket that the next wave
-  depends on. Reviewers turn problems into fix tickets wired into the next gate.
 - **Owned by the right person.** Planning for a teammate is fine (with `owner`), but only their
   agent will run it.
 - **People in the loop where a person has to act.** A step only a person can do (a sign-off,
@@ -62,6 +90,14 @@ Good tickets:
   overview and a `decisions/` doc per decision), and a human ticket with no owner
   (`human_without_owner`).
 - **WARN** for things worth a look:
+  - `bundled_concerns`: an agent ticket's name reads like two pieces of work in one, such as
+    build and test ("Add the endpoint and its tests") or two actions joined with "and", "&" or
+    "+". Split it into one ticket per concern, chained with `depends_on`.
+  - `oversized_ticket`: an agent ticket with more than 4 acceptance-criteria lines, or a name
+    promising full, all, entire or end-to-end work. Split it into tickets of a few binary
+    criteria each.
+  Both are name-and-criteria heuristics, so they stay warnings (the plan is still GO). Human
+  tickets and review or check tickets are never flagged.
   - `coupled_gate`: one ticket joins different people's work, so neither can finish alone.
   - `metadata_drift`: an epic is missing metadata keys its siblings carry (often a near-miss
     key like `jira_key` where the others say `jira_epic`).
