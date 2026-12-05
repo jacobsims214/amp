@@ -49,3 +49,25 @@ func TestPingLoadedWithNothingLoaded(t *testing.T) {
 		t.Error("PingLoaded spawned an actor")
 	}
 }
+
+// The deep health probe must not count as use: a project pinged only by
+// PingLoaded still passivates once idle (AMP #6149/#6150).
+func TestPingLoadedDoesNotKeepIdleProjectsAlive(t *testing.T) {
+	r, clock, _ := passivationRegistry(t)
+	if err := r.Touch(5); err != nil {
+		t.Fatalf("Touch: %v", err)
+	}
+	clock.Advance(PassivateAfter + time.Minute)
+	if got := r.PingLoaded(time.Second); got[5] != nil || len(got) != 1 {
+		t.Fatalf("PingLoaded = %v, want project 5 answering", got)
+	}
+	if n := r.PassivateIdle(PassivateAfter); n != 1 {
+		t.Fatalf("PassivateIdle after only probe pings = %d, want 1", n)
+	}
+	if got := r.PingLoaded(time.Second); len(got) != 0 {
+		t.Errorf("PingLoaded after passivation = %v, want none (and no respawn)", got)
+	}
+	if _, ok := r.actors[5]; ok {
+		t.Error("PingLoaded respawned a passivated project")
+	}
+}
