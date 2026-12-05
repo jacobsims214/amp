@@ -1009,9 +1009,8 @@ impl AgentTool for RelaunchTool {
 // #6092 (inbox #8): amp_steer_worker.
 // ------------------------------------------------------------------------------------------------
 
-/// The manager's message to one of its running workers (#6092). Not yet in
-/// [`crate::policy::WORKER_CONTROL_TOOLS`]: adding it there also needs the manager's permission
-/// and the self-management skill (the asset tests require both), which is a follow-up.
+/// The manager's message to one of its running workers (#6092); in
+/// [`crate::policy::WORKER_CONTROL_TOOLS`] (#6120), so children never get it.
 pub const STEER_WORKER_TOOL: &str = "amp_steer_worker";
 
 /// The longest message `amp_steer_worker` takes, in characters.
@@ -1289,8 +1288,8 @@ impl AgentTool for SteerWorkerTool {
 // #6111 (inbox #8): amp_worker_output.
 // ------------------------------------------------------------------------------------------------
 
-/// The manager's peek at what one of its workers has been doing (#6111). Like
-/// [`STEER_WORKER_TOOL`], not yet in [`crate::policy::WORKER_CONTROL_TOOLS`] (same follow-up).
+/// The manager's peek at what one of its workers has been doing (#6111); in
+/// [`crate::policy::WORKER_CONTROL_TOOLS`] (#6120), so children never get it.
 pub const WORKER_OUTPUT_TOOL: &str = "amp_worker_output";
 
 /// How many entries `amp_worker_output` returns when `tail` is not given.
