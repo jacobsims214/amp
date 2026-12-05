@@ -23,11 +23,9 @@ func (w storyUnderTest) Receive(ctx actor.Context) {
 }
 
 // A stalled TaskActor must not wedge the StoryActor: the caller gets an
-// ErrNoReply error after ChildReplyTimeout and the stall is logged.
+// ErrNoReply error after its child-reply deadline (shortened here via
+// childWait) and the stall is logged.
 func TestStoryActorStalledTaskRepliesWithError(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits ChildReplyTimeout")
-	}
 	sys := actor.NewActorSystem()
 	defer sys.Shutdown()
 	root := sys.Root
@@ -40,12 +38,13 @@ func TestStoryActorStalledTaskRepliesWithError(t *testing.T) {
 		tasks:      map[int]*actor.PID{9: taskPID},
 		taskStates: map[int]domain.TaskState{},
 		log:        slog.New(slog.NewTextHandler(&logs, nil)),
+		childWait:  testChildWait,
 	}
 	storyPID := root.Spawn(actor.PropsFromProducer(func() actor.Actor { return storyUnderTest{s} }))
 
 	replyCh := make(chan ReplyGetTask, 1)
 	root.Send(storyPID, &MsgGetTask{TaskID: 9, ReplyCh: replyCh})
-	r, err := AwaitWithin(replyCh, ChildReplyTimeout+5*time.Second)
+	r, err := AwaitWithin(replyCh, testChildWait+5*time.Second)
 	if err != nil {
 		t.Fatalf("story actor never replied: %v", err)
 	}
@@ -60,7 +59,7 @@ func TestStoryActorStalledTaskRepliesWithError(t *testing.T) {
 	// instead of hanging or returning a partial list.
 	listCh := make(chan ReplyListTasks, 1)
 	root.Send(storyPID, &MsgListStoryTasks{StoryID: 3, ReplyCh: listCh})
-	lr, err := AwaitWithin(listCh, ChildReplyTimeout+5*time.Second)
+	lr, err := AwaitWithin(listCh, testChildWait+5*time.Second)
 	if err != nil {
 		t.Fatalf("story actor wedged after first timeout: %v", err)
 	}
@@ -71,7 +70,7 @@ func TestStoryActorStalledTaskRepliesWithError(t *testing.T) {
 	// A delete that times out reports it and keeps the task indexed.
 	delCh := make(chan ReplySimple, 1)
 	root.Send(storyPID, &MsgDeleteTask{TaskID: 9, ReplyCh: delCh})
-	dr, err := AwaitWithin(delCh, ChildReplyTimeout+5*time.Second)
+	dr, err := AwaitWithin(delCh, testChildWait+5*time.Second)
 	if err != nil {
 		t.Fatalf("story actor wedged on delete: %v", err)
 	}

@@ -22,6 +22,7 @@ import (
 //   - Notifies parent ProjectActor when epic transitions state
 type EpicActor struct {
 	dl          repoDeadlines // deadline-bound contexts for this message's repo calls
+	childWait   time.Duration // wait on a story actor's reply; 0 means StoryReplyTimeout (tests shorten it)
 	epic        domain.Epic
 	stories     map[int]*actor.PID // story_id → StoryActor PID
 	storyStates map[int]domain.StoryState
@@ -406,13 +407,14 @@ func (a *EpicActor) collectAllTasks(ctx actor.Context) ([]domain.Task, error) {
 	return out, nil
 }
 
-// awaitStory waits (bounded by ChildReplyTimeout) for a StoryActor's reply to
+// awaitStory waits (bounded by StoryReplyTimeout) for a StoryActor's reply to
 // msgName. On timeout it logs which story and message stalled and returns an
 // error naming them that still matches errors.Is(err, ErrNoReply).
 func awaitStory[T any](a *EpicActor, ch <-chan T, storyID int, msgName string) (T, error) {
-	r, err := AwaitChild(ch)
+	wait := childWait(a.childWait, StoryReplyTimeout)
+	r, err := AwaitWithin(ch, wait)
 	if err != nil {
-		a.log.Error("story actor did not reply in time", "story_id", storyID, "msg", msgName, "timeout", ChildReplyTimeout)
+		a.log.Error("story actor did not reply in time", "story_id", storyID, "msg", msgName, "timeout", wait)
 		return r, fmt.Errorf("story %d did not answer %s: %w", storyID, msgName, err)
 	}
 	return r, nil

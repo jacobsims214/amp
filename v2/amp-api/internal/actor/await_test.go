@@ -54,17 +54,39 @@ func TestAwaitWithin(t *testing.T) {
 		if _, err := AwaitWithin(ch, 0); err != nil {
 			t.Fatalf("expected reply, got %v", err)
 		}
-		if ChildReplyTimeout != 10*time.Second {
-			t.Fatalf("default deadline = %s, want 10s", ChildReplyTimeout)
-		}
 	})
 }
 
-func TestAwaitChild(t *testing.T) {
-	ch := make(chan ReplySimple, 1)
-	ch <- ReplySimple{}
-	if _, err := AwaitChild(ch); err != nil {
-		t.Fatalf("expected reply, got %v", err)
+// Each parent must outwait the child it waits on (AMP #6175): story -> task
+// above a task's own repo call, each tier above the one below it, and all
+// below the 60s forward/Envoy deadlines so the API answers with the actor's
+// error rather than a gateway timeout.
+func TestChildReplyTimeoutsTiered(t *testing.T) {
+	const gateway = 60 * time.Second
+	chain := []struct {
+		name string
+		d    time.Duration
+	}{
+		{"RepoCallTimeout", RepoCallTimeout},
+		{"TaskReplyTimeout", TaskReplyTimeout},
+		{"StoryReplyTimeout", StoryReplyTimeout},
+		{"EpicReplyTimeout", EpicReplyTimeout},
+	}
+	for i := 1; i < len(chain); i++ {
+		if chain[i].d <= chain[i-1].d {
+			t.Errorf("%s = %s, want above %s = %s", chain[i].name, chain[i].d, chain[i-1].name, chain[i-1].d)
+		}
+	}
+	for _, c := range chain {
+		if c.d >= gateway || c.d >= forwardTimeout {
+			t.Errorf("%s = %s, want below %s and forwardTimeout %s", c.name, c.d, gateway, forwardTimeout)
+		}
+	}
+	if got := childWait(0, StoryReplyTimeout); got != StoryReplyTimeout {
+		t.Errorf("childWait(0) = %s, want tier default %s", got, StoryReplyTimeout)
+	}
+	if got := childWait(time.Second, StoryReplyTimeout); got != time.Second {
+		t.Errorf("childWait(1s) = %s, want override 1s", got)
 	}
 }
 

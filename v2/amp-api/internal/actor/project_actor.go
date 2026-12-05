@@ -38,6 +38,7 @@ import (
 // It holds an O(1) routing index (taskID→epicID) to route task messages.
 type ProjectActor struct {
 	dl         repoDeadlines // deadline-bound contexts for this message's repo calls
+	childWait  time.Duration // wait on an epic actor's reply; 0 means EpicReplyTimeout (tests shorten it)
 	projectID  int
 	epics      map[int]*actor.PID // epic_id → EpicActor PID
 	epicStates map[int]domain.EpicState
@@ -554,13 +555,14 @@ func (a *ProjectActor) collectAllTasks(ctx actor.Context) ([]domain.Task, error)
 	return out, nil
 }
 
-// awaitEpic waits (bounded by ChildReplyTimeout) for an EpicActor's reply to
+// awaitEpic waits (bounded by EpicReplyTimeout) for an EpicActor's reply to
 // msgName. On timeout it logs which epic and message stalled and returns an
 // error naming them that still matches errors.Is(err, ErrNoReply).
 func awaitEpic[T any](a *ProjectActor, ch <-chan T, epicID int, msgName string) (T, error) {
-	r, err := AwaitChild(ch)
+	wait := childWait(a.childWait, EpicReplyTimeout)
+	r, err := AwaitWithin(ch, wait)
 	if err != nil {
-		a.log.Error("epic actor did not reply in time", "epic_id", epicID, "msg", msgName, "timeout", ChildReplyTimeout)
+		a.log.Error("epic actor did not reply in time", "epic_id", epicID, "msg", msgName, "timeout", wait)
 		return r, fmt.Errorf("epic %d did not answer %s: %w", epicID, msgName, err)
 	}
 	return r, nil

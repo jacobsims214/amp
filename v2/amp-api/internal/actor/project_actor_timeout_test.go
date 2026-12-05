@@ -13,6 +13,10 @@ import (
 	"github.com/simstech/amp-api/internal/domain"
 )
 
+// testChildWait is the child-reply deadline the timeout tests give the actor
+// under test, so they run in well under a second instead of 25-35s.
+const testChildWait = 300 * time.Millisecond
+
 // stalledEpic receives messages and never replies.
 type stalledEpic struct{}
 
@@ -47,11 +51,9 @@ func (s *syncBuf) String() string {
 }
 
 // A stalled EpicActor must not wedge the ProjectActor: the caller gets an
-// ErrNoReply error after ChildReplyTimeout and the stall is logged.
+// ErrNoReply error after its child-reply deadline (shortened here via
+// childWait) and the stall is logged.
 func TestProjectActorStalledEpicRepliesWithError(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits ChildReplyTimeout")
-	}
 	sys := actor.NewActorSystem()
 	defer sys.Shutdown()
 	root := sys.Root
@@ -64,12 +66,13 @@ func TestProjectActorStalledEpicRepliesWithError(t *testing.T) {
 		epicStates: map[int]domain.EpicState{},
 		taskToEpic: map[int]int{},
 		log:        slog.New(slog.NewTextHandler(&logs, nil)),
+		childWait:  testChildWait,
 	}
 	projPID := root.Spawn(actor.PropsFromProducer(func() actor.Actor { return projectUnderTest{p} }))
 
 	replyCh := make(chan ReplyGetEpic, 1)
 	root.Send(projPID, &MsgGetEpic{EpicID: 7, ReplyCh: replyCh})
-	r, err := AwaitWithin(replyCh, ChildReplyTimeout+5*time.Second)
+	r, err := AwaitWithin(replyCh, testChildWait+5*time.Second)
 	if err != nil {
 		t.Fatalf("project actor never replied: %v", err)
 	}
@@ -84,11 +87,59 @@ func TestProjectActorStalledEpicRepliesWithError(t *testing.T) {
 	// with an error instead of hanging.
 	listCh := make(chan ReplyListTasks, 1)
 	root.Send(projPID, &MsgListTasks{ReplyCh: listCh})
-	lr, err := AwaitWithin(listCh, ChildReplyTimeout+5*time.Second)
+	lr, err := AwaitWithin(listCh, testChildWait+5*time.Second)
 	if err != nil {
 		t.Fatalf("project actor wedged after first timeout: %v", err)
 	}
 	if !errors.Is(lr.Err, ErrNoReply) || lr.Tasks != nil {
 		t.Fatalf("want ErrNoReply and no tasks, got %+v", lr)
+	}
+}
+
+// With tiered deadlines a stalled story is reported by the epic that owns it
+// ("story N did not answer"), not hidden behind the project's own timeout on
+// the epic (AMP #6175). Real tiers are scaled down here, keeping the order
+// project -> epic wait > epic -> story wait.
+func TestProjectActorStalledStorySurfacesEpicError(t *testing.T) {
+	sys := actor.NewActorSystem()
+	defer sys.Shutdown()
+	root := sys.Root
+
+	// stalledEpic never replies to anything; here it plays the story.
+	storyPID := root.Spawn(actor.PropsFromProducer(func() actor.Actor { return stalledEpic{} }))
+	var logs syncBuf
+	e := &EpicActor{
+		epic:        domain.Epic{ID: 3, ProjectID: 1},
+		stories:     map[int]*actor.PID{9: storyPID},
+		storyStates: map[int]domain.StoryState{},
+		taskToStory: map[int]int{},
+		log:         slog.New(slog.NewTextHandler(&logs, nil)),
+		childWait:   testChildWait,
+	}
+	epicPID := root.Spawn(actor.PropsFromProducer(func() actor.Actor { return epicUnderTest{e} }))
+	p := &ProjectActor{
+		projectID:  1,
+		epics:      map[int]*actor.PID{3: epicPID},
+		epicStates: map[int]domain.EpicState{},
+		taskToEpic: map[int]int{},
+		log:        slog.New(slog.NewTextHandler(&logs, nil)),
+		childWait:  testChildWait + 200*time.Millisecond, // outwaits the epic, as EpicReplyTimeout > StoryReplyTimeout
+	}
+	projPID := root.Spawn(actor.PropsFromProducer(func() actor.Actor { return projectUnderTest{p} }))
+
+	replyCh := make(chan ReplyCreateTask, 1)
+	root.Send(projPID, &MsgCreateTask{Req: domain.CreateTaskRequest{EpicID: 3, StoryID: 9}, ReplyCh: replyCh})
+	r, err := AwaitWithin(replyCh, testChildWait+5*time.Second)
+	if err != nil {
+		t.Fatalf("project actor never replied: %v", err)
+	}
+	if r.Err == nil || !errors.Is(r.Err, ErrNoReply) {
+		t.Fatalf("want ErrNoReply, got %v", r.Err)
+	}
+	if msg := r.Err.Error(); !strings.Contains(msg, "story 9 did not answer MsgCreateTask") || strings.Contains(msg, "epic 3 did not answer") {
+		t.Fatalf("want the epic's \"story 9 did not answer\" error, not the project's epic timeout; got %q", msg)
+	}
+	if out := logs.String(); strings.Contains(out, "epic actor did not reply in time") {
+		t.Fatalf("project timed out on the epic before the epic reported its story: %q", out)
 	}
 }

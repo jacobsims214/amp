@@ -23,11 +23,9 @@ func (w epicUnderTest) Receive(ctx actor.Context) {
 }
 
 // A stalled StoryActor must not wedge the EpicActor: the caller gets an
-// ErrNoReply error after ChildReplyTimeout and the stall is logged.
+// ErrNoReply error after its child-reply deadline (shortened here via
+// childWait) and the stall is logged.
 func TestEpicActorStalledStoryRepliesWithError(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits ChildReplyTimeout")
-	}
 	sys := actor.NewActorSystem()
 	defer sys.Shutdown()
 	root := sys.Root
@@ -41,12 +39,13 @@ func TestEpicActorStalledStoryRepliesWithError(t *testing.T) {
 		storyStates: map[int]domain.StoryState{},
 		taskToStory: map[int]int{},
 		log:         slog.New(slog.NewTextHandler(&logs, nil)),
+		childWait:   testChildWait,
 	}
 	epicPID := root.Spawn(actor.PropsFromProducer(func() actor.Actor { return epicUnderTest{e} }))
 
 	replyCh := make(chan ReplyGetStory, 1)
 	root.Send(epicPID, &MsgGetStory{StoryID: 9, ReplyCh: replyCh})
-	r, err := AwaitWithin(replyCh, ChildReplyTimeout+5*time.Second)
+	r, err := AwaitWithin(replyCh, testChildWait+5*time.Second)
 	if err != nil {
 		t.Fatalf("epic actor never replied: %v", err)
 	}
@@ -61,7 +60,7 @@ func TestEpicActorStalledStoryRepliesWithError(t *testing.T) {
 	// instead of hanging or returning a partial list.
 	listCh := make(chan ReplyListTasks, 1)
 	root.Send(epicPID, &MsgListEpicTasks{ReplyCh: listCh})
-	lr, err := AwaitWithin(listCh, ChildReplyTimeout+5*time.Second)
+	lr, err := AwaitWithin(listCh, testChildWait+5*time.Second)
 	if err != nil {
 		t.Fatalf("epic actor wedged after first timeout: %v", err)
 	}

@@ -61,7 +61,8 @@ const PassivateAfter = 30 * time.Minute
 // TouchTimeout is how long Touch waits for a project actor to answer its
 // ping. The scheduled-ticket loop touches projects one after another, so an
 // unbounded wait on one stuck project would stall every project behind it.
-const TouchTimeout = ChildReplyTimeout
+// A ping does no repo work, so it stays well under the child-reply tiers.
+const TouchTimeout = 10 * time.Second
 
 func NewRegistry(system *actor.ActorSystem, repo *repository.Repo, h *hub.Hub) *Registry {
 	return &Registry{

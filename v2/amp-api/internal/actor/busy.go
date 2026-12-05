@@ -13,9 +13,9 @@ import (
 // bounded, so a message that runs this long is stuck, not slow:
 //
 //   - each repository call is bounded by RepoCallTimeout (20s);
-//   - each wait on a child actor is bounded by ChildReplyTimeout (10s), and
-//     after #6175 by tiered deadlines of up to ~35s for project -> epic (the
-//     tier already covers the epic -> story -> task chain beneath it);
+//   - each wait on a child actor is bounded by a tiered deadline (#6175):
+//     EpicReplyTimeout (35s) for project -> epic, which already covers the
+//     epic -> story -> task chain beneath it;
 //   - a heavy handler (collectAllTasks, MsgReset, MsgDeleteStory) is a load,
 //     child waits and writes: about 20s + 35s + 20s = 75s for one chain.
 //
