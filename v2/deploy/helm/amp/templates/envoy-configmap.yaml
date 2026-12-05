@@ -164,7 +164,7 @@ data:
                             # Only these streaming routes keep timeout: 0s (unbounded):
                             #   /mcp, /mcp/*                   MCP streamable-HTTP / SSE sessions (above)
                             #   /api/events                    UI live-board SSE stream (above)
-                            #   /api/sessions/{id}/events      remote-control relay SSE (amp.relayBrowserRoutes)
+                            #   relay session event streams    remote-control relay SSE (amp.relayBrowserRoutes; relay on only)
                             - match: { prefix: "/api" }
                               route: { cluster: amp_api_rest, timeout: 60s }
                             - match: { prefix: "/authadmin" }
@@ -378,7 +378,7 @@ data:
                             # Only these streaming routes keep timeout: 0s (unbounded):
                             #   /mcp, /mcp/*                   MCP streamable-HTTP / SSE sessions (above)
                             #   /api/events                    UI live-board SSE stream (above)
-                            #   /api/sessions/{id}/events      remote-control relay SSE (amp.relayBrowserRoutes)
+                            #   relay session event streams    remote-control relay SSE (amp.relayBrowserRoutes; relay on only)
                             - match: { prefix: "/api" }
                               route: { cluster: amp_api_rest, timeout: 60s }
                             - match: { prefix: "/authadmin" }
