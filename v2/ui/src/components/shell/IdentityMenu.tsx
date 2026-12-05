@@ -43,7 +43,7 @@ export function IdentityMenu({
   const itemCls = 'flex items-center gap-2 px-3 py-2 text-[13px] text-ink hover:bg-surface-3 no-underline'
 
   return (
-    <div ref={root} className="relative mt-auto border-t border-line">
+    <div ref={root} className="relative border-t border-line">
       {open && (
         <div id={menuId} role="group" aria-label="Your account"
           className="absolute bottom-full left-2 right-2 mb-1 z-50 bg-surface border border-line shadow-lg py-1">

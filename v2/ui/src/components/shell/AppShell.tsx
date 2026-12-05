@@ -250,34 +250,38 @@ export function AppShell() {
             )}
           </nav>
 
-          {/* Collapse/expand toggle — desktop only, where the persistent sidebar lives. */}
-          <div className="hidden md:flex mt-auto items-center justify-end px-2 py-2 border-t border-line">
-            <button
-              type="button"
-              onClick={toggleCollapsed}
-              aria-expanded={!collapsed}
-              aria-controls="main-nav"
-              aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              className="group flex items-center justify-center h-7 w-7 text-ink-3 hover:text-ink hover:bg-surface-3 transition-colors rounded-sm"
-            >
-              <motion.span
-                className="inline-flex"
-                animate={{ rotate: collapsed ? 180 : 0 }}
-                transition={{ duration: shouldReduceMotion ? 0 : 0.25, ease: [0.4, 0, 0.2, 1] }}
+          {/* Sidebar footer: the one auto top margin in the column, so the toggle sits
+              directly above the account button (and the drawer still pins it to the bottom). */}
+          <div className="mt-auto">
+            {/* Collapse/expand toggle — desktop only, where the persistent sidebar lives. */}
+            <div className="hidden md:flex items-center justify-end px-2 py-2 border-t border-line">
+              <button
+                type="button"
+                onClick={toggleCollapsed}
+                aria-expanded={!collapsed}
+                aria-controls="main-nav"
+                aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                className="group flex items-center justify-center h-7 w-7 text-ink-3 hover:text-ink hover:bg-surface-3 transition-colors rounded-sm"
               >
-                <ChevronLeft size={16} />
-              </motion.span>
-            </button>
-          </div>
+                <motion.span
+                  className="inline-flex"
+                  animate={{ rotate: collapsed ? 180 : 0 }}
+                  transition={{ duration: shouldReduceMotion ? 0 : 0.25, ease: [0.4, 0, 0.2, 1] }}
+                >
+                  <ChevronLeft size={16} />
+                </motion.span>
+              </button>
+            </div>
 
-          {me && (
-            <IdentityMenu
-              me={me}
-              roleLabel={isAdmin ? 'admin' : me.kind === 'agent' ? 'agent' : orgRoleLabel}
-              collapsed={rail}
-              shouldReduceMotion={shouldReduceMotion}
-            />
-          )}
+            {me && (
+              <IdentityMenu
+                me={me}
+                roleLabel={isAdmin ? 'admin' : me.kind === 'agent' ? 'agent' : orgRoleLabel}
+                collapsed={rail}
+                shouldReduceMotion={shouldReduceMotion}
+              />
+            )}
+          </div>
         </motion.aside>
 
         <main id="main-content" tabIndex={-1} className="relative flex-1 min-w-0 h-full overflow-auto">
