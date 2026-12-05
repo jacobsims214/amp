@@ -390,7 +390,9 @@ turn, and tell your user what you changed:
 - **Merges: only the final one.** Merges into a non-default branch are agent work, never a human
   ticket (see "Merging" below). The one exception is the final PR per repo to the default
   branch: plan one human review/merge ticket (`human_reason: approval`, owned by your user) after
-  each of those, and wire anything that must run after the merge to it.
+  each of those, with `metadata: {"merge_for": <ref or id of that final PR ticket>}` (so
+  check_plan doesn't flag `unlinked_merge_step` and a recorded merge completes it), and wire
+  anything that must run after the merge to it.
 - **How:** `performer: "human"`, a `human_reason`, and the person as `owner`. Wire it into
   `depends_on` both ways, so the agent work after it waits for them. See "People in the loop" in
   the `amp-planning` skill.

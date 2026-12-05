@@ -40,7 +40,10 @@ per workstream. This is the default git flow every plan uses (`amp-planning` →
 - **Exactly one PR per repo goes to the default branch.** The workstream's last agent ticket in
   each repo opens it, from that repo's integration branch to the detected default branch. Never
   rely on `gh`'s default base. A human ticket follows it ("Review and merge PR <repo>:
-  <integration branch> → <default>"), and the user merges it. That is the only merge a person
+  <integration branch> → <default>") carrying `metadata: {"merge_for": <ref or id of the final
+  PR ticket>}`, so My work folds it into that PR's Merge card, check_plan doesn't raise
+  `unlinked_merge_step`, and a merge recorded by GitHub, CI or Mark merged completes it. The
+  user merges it. That is the only merge a person
   does for the workstream.
 - **Recording a merge a person made still works from every route.** **Mark merged** in the UI,
   the GitHub webhook, and `amp_report_merged` (CI, or an agent told "I merged it") don't pass
