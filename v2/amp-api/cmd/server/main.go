@@ -482,8 +482,9 @@ func main() {
 		}
 	})
 	// Deep liveness (#6150): 503 when a loaded project actor misses two
-	// pings in a row or the database pool is exhausted. Only pings actors
-	// already running here; never spawns or wakes one.
+	// pings in a row. Database pool exhaustion is reported in the body but
+	// never fails it (#6174). Only pings actors already running here; never
+	// spawns or wakes one.
 	mux.Handle(deepHealthPath, newDeepHealth(registry.PingLoaded, func() poolSnapshot {
 		return snapshotPool(repo.PoolStat())
 	}))

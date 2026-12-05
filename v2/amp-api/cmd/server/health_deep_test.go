@@ -77,19 +77,21 @@ func TestDeepHealthPoolExhaustion(t *testing.T) {
 	if code, body := probe(t, h); code != http.StatusOK || body.Pool == nil || body.Pool.AcquiredConns != 4 {
 		t.Fatalf("first probe: %d %+v, want 200 with pool stats", code, body)
 	}
-	// Full and acquirers kept waiting since the last probe: exhausted.
+	// Full and acquirers kept waiting since the last probe: exhausted is
+	// reported in the body, but liveness stays 200 (AMP #6174): pool
+	// pressure is shared by every replica and a restart cannot fix it.
 	cur.EmptyAcquireCount = 15
-	if code, body := probe(t, h); code != http.StatusServiceUnavailable || !body.PoolExhausted {
-		t.Fatalf("exhausted pool: %d %+v, want 503", code, body)
+	if code, body := probe(t, h); code != http.StatusOK || !body.PoolExhausted || body.Status != "ok" {
+		t.Fatalf("exhausted pool: %d %+v, want 200 with pool_exhausted", code, body)
 	}
 	// Full but nobody waited since: busy, not exhausted.
-	if code, _ := probe(t, h); code != http.StatusOK {
-		t.Fatalf("busy pool with no new waits: %d, want 200", code)
+	if code, body := probe(t, h); code != http.StatusOK || body.PoolExhausted {
+		t.Fatalf("busy pool with no new waits: %d %+v, want 200 not exhausted", code, body)
 	}
-	// Free connections: healthy even if waits happened earlier.
+	// Free connections: not exhausted even if waits happened earlier.
 	cur.AcquiredConns, cur.EmptyAcquireCount = 2, 20
-	if code, _ := probe(t, h); code != http.StatusOK {
-		t.Fatalf("pool with free conns: %d, want 200", code)
+	if code, body := probe(t, h); code != http.StatusOK || body.PoolExhausted {
+		t.Fatalf("pool with free conns: %d %+v, want 200 not exhausted", code, body)
 	}
 }
 

@@ -13,8 +13,11 @@ import (
 
 // deepHealthPath is the deep liveness probe (AMP #6150). Unlike /health,
 // which only proves the process serves HTTP, it fails when a project actor
-// is wedged or the database pool is exhausted, so a liveness probe can
-// restart a replica that is up but no longer doing work.
+// is wedged, so a liveness probe can restart a replica that is up but no
+// longer doing work. It also reports database pool exhaustion in the body,
+// but that never fails the probe (AMP #6174): pool pressure comes from the
+// shared database and hits every replica at once, and restarting them all
+// together cannot fix it.
 const deepHealthPath = "/health/deep"
 
 // deepPingTimeout is how long each loaded project actor gets to answer the
@@ -27,7 +30,7 @@ const deepPingTimeout = time.Second
 // message ahead of the ping; two in a row means the actor is stuck.
 const deepMissLimit = 2
 
-// poolSnapshot is the subset of pgxpool.Stat the probe reports and judges.
+// poolSnapshot is the subset of pgxpool.Stat the probe reports.
 type poolSnapshot struct {
 	MaxConns          int32 `json:"max_conns"`
 	TotalConns        int32 `json:"total_conns"`
@@ -127,7 +130,10 @@ func (d *deepHealth) check() deepHealthBody {
 	}
 
 	body.Goroutines = runtime.NumGoroutine()
-	if len(body.WedgedActors) > 0 || body.PoolExhausted {
+	// Only an in-process wedge fails liveness. PoolExhausted is reported
+	// for diagnosis only: it is true on every replica at once during a DB
+	// slowdown or switchover, and failing on it would restart them all.
+	if len(body.WedgedActors) > 0 {
 		body.Status = "unhealthy"
 	}
 	return body
