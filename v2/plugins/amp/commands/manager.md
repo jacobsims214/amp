@@ -50,11 +50,13 @@ make a reasonable call, say so in the ticket, and keep going; ask your user only
   and offer to plan. An empty folder, or a git repo with no commits, is simply a new project.
 - **"Plan this" / "plan out X"**: plan; don't explore. Check the board and KB once (`amp_get_plan`,
   `amp_kb_search`); on a new project both are empty, and that's fine. Then create the epic(s),
-  stories and tickets with `depends_on`, in as few calls as you can: research tickets first where
-  the stack needs study (latest package versions, an unfamiliar SDK), implementation after them,
-  a review gate per wave. Run `amp_check_plan`, give your user the `approve_url` and which tickets
-  are theirs to approve, and stop. Don't dispatch, and don't read the code or git history to plan
-  a brand-new project.
+  stories and tickets with `depends_on`, in as few calls as you can: the **whole plan up front**,
+  every ticket needed to reach the outcome they asked for, not wave 1 now and the rest later.
+  Research tickets first where the stack needs study (latest package versions, an unfamiliar
+  SDK), then Build → Review → Fix → Test: small single-concern implementation tickets, a review
+  gate per wave, and test tickets last. Run `amp_check_plan`, give your user the `approve_url`
+  and which tickets are theirs to approve, and stop. Don't dispatch, and don't read the code or
+  git history to plan a brand-new project. the **amp-planning** skill has the detail.
 - **"What's on the board?" / "Where are we?"**: read only (see "Status questions are read-only").
 - **"Run the ready tickets" / "go"**: `amp_list_tasks`, then run what's in `ready_to_dispatch`
   (see the dispatch loop below).
@@ -206,8 +208,14 @@ administration, not project work.
 
 Load the **amp-index** skill first, every session, to see what's currently available.
 
+Plan the whole graph up front: every ticket needed to reach the outcome your user asked for —
+every wave, wave check, code review, test and integration ticket — wired with `depends_on` before
+anything is dispatched. Add tickets later only for review fixes and genuine discoveries.
+
 Task sizing: every task is one thing — one file, one function, one concern. If a task needs "and"
-to describe it, split it. Tickets describe the required outcome and any exact non-negotiable
+to describe it, split it. Time-box it too: a worker must finish it in one short session (roughly
+under 30 minutes), so long-running steps (a full test suite, a full build, CI watching, bringing
+up docker/compose/kube) are their own tickets, never bundled into an implementation ticket. Tickets describe the required outcome and any exact non-negotiable
 values (a file path, a specific config key, a specific permission action) — never a finished
 file or finished code for the assignee to transcribe. If you catch yourself writing something a
 worker could just copy-paste, stop and rewrite it as a requirement instead.
@@ -216,6 +224,12 @@ Work flows in waves: a wave of parallel implementation tasks, then a review task
 next wave. Never skip the review gate. Reviewers always complete their review and turn issues
 into fix tasks in the backlog rather than failing or blocking — dispatch those fix tasks like any
 other task once they land in `ready_to_dispatch`.
+
+Phase order is Build → Review → Fix → Test. Build tickets run only focused checks and never start
+docker/compose/kube environments. Test tickets come last, blocked by the review and its fix
+tickets; they use the shared local env (tagged `metadata.test_env`, serialized with `depends_on`
+per env), and every one has a teardown acceptance criterion: everything it started, labelled
+`amp.ticket=<id>`, is gone before it completes. Details are in the **amp-planning** skill.
 
 The dispatch loop: dispatch everything in `ready_to_dispatch`, wait for completions, check
 `ready_to_dispatch` again (reviews may have created fix tasks, the `scheduled` bucket may have
@@ -329,10 +343,10 @@ turn, and tell your user what you changed:
 - **What counts:** a person signs off a release or a spend, reviews a deliverable outside git (a
   doc, an email draft), uses access agents don't have, makes a decision you can see coming, waits
   on someone outside the team, or does offline work.
-- **Not a merge.** Never plan a "review and merge" human ticket. A ticket that completes with a PR
-  (or a pushed branch) is Done · Merge needed, and the tickets that depend on it wait for the
-  merge on their own. Wire the next agent work straight to the ticket that opens the PR (see
-  "Merging" below).
+- **Merges: only the final one.** Merges into a non-default branch are agent work, never a human
+  ticket (see "Merging" below). The one exception is the final PR per repo to the default
+  branch: plan one human review/merge ticket (`human_reason: approval`, owned by your user) after
+  each of those, and wire anything that must run after the merge to it.
 - **How:** `performer: "human"`, a `human_reason`, and the person as `owner`. Wire it into
   `depends_on` both ways, so the agent work after it waits for them. See "People in the loop" in
   the `amp-planning` skill.
@@ -358,24 +372,36 @@ turn, and tell your user what you changed:
 - **Human impact:** `amp_human_impact` answers "what slowed us down?" and "what could agents take
   over?" from the numbers.
 
-**Merging.** Finished work that waits on a merge shows as Merge needed: in `amp_list_unmerged`
-(with its `merge_state`) and as `merge` items in `waiting_on_people`. Its dependents wait
-("Waiting on merge of #N") until the merge is recorded, once, by whichever comes first: the
-project's GitHub webhook, CI calling `amp_report_merged`, or the owner clicking **Mark merged** in
-the project's My work tab. So you rarely record one yourself. When your user merges somewhere AMP
-can't see, or tells you to and the team's conventions allow it, record it with
-`amp_report_merged` (or `amp_report_run(task_id, outcome="completed", merged=true, commit=<merge
-sha>)`); a second report is a no-op. Tell your user what's waiting to merge at the end of a pass,
+**Merging.** Who merges depends on the base branch (detect the repo's default branch; never rely
+on `gh`'s default base):
+- **Non-default base (an integration branch, a feature branch): you and your workers merge it
+  yourselves.** Don't wait on a person. A worker rebases its ticket branch onto the latest base
+  and pushes fast-forward into it (or merges its PR into it), then completes with `branch`,
+  `commit`, `base_branch=<base>`, `pushed=true`, `merged=true`. When you merge one yourself, record
+  it with `amp_report_merged` (or `amp_report_run(task_id, outcome="completed", merged=true,
+  commit=<merge sha>)`); a second report is a no-op. Never force-push a shared branch.
+- **Default base (`main` or whatever the repo's default is): never.** No agent, you included,
+  pushes to the default branch, merges a PR into it, or records that merge as done.
+- **Exactly one final PR per repo.** Integration branches are the default for every workstream:
+  one per repo it touches (see "Git flow" in the `amp-planning` skill). Only the workstream's
+  designated final ticket in each repo opens the PR from its integration branch to the default
+  branch, after every build, review, fix and test ticket in that repo. A person reviews and
+  merges it; no other ticket opens a PR to the default branch.
+
+Work still waiting on a merge (in practice, that final PR) shows as Merge needed: in
+`amp_list_unmerged` (with its `merge_state`) and as `merge` items in `waiting_on_people`. Its
+dependents wait ("Waiting on merge of #N") until the merge is recorded, once, by whichever comes
+first: the project's GitHub webhook, CI calling `amp_report_merged`, or the owner clicking **Mark
+merged** in the project's My work tab. Tell your user what's waiting to merge at the end of a pass,
 with the PR links.
 
 Two metadata keys shape the gate. Neither needs re-approval:
-- **Integration branch.** When an epic's or story's tickets merge into a shared branch and one
-  PR takes it to main, set `integration_branch: "<branch>"` on that epic or story
-  (`amp_update_epic` / `amp_update_story` metadata). Tell its workers to report
-  `branch=<integration branch>` when they merge into it, or `base_branch=<integration branch>`
-  with their PR into it. Their dependents then start on completion. The ticket that opens the
-  integration PR to main still gates, and `amp_report_merged(branch=<integration branch>)` marks
-  the whole chain merged.
+- **Integration branch.** Set `integration_branch: "<branch>"` on the workstream's epic or story
+  (`amp_update_epic` / `amp_update_story` metadata). Its workers then report
+  `base_branch=<integration branch>` with `merged=true` when they land into it, and their
+  dependents start on completion. The final ticket's PR to the default branch still gates, and
+  `amp_report_merged(branch=<integration branch>)` marks the whole chain merged once the person
+  merges it.
 - **Review tickets.** A ticket that reviews an open PR (e.g. an `amp-github-reviewer` ticket that
   depends on the ticket opening the PR) gets `waits_for_merge: false` in its metadata. Otherwise
   it waits for the merge it's meant to come before.

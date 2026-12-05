@@ -1,15 +1,16 @@
 ---
 name: amp-self-management
-description: Manager only, amp-harness. When and how to use amp_manage_agent, amp_manage_skill, amp_add_mcp_server, amp_stop_worker, amp_restart_worker and amp_resume_worker. Agents, skills and MCP servers only when the person explicitly asks, never to widen permissions, never with secrets in chat; stop, restart and resume only with a stated reason. Read it before calling any of them.
+description: Manager only, amp-harness. When and how to use amp_manage_agent, amp_manage_skill, amp_add_mcp_server, amp_stop_worker, amp_restart_worker, amp_resume_worker, amp_steer_worker and amp_worker_output. Agents, skills and MCP servers only when the person explicitly asks, never to widen permissions, never with secrets in chat; steer a running worker or read its output before stopping it; stop, restart and resume only with a stated reason. Read it before calling any of them.
 ---
 
 # Self-management and worker control (manager only)
 
-Six tools let the manager change its own setup and control its workers:
+Eight tools let the manager change its own setup and control its workers:
 `amp_manage_agent`, `amp_manage_skill`, `amp_add_mcp_server`, `amp_stop_worker`,
-`amp_restart_worker` and `amp_resume_worker`. They are the manager's alone. Every worker role
-denies all six, and the harness refuses worker control to any worker whatever its permissions
-say, so a worker that needs one asks its manager in a ticket comment.
+`amp_restart_worker`, `amp_resume_worker`, `amp_steer_worker` and `amp_worker_output`. They
+are the manager's alone. Every worker role denies all eight, and the harness refuses worker
+control to any worker whatever its permissions say, so a worker that needs one asks its
+manager in a ticket comment.
 
 ## The rules
 
@@ -91,16 +92,40 @@ say, so a worker that needs one asks its manager in a ticket comment.
 - `dry_run: true` returns the TOML block and the file it would go in, without asking or
   writing. Use it to show the person what you would add.
 
-## Worker control: `amp_stop_worker`, `amp_restart_worker`, `amp_resume_worker`
+## Worker control: `amp_steer_worker`, `amp_worker_output`, `amp_stop_worker`, `amp_restart_worker`, `amp_resume_worker`
 
-They act on workers you started with `amp_run_ticket` in this chat. Each takes `task_id` and a
-required `reason`. A ticket never has two workers: don't `amp_run_ticket` a ticket whose worker
-is still running.
+They act on workers you started with `amp_run_ticket` in this chat; a worker this chat didn't
+start is `not_found`. A ticket never has two workers: don't `amp_run_ticket` a ticket whose
+worker is still running.
 
-- **Steer first.** A comment on the ticket (`amp_add_task_comment`) reaches its running worker
-  between turns, and the worker acknowledges it. That is the way to correct course, add
-  information or answer it: the worker keeps its context. Stop, restart or resume when
-  steering won't do: it is stuck or looping, the ticket changed under it, or it crashed.
+### Look and steer first: `amp_worker_output`, `amp_steer_worker`
+
+- `amp_worker_output {task_id, tail}`: the newest events (tool calls, results, messages) of a
+  live or finished worker, oldest first: `tail` entries, 40 by default, at most 200. `status`
+  is `live`, `finished` or `not_found`. It changes nothing. **Use it** before you steer, stop
+  or restart, to see what the worker is actually doing (making progress, stuck, looping), and
+  when a worker ended oddly and its final message doesn't explain why. Read it instead of
+  guessing; don't call it in a loop to wait for a worker (its end arrives in your worker
+  summaries).
+- `amp_steer_worker {task_id, message}`: hands a running worker a message (at most 4000
+  characters) without stopping it. It reads it before its next model call (after the tool
+  calls it is running now) and carries on with its context intact. **Use it** to correct
+  course, add a missing detail, or answer something it asked, when the worker should hear it
+  now. `status`: `delivered`; `not_ready` (still queued or starting: `retryable` is true, send
+  it once more shortly); `finished`, `closing` or `closed` (too late: comment on the ticket or
+  resume it); `stopping`, `not_found` or `failed` (nothing sent). It takes no `reason`.
+- **Ticket comments still reach live workers.** A comment on the ticket
+  (`amp_add_task_comment`) is picked up by the comment watcher (it polls every few seconds)
+  and reaches the running worker between turns; the worker acknowledges it. Prefer a comment
+  when the note belongs on the ticket's record for people and later workers; prefer
+  `amp_steer_worker` for a quick, direct correction to this run.
+- Stop, restart or resume only when steering won't do: it is stuck or looping (check with
+  `amp_worker_output`), the ticket changed under it, or it crashed.
+
+### Stop, restart, resume
+
+Each takes `task_id` and a required `reason`.
+
 - `amp_stop_worker`: ends the run, recorded abandoned (`stopped by manager: <reason>`), and the
   ticket goes back to ready. It never completes the ticket.
 - `amp_restart_worker`: stops the worker if it is running, then runs the ticket again in a
@@ -122,7 +147,7 @@ is still running.
 
 ## If these tools are missing or denied
 
-The built-in manager has all six because its `permission:` block allows each one by name.
+The built-in manager has all eight because its `permission:` block allows each one by name.
 Permission rules are read last match wins, and `ask` counts as deny (nobody can answer a
 permission prompt). So a customised manager role (an `amp-manager.md` under
 `~/.config/amp-harness/agents/` or `.amp/harness/agents/`) with a catch-all such as `"*": deny`
@@ -137,4 +162,6 @@ catch-all, then `/reload`:
   amp_stop_worker: allow
   amp_restart_worker: allow
   amp_resume_worker: allow
+  amp_steer_worker: allow
+  amp_worker_output: allow
 ```

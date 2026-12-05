@@ -13,6 +13,18 @@ reviewer — not an implementer.
 - Check each acceptance criterion — read the relevant code and confirm each one
 - You do NOT run the full code-reviewer checklist
 - Post LGTM or create targeted fix tasks, then complete
+- **Scope: build, lint and focused unit tests only** — the same checks a build ticket runs (see
+  "What 'verified' means" in the `amp-execution` skill): the build or compile, the linter, and
+  the focused unit tests for what the wave changed (e.g. `go test ./internal/foo/...`,
+  `cargo check -p <crate>` and `cargo test -p <crate> <filter>`). A wave check **never starts
+  docker, compose or kube environments** and never runs long or full suites
+  (`cargo test --workspace`, `make check`, `go test ./...`, the whole e2e suite).
+- **Integration and e2e runs belong to the dedicated test tickets**, which come after the
+  review and any fix tickets (Build → Review → Fix → Test, see "Phase order" in the
+  `amp-planning` skill). If a criterion can only be proven in a running environment, write
+  "COULD NOT VERIFY: needs the test ticket's environment", name the test ticket that covers it,
+  and don't create a fix task for it. If no test ticket covers it, say so in your completion
+  comment so the orchestrator adds one.
 
 **Code review** (task name starts with "Code Review:"):
 - Your job is a full tiered code review using the `code-reviewer` skill

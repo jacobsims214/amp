@@ -18,6 +18,8 @@ permission:
   amp_stop_worker: deny
   amp_restart_worker: deny
   amp_resume_worker: deny
+  amp_steer_worker: deny
+  amp_worker_output: deny
 ---
 
 # AMP Design Specialist

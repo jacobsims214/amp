@@ -274,6 +274,24 @@ undetected. If you cannot actually verify something (no build command applies, n
 programmatically), write "COULD NOT VERIFY: [why]" instead of asserting VERIFIED anyway — that's
 honest and still useful; a false VERIFIED is not.
 
+**What "verified" means depends on the kind of ticket.** Work runs Build → Review → Fix → Test
+(see "Phase order" in the `amp-planning` skill), and each phase checks only its own part:
+
+- **Build and fix tickets** (implementation): "verified" means the build or compile, the linter,
+  and the focused unit tests for what you changed (e.g. `go test ./internal/foo/...`,
+  `cargo check -p <crate>` and `cargo test -p <crate> <filter>`). Full-suite runs belong to the
+  dedicated test ticket. Build tickets **never start docker, compose or kube environments** — not
+  to "just check it runs", not briefly. If a criterion can only be proven in a running
+  environment, write "COULD NOT VERIFY: needs the test ticket's environment" and say which test
+  ticket covers it.
+- **Test tickets** own their environment end to end. Use the shared local env the ticket names
+  (its `test_env` metadata), label everything you start with `amp.ticket=<your ticket id>`, and
+  **tear down everything you started** (containers, volumes, networks, pods, namespaces,
+  port-forwards, background processes) before you complete. Prove it: run
+  `docker ps -a --filter label=amp.ticket=<id>` / `kubectl get all -l amp.ticket=<id>` and put the
+  empty output in your completion comment. A test ticket that leaves its env running is not done,
+  even if every test passed.
+
 **Not all work is in git.** Business and ops work (research, a comparison doc, a customer email
 draft, a spreadsheet) often runs in a plain folder. If your working directory is not a git
 repository, or your harness says you have no branch of your own (AMP Harness: `git: none` or
@@ -296,14 +314,24 @@ needed**: the tickets that depend on yours then wait until the merge is recorded
 webhook, CI's `amp_report_merged`, or the owner's Mark merged), instead of starting on code that
 isn't on the main line yet. Leave `pr_url` out and they start straight away. A PR you open after
 completing goes on `amp_report_run` with `pr_url`; it gates the dependents from then on. Never
-report your own PR as merged.
+report your own PR into the default branch as merged.
 
 **On an integration branch** (your ticket's `effective_metadata` has `integration_branch`, or your
-ticket says to merge into a shared branch): if you merged or pushed into that branch, report
-`branch=<integration branch>`. If you opened a PR into it, pass `pr_url`, your `branch` and
-`base_branch=<integration branch>`. Either way the tickets after yours start on completion, and the
-integration branch's own merge to main later marks yours merged. Only the ticket that opens the
-integration PR to main reports `base_branch=main`.
+ticket says to merge into a shared branch): **land your own work on it** — no PR needed for a
+non-default branch, and don't wait on a person. Work on your own branch (e.g. `amp-<id>`, in a
+worktree), `git fetch`, rebase onto the latest `origin/<integration branch>`, and push
+fast-forward into it; if the push is rejected, fetch, rebase and retry. Then complete with
+`branch`, `commit`, `base_branch=<integration branch>`, `pushed=true`, `merged=true`. (If your
+ticket says to open a PR into it instead, merge that PR yourself and report the same fields plus
+`pr_url`.) The tickets after yours start on completion, and the integration branch's own merge to
+the default branch later marks the whole chain merged.
+
+**The default branch is never yours to merge.** Detect the repo's default branch (never rely on
+`gh`'s default base). No worker pushes to it, opens a PR to it, merges a PR into it, or reports
+that merge as done — and never force-push a shared branch. The one exception is opening (not
+merging) a PR: only the workstream's designated final ticket in each repo opens the PR from the
+integration branch to the default branch, and reports `base_branch=<default branch>`. A person
+reviews and merges it.
 
 Post a completion summary:
 

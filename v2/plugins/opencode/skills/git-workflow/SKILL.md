@@ -33,8 +33,14 @@ Format: `type(scope): description`
 |------|-----|-------|
 | Prefix | `feat/`, `fix/`, `chore/`, `docs/` | Bare descriptive names |
 | Slug | `feat/add-auth-middleware` | `feat/johns-work`, `feat/WIP` |
-| Source | Branch from `main` | Branch from other feature branches |
+| Source | Branch from the workstream's integration branch (`origin/<integration branch>`, e.g. `dev/session-<date>`) | Branch from the default branch (`main`) or another ticket's branch |
 | Characters | Lowercase, hyphens only | Spaces, uppercase, slashes in slug |
+
+**Integration branch (the default).** Every workstream has one integration branch per repo it
+touches, named in the epic's `integration_branch` metadata and its KB decision doc. An AMP ticket
+works on its own branch (`amp-<id>`, in a worktree at `.worktrees/<id>`) cut from the latest
+`origin/<integration branch>`, not from the default branch. Only when a workstream has no
+integration branch (the user said so) do you branch from the default branch.
 
 ## Pull Requests
 
@@ -49,9 +55,9 @@ Format: `type(scope): description`
 | Do | Don't |
 |----|-------|
 | `--force-with-lease` if you must force push | `--force` on any branch |
-| Squash merge to keep history clean | Merge commits on feature PRs |
+| Rebase onto the integration branch, push fast-forward (or squash-merge your PR into it) | Merge commits on ticket branches or PRs |
 | Delete branch after merge | Let stale branches accumulate |
-| Rebase feature branch onto `main` before PR | Merge `main` into your feature branch |
+| Rebase your branch onto `origin/<integration branch>` before landing | Merge the base into your branch |
 | `git commit --amend` for local unpushed fixups | `--no-verify` to skip hooks |
 | Fix what the hook rejects | Bypass hooks to work around failures |
 
@@ -60,16 +66,18 @@ Format: `type(scope): description`
 ```bash
 # Keep your branch up to date — rebase, don't merge
 git fetch origin
-git rebase origin/main
+git rebase origin/<integration branch>
 
 # Never rebase shared/public branches
 ```
 
 | Scenario | Use |
 |----------|-----|
-| Update feature branch with main | `git rebase origin/main` |
-| Merge PR into main | Squash merge (GitHub UI: "Squash and merge") |
-| Shared branch diverged | Coordinate with team — never force-rebase |
+| Update your branch with its base | `git rebase origin/<integration branch>` |
+| Land a ticket on a non-default branch (integration or feature branch) | **The agent merges it, no person needed:** rebase onto the latest base and push fast-forward (`git push origin HEAD:<integration branch>`; if rejected, fetch, rebase, retry), or squash-merge its PR into that branch. Complete with `branch`, `commit`, `base_branch=<integration branch>`, `pushed=true`, `merged=true` |
+| Integration branch → default branch (`main`) | **A person merges it.** Exactly one PR per repo, opened only by the workstream's designated final ticket (detect the default branch; never rely on `gh`'s default base). The person reviews and merges it; the agent only opens it |
+| Push to the default branch, merge a PR into it, or open a PR to it from any ticket but the final one | Never — no agent does this, and none reports that merge as done |
+| Shared branch diverged | Coordinate with team — never force-push a shared branch |
 
 ## Commit Examples
 

@@ -156,7 +156,7 @@
  {
   "id": "testing-strategy",
   "name": "testing-strategy",
-  "description": "Use when writing or reviewing tests in Go or React/TypeScript \u2014 covers table-driven tests, testify assertions, interface mocking, RTL query priority, MSW v2 handlers, and what not to test.",
+  "description": "Use when writing or reviewing tests in Go or React/TypeScript \u2014 covers table-driven tests, testify assertions, interface mocking, RTL query priority, MSW v2 handlers, what not to test, and test environments (reuse the shared stack, label with amp.ticket=<id>, prove teardown).",
   "path": "skills/testing-strategy/SKILL.md",
   "contentFile": "skills/testing-strategy/SKILL.body.md"
  },
