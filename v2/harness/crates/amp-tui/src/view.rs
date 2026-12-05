@@ -260,6 +260,8 @@ impl ChatView {
             inner_padding.clone(),
         ));
         let scroll = TranscriptScroll::new(Arc::new(ScrollView::primary(selection.clone())));
+        // AMP #6107: the layer paints the highlight on the rows in sight only.
+        selection.set_view(scroll.view());
         let session_slot = Arc::new(Container::new());
         let status = Arc::new(Container::new());
         let panel = Panel::new(chrome.clone());
