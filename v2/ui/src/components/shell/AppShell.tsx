@@ -12,6 +12,7 @@ import type { Project } from '../../types'
 import { refreshWaitCounts, useWaitCounts } from '../../lib/waitCounts'
 import { primeProjects } from '../../lib/projectCache'
 import { viewLink } from '../../lib/projectLink'
+import { projectAbbreviation } from '../../lib/projectAbbreviation'
 import { loadPrefs, sortByOrder } from '../../lib/sidebarPrefs'
 import { badged, navCls, PROJECT_VIEWS } from './nav'
 import { Badge } from './Badge'
@@ -212,7 +213,7 @@ export function AppShell() {
                 <Group collapsed>Projects</Group>
                 {railProjects.map(p => (
                   <NavItem {...item} key={p.id} to={`/project/${p.id}`} label={p.name} title={p.name} badge={waitIn(p.id) || undefined}
-                    icon={<span className="w-3.5 h-3.5 rounded-full bg-surface-3 border border-line flex items-center justify-center amp-num text-[9px]" aria-hidden="true">{p.code.slice(0, 2).toUpperCase()}</span>} />
+                    icon={<span className="h-[18px] min-w-[26px] px-1 rounded-sm bg-surface-3 border border-line flex items-center justify-center amp-num text-[9px] font-semibold leading-none text-ink-2 select-none" aria-hidden="true">{projectAbbreviation(p.name)}</span>} />
                 ))}
               </>
             )}
