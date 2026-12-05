@@ -962,8 +962,14 @@ impl ChatView {
         if WORKER_TOOLS.contains(&name)
             && let Some(id) = amp_render::ticket_ids(args).first().copied()
         {
+            // AMP #6182: once the worker finished, the row stops changing and the call's group
+            // settles into the transcript's render cache (its stamp follows the roster entry).
             let roster = self.roster.clone();
-            call.set_live_row(Arc::new(move |width| roster.detail(id, width)));
+            let settle = self.roster.clone();
+            call.set_live_row_settling(
+                Arc::new(move |width| roster.detail(id, width)),
+                Arc::new(move || settle.settled_stamp(id)),
+            );
         }
         self.tool_group().push(Arc::clone(&call));
         call
@@ -1008,6 +1014,12 @@ impl ChatView {
     /// repaint or a scroll with nothing changed adds none (AMP #6124).
     pub fn transcript_builds(&self) -> u64 {
         self.transcript.builds()
+    }
+
+    /// How many transcript entries the last render drew fresh, not from the cache
+    /// ([`Transcript::live_rendered`]): a streaming reply, a running call or worker (AMP #6182).
+    pub fn transcript_live_rendered(&self) -> u64 {
+        self.transcript.live_rendered()
     }
 
     /// The selection layer's last render as (rows stripped, rows painted)

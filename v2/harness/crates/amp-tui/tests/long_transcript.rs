@@ -25,11 +25,16 @@
 //!   stripped on each repaint instead of 0, and about 20,000 rows painted for the select-all
 //!   instead of at most one viewport.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use amp_tui::ChatView;
+use amp_tui::amp_render::{ApprovalNotice, MarkerKind, TicketMarker};
+use amp_tui::roster::NoticeKind;
 use amp_tui::selection::Pos;
 use amp_tui::transcript::WrapText;
+use amp_tui::{ChatView, Phase, WorkerEntry};
+use rpi_agent::AgentEvent;
+use serde_json::json;
 
 const W: usize = 100;
 const H: usize = 30;
@@ -160,4 +165,183 @@ fn repaint_cost_stays_flat_for_a_very_long_transcript() {
     );
     assert!(shows(&frame, "tail"), "{frame:#?}");
     assert!(shows(&frame, "MUTATED-last"), "{frame:#?}");
+}
+
+/// Blocks in the manager-session transcript.
+const M: usize = 4_000;
+/// A dispatch (with its notices, marker and approval notice) every this many blocks.
+const EVERY: usize = 20;
+
+fn worker(task_id: i64, phase: Phase, state: &str) -> WorkerEntry {
+    WorkerEntry {
+        task_id,
+        name: format!("ticket {task_id}"),
+        agent_id: "amp:amp-worker-backend".into(),
+        phase,
+        state: state.into(),
+        outcome: (phase == Phase::Finished).then(|| "completed".into()),
+        local: true,
+        ..WorkerEntry::default()
+    }
+}
+
+fn call(view: &mut ChatView, id: &str, name: &str, args: serde_json::Value, result: &str) {
+    view.apply(&AgentEvent::ToolExecutionStart {
+        tool_call_id: id.into(),
+        tool_name: name.into(),
+        args,
+    });
+    view.apply(&AgentEvent::ToolExecutionEnd {
+        tool_call_id: id.into(),
+        tool_name: name.into(),
+        result: rpi_agent::AgentToolResult::text(result),
+        is_error: false,
+    });
+}
+
+/// AMP #6182: a manager session is mostly dispatches, worker notices, ticket markers and
+/// approval notices. Once their workers finish they are cached like plain text: an unchanged
+/// repaint rebuilds nothing and draws no entry fresh, and the WrapText probe stays stale. Only
+/// a worker still running is drawn every frame, and its row keeps updating.
+///
+/// Before #6182 every dispatch group (its worker row never cleared) and every notice type the
+/// cache didn't know were live: `transcript_live_rendered()` was about 4 per dispatch (here
+/// about 800) on every repaint instead of 0.
+#[test]
+fn finished_dispatches_and_notices_stay_cached_in_a_manager_session() {
+    let mut view = ChatView::new();
+    let meta = amp_core::meta::AmpMeta::default();
+    let mut probes = Vec::new();
+    let mut finished = BTreeMap::new();
+    for i in 0..M {
+        let block = Arc::new(WrapText::new(label(i), 1, 0));
+        view.add_to_transcript(block.clone());
+        probes.push(block);
+        if i % EVERY != 0 {
+            continue;
+        }
+        let task = 10_000 + i as i64;
+        call(
+            &mut view,
+            &format!("l{i}"),
+            "amp_list_tasks",
+            json!({ "project_id": 2 }),
+            "[]",
+        );
+        call(
+            &mut view,
+            &format!("d{i}"),
+            "amp_dispatch_task",
+            json!({ "task_id": task }),
+            r#"{"dispatch_id":"d"}"#,
+        );
+        view.add_worker_notice(task, NoticeKind::Started);
+        view.add_worker_notice(task, NoticeKind::Finished);
+        view.add_to_transcript(Arc::new(TicketMarker::new(
+            MarkerKind::Unavailable(task),
+            &meta,
+        )));
+        view.add_to_transcript(Arc::new(ApprovalNotice::new(
+            amp_core::approval::Refusal {
+                kind: amp_core::approval::RefusalKind::PlanApproval,
+                message: "The plan waits for approval.".into(),
+                link: None,
+                project_id: Some(2),
+                ticket_id: None,
+                per_ticket: false,
+            },
+            None,
+        )));
+        finished.insert(task, worker(task, Phase::Finished, "completed after 3m10s"));
+    }
+    // One worker still running, dispatched last.
+    let running = 99_999;
+    call(
+        &mut view,
+        "d-running",
+        "amp_dispatch_task",
+        json!({ "task_id": running }),
+        r#"{"dispatch_id":"d"}"#,
+    );
+    let mut entries = finished.clone();
+    entries.insert(running, worker(running, Phase::Running, "running 3s"));
+    view.roster().set(entries.clone());
+
+    let frame = view.render_plain(W, H);
+    assert!(
+        shows(&frame, "running 3s"),
+        "the running worker's row: {frame:#?}"
+    );
+    let builds = view.transcript_builds();
+    assert_eq!(
+        view.transcript_live_rendered(),
+        1,
+        "only the running dispatch is drawn fresh"
+    );
+    let revision = view.transcript_revision();
+
+    // The probe: a settled block in sight changed in place with no bump.
+    let last = probes.len() - 1;
+    probes[last].set_text("MUTATED-last");
+    assert!(shows(&frame, &label(last)), "{frame:#?}");
+
+    // The running worker's row updates every frame; nothing else is rebuilt or redrawn.
+    for s in 4..7 {
+        entries.insert(
+            running,
+            worker(running, Phase::Running, &format!("running {s}s")),
+        );
+        view.roster().set(entries.clone());
+        let frame = view.render_plain(W, H);
+        assert!(shows(&frame, &format!("running {s}s")), "{frame:#?}");
+        assert!(
+            !shows(&frame, "MUTATED"),
+            "a settled block was re-rendered: {frame:#?}"
+        );
+        assert_eq!(
+            view.transcript_builds(),
+            builds,
+            "rebuilt on a running worker's tick"
+        );
+        assert_eq!(view.transcript_live_rendered(), 1);
+    }
+    assert_eq!(view.transcript_revision(), revision);
+
+    // The last worker finishes: its group settles (one rebuild, no bump), then nothing is live.
+    entries.insert(
+        running,
+        worker(running, Phase::Finished, "completed after 9s"),
+    );
+    view.roster().set(entries);
+    let frame = view.render_plain(W, H);
+    assert!(shows(&frame, "completed after 9s"), "{frame:#?}");
+    assert_eq!(
+        view.transcript_builds(),
+        builds + 1,
+        "one rebuild as it settles"
+    );
+    assert_eq!(view.transcript_live_rendered(), 0);
+    let builds = view.transcript_builds();
+    probes[last].set_text("MUTATED-again");
+    for _ in 0..3 {
+        let frame = view.render_plain(W, H);
+        assert!(!shows(&frame, "MUTATED-again"), "re-rendered: {frame:#?}");
+        assert_eq!(
+            view.transcript_builds(),
+            builds,
+            "rebuilt on an unchanged repaint"
+        );
+        assert_eq!(
+            view.transcript_live_rendered(),
+            0,
+            "an entry was drawn fresh"
+        );
+    }
+    assert_eq!(view.transcript_revision(), revision);
+
+    // Control: a bump shows the in-place change, so the stale rows came from the cache.
+    view.add_to_transcript(Arc::new(WrapText::new("tail", 1, 0)));
+    view.scroll().to_end();
+    let frame = view.render_plain(W, H);
+    assert!(shows(&frame, "MUTATED-again"), "{frame:#?}");
 }

@@ -208,6 +208,9 @@ pub fn ctx_color(percent: f64) -> Color {
 #[derive(Clone, Default)]
 pub struct Roster {
     entries: Arc<Mutex<BTreeMap<i64, WorkerEntry>>>,
+    /// The roster revision at which each ticket's entry last changed (added, changed or
+    /// removed): what [`Self::settled_stamp`] reports (AMP #6182).
+    stamps: Arc<Mutex<BTreeMap<i64, u64>>>,
     revision: Arc<AtomicU64>,
 }
 
@@ -226,9 +229,33 @@ impl Roster {
         if *cur == entries {
             return false;
         }
+        let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
+        for id in cur.keys().chain(entries.keys()) {
+            if cur.get(id) != entries.get(id) {
+                stamps.insert(*id, revision);
+            }
+        }
         *cur = entries;
-        self.revision.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// `Some(stamp)` while what the chat shows for `task_id` can't change on its own: its worker
+    /// finished (and the chip carries no `recorded … ago` clock), or the roster dropped a worker
+    /// it had. The stamp changes whenever the entry does. `None` while it can still change every
+    /// frame (running, queued, stopping, elsewhere) or the roster never had it. The transcript
+    /// keeps a dispatch's row and a worker notice in its render cache on `Some` (AMP #6182).
+    pub fn settled_stamp(&self, task_id: i64) -> Option<u64> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = *self
+            .stamps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&task_id)?;
+        match entries.get(&task_id) {
+            Some(e) if e.phase != Phase::Finished || e.usage_recorded.is_some() => None,
+            _ => Some(stamp),
+        }
     }
 
     pub fn get(&self, task_id: i64) -> Option<WorkerEntry> {
@@ -806,6 +833,12 @@ impl WorkerNotice {
 
     pub fn task_id(&self) -> i64 {
         self.task_id
+    }
+
+    /// `Some(stamp)` once its rows can't change on their own (the roster's
+    /// [`Roster::settled_stamp`]): the transcript caches it then (AMP #6182).
+    pub fn settled_stamp(&self) -> Option<u64> {
+        self.roster.settled_stamp(self.task_id)
     }
 }
 
