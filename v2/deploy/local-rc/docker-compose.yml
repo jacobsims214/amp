@@ -28,7 +28,9 @@
 # Use "localhost", not 127.0.0.1, in the browser: the issuer, the oauth2-proxy
 # redirect URI and the relay's Origin check all name http://localhost:18480.
 #
-# Run from the repo root:
+# Easiest: v2/deploy/local-rc/rc.sh up|seed|status|down|reset (seed turns
+# remote control on for a test org and prints the harness env). Or by hand,
+# from the repo root:
 #   docker compose -p amp-rc -f v2/deploy/local-rc/docker-compose.yml up -d --build
 #   docker compose -p amp-rc -f v2/deploy/local-rc/docker-compose.yml down        # keeps volumes
 # A harness on the Mac: MCP URL http://localhost:18480/mcp; remote control over
@@ -254,6 +256,15 @@ services:
       timeout: 3s
       retries: 20
     restart: unless-stopped
+
+# A fixed subnet: Docker's default address pools run out on a Mac with many
+# compose projects ("all predefined address pools have been fully subnetted"),
+# so amp-rc doesn't depend on them. Change it if it overlaps a network you use.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.248.80.0/24
 
 volumes:
   pgdata:
