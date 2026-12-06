@@ -163,6 +163,7 @@ pub const CHECKERS: &[(&str, Checker)] = &[
     ("roles", check_roles),
     ("workers", check_workers),
     ("manager", check_manager),
+    ("remote", check_remote),
     ("tools", check_tools),
     ("mcp", check_mcp),
     ("skills", check_skills),
@@ -181,6 +182,7 @@ pub const USER_TABLES: &[&str] = &[
     "compaction",
     "workers",
     "manager",
+    "remote",
     "tools",
     "secrets",
     "tui",
@@ -556,6 +558,29 @@ fn check_workers(inputs: &Inputs) -> Vec<Problem> {
     }
 }
 
+/// `[remote]` (#6280): `enabled` and `at_startup`, booleans
+/// ([`crate::remote::policy::remote_table`]).
+fn check_remote(inputs: &Inputs) -> Vec<Problem> {
+    let Some(text) = &inputs.user_text else {
+        return Vec::new();
+    };
+    let Ok(doc) = toml::from_str::<toml::Table>(text) else {
+        return Vec::new();
+    };
+    let Err(e) = crate::remote::policy::remote_table(&doc) else {
+        return Vec::new();
+    };
+    let key = crate::remote::policy::REMOTE_KEYS
+        .iter()
+        .find(|k| e.starts_with(&format!("[remote] {k}:")))
+        .map_or_else(|| "remote".to_owned(), |k| format!("remote.{k}"));
+    vec![
+        Problem::error("remote", Layer::User, clean(&e))
+            .file(inputs.user_file())
+            .key(key),
+    ]
+}
+
 /// `[manager]` (#2425, #2891, #6109): `auto_resume_on_approval` and `wake_on_worker_end`
 /// (booleans), `wake_limit` (0 or more, 0 = unlimited) and `wake_window_minutes` (1 or more). Each
 /// setting is checked on its own so every bad value is reported, not only the first; a problem
@@ -844,6 +869,7 @@ mod tests {
                 "roles",
                 "workers",
                 "manager",
+                "remote",
                 "tools",
                 "mcp",
                 "skills",
@@ -857,6 +883,28 @@ mod tests {
         );
         assert!(r.ok && r.problems.is_empty(), "{:?}", r.problems);
         assert!(r.user_file_found && r.repo_file_found);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #6280: `[remote]` is a known table; `enabled` and `at_startup` must be booleans, and an
+    /// unknown key is an error on `remote`.
+    #[test]
+    fn remote_keys_are_checked() {
+        let d = dir("remote-keys");
+        let r = run(
+            &d,
+            Some("[remote]\nenabled = true\nat_startup = true\n"),
+            None,
+        );
+        assert!(r.ok && r.problems.is_empty(), "{:?}", r.problems);
+        let r = run(&d, Some("[remote]\nat_startup = \"yes\"\n"), None);
+        assert!(!r.ok);
+        let m = find(&r, "remote");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].key.as_deref(), Some("remote.at_startup"));
+        let r = run(&d, Some("[remote]\nat_start = true\n"), None);
+        let m = find(&r, "remote");
+        assert_eq!(m[0].key.as_deref(), Some("remote"), "{m:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

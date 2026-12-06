@@ -10,6 +10,12 @@
 //! - the repo's `.amp/harness/config.toml` `[remote] enabled = false` (a repo can only turn it
 //!   off: `true` there is ignored).
 //!
+//! **On at start** (AMP #6280, like Claude Code's `remoteControlAtStartup`): the interactive chat
+//! turns remote control on by itself when `AMP_HARNESS_REMOTE_AT_STARTUP` is on, or else the
+//! person's config.toml has `[remote] at_startup = true` ([`resolve_at_startup`]; default off).
+//! Only the person's own settings count: a repo's config can't turn it on. It is a `/remote` like
+//! any other, so every off switch above still wins. `amp-harness serve` always turns it on.
+//!
 //! **The server**: the relay is the AMP server the harness is logged in to (the origin of its MCP
 //! URL), never a URL from a repo or a link. It must be `https`, except plain `http` to a loopback
 //! host with the dev override `AMP_HARNESS_REMOTE_INSECURE_LOOPBACK=1`, which prints a warning.
@@ -22,6 +28,10 @@ use std::path::{Path, PathBuf};
 pub const ENV_DISABLE: &str = "AMP_HARNESS_DISABLE_REMOTE";
 pub const ENV_MANAGED_CONFIG: &str = "AMP_HARNESS_MANAGED_CONFIG";
 pub const ENV_INSECURE_LOOPBACK: &str = "AMP_HARNESS_REMOTE_INSECURE_LOOPBACK";
+/// Turns remote control on when the interactive chat starts (`[remote] at_startup`, #6280).
+pub const ENV_AT_STARTUP: &str = "AMP_HARNESS_REMOTE_AT_STARTUP";
+/// The settings `[remote]` takes.
+pub const REMOTE_KEYS: &[&str] = &["enabled", "at_startup"];
 
 fn truthy(v: &str) -> bool {
     matches!(
@@ -229,6 +239,63 @@ pub fn check_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn on_off(v: &str) -> Result<bool, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!("unknown value `{other}`: use true or false")),
+    }
+}
+
+/// `[remote]` in a parsed config file, checked: a table of [`REMOTE_KEYS`], each a boolean.
+/// `None` when the file has no `[remote]`.
+pub fn remote_table(doc: &toml::Table) -> Result<Option<&toml::Table>, String> {
+    let Some(remote) = doc.get("remote") else {
+        return Ok(None);
+    };
+    let Some(table) = remote.as_table() else {
+        return Err("[remote] must be a table".to_owned());
+    };
+    for (k, v) in table {
+        if !REMOTE_KEYS.contains(&k.as_str()) {
+            return Err(format!(
+                "[remote] {k}: unknown setting (use {})",
+                REMOTE_KEYS.join(", ")
+            ));
+        }
+        if !v.is_bool() {
+            return Err(format!("[remote] {k}: must be true or false"));
+        }
+    }
+    Ok(Some(table))
+}
+
+/// `[remote] at_startup` in a parsed config file (default false).
+pub fn remote_at_startup(doc: &toml::Table) -> Result<bool, String> {
+    Ok(remote_table(doc)?
+        .and_then(|t| t.get("at_startup"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false))
+}
+
+/// Whether the interactive chat turns remote control on at start (#6280): [`ENV_AT_STARTUP`]
+/// (`1`/`0`, `true`/`false`, `on`/`off`), then the person's config.toml `[remote] at_startup`,
+/// else off. `user_config` is the person's config.toml text, never a repo's: a repo can't turn
+/// remote control on.
+pub fn resolve_at_startup(
+    env: &dyn Fn(&str) -> Option<String>,
+    user_config: Option<&str>,
+) -> Result<bool, String> {
+    if let Some(v) = env(ENV_AT_STARTUP).filter(|v| !v.trim().is_empty()) {
+        return on_off(&v).map_err(|e| format!("{ENV_AT_STARTUP}: {e}"));
+    }
+    let Some(text) = user_config else {
+        return Ok(false);
+    };
+    let doc: toml::Table = toml::from_str(text).map_err(|e| format!("config.toml: {e}"))?;
+    remote_at_startup(&doc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +350,52 @@ mod tests {
         let disabled = env_of(&[(ENV_DISABLE, "1")]);
         assert!(s(vec![], None, None).check(&disabled).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn at_startup_is_off_unless_the_env_or_the_persons_config_turns_it_on() {
+        let none = env_of(&[]);
+        assert_eq!(resolve_at_startup(&none, None), Ok(false));
+        assert_eq!(
+            resolve_at_startup(&none, Some("[tui]\nmouse = true\n")),
+            Ok(false)
+        );
+        assert_eq!(
+            resolve_at_startup(&none, Some("[remote]\nat_startup = true\n")),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_at_startup(
+                &none,
+                Some("[remote]\nenabled = true\nat_startup = false\n")
+            ),
+            Ok(false)
+        );
+        // The env wins over the file, both ways.
+        let on = env_of(&[(ENV_AT_STARTUP, "on")]);
+        assert_eq!(resolve_at_startup(&on, None), Ok(true));
+        let off = env_of(&[(ENV_AT_STARTUP, "0")]);
+        assert_eq!(
+            resolve_at_startup(&off, Some("[remote]\nat_startup = true\n")),
+            Ok(false)
+        );
+        // Bad values are errors that name the setting.
+        let bad = env_of(&[(ENV_AT_STARTUP, "maybe")]);
+        assert!(
+            resolve_at_startup(&bad, None)
+                .unwrap_err()
+                .contains(ENV_AT_STARTUP)
+        );
+        assert!(
+            resolve_at_startup(&none, Some("[remote]\nat_startup = \"yes\"\n"))
+                .unwrap_err()
+                .contains("[remote] at_startup")
+        );
+        assert!(
+            resolve_at_startup(&none, Some("[remote]\nat_start = true\n"))
+                .unwrap_err()
+                .contains("unknown setting")
+        );
+        assert!(resolve_at_startup(&none, Some("remote = 1\n")).is_err());
     }
 }

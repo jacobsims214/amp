@@ -14,6 +14,10 @@
 //!   at all here (`AMP_HARNESS_DISABLE_REMOTE=1`, a `[remote] enabled = false`, no OAuth login),
 //!   the daemon says why in its log and keeps running: the switch may be a test's, and the
 //!   manager's background workers still report.
+//!   With an agent token (`AMP_AGENT_TOKEN`, #6278) no stored login is needed. When AMP refuses
+//!   that token (revoked, expired, mistyped) or its relay is too old for one, retrying soon won't
+//!   help: the daemon tries again every 10 minutes (±20%) instead, and logs a `serve`
+//!   `remote_refused` line at most once an hour (#6280, protocol 13.1).
 //! - **Structured logs on stdout**, one JSON object per line, `{"type": ...}`; fields may be
 //!   added, never renamed or removed:
 //!   - `serve`: lifecycle (`event`: `starting`, `ready`, `stopping`, `stopped`), with `mode:
@@ -68,6 +72,11 @@ const TICK: Duration = Duration::from_millis(120);
 /// The first wait before turning remote control on again, and its cap (doubling in between).
 const REMOTE_RETRY_FIRST: Duration = Duration::from_secs(5);
 const REMOTE_RETRY_MAX: Duration = Duration::from_secs(300);
+/// The wait after AMP refused the agent token (#6280, 13.1): ±[`REFUSED_JITTER`].
+const REFUSED_RETRY: Duration = Duration::from_secs(600);
+const REFUSED_JITTER: f64 = 0.2;
+/// At most one `remote_refused` log line this often while the token stays refused.
+const REFUSED_LOG_EVERY: Duration = Duration::from_secs(3600);
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
@@ -432,6 +441,7 @@ async fn drive(
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut retry = RemoteRetry::new(tokio::time::Instant::now());
+    let mut refused_log = RefusedLog::default();
     loop {
         tokio::select! {
             signal = signals.recv() => return signal,
@@ -449,7 +459,22 @@ async fn drive(
                 shell.run_remote_commands().await;
                 if let Some(link) = link {
                     let now = tokio::time::Instant::now();
-                    if retry.due(off(link), now) {
+                    let off = off(link);
+                    if let Some(Off::Refused(reason)) = &off
+                        && refused_log.due(now)
+                    {
+                        log(&lifecycle(
+                            "remote_refused",
+                            json!({
+                                "reason": reason,
+                                "retry_every_s": REFUSED_RETRY.as_secs(),
+                            }),
+                        ));
+                    }
+                    if off.is_none() {
+                        refused_log = RefusedLog::default();
+                    }
+                    if retry.due(off.as_ref().map(Off::refused), now, jitter()) {
                         // The chat's own `/remote`: its reply lands in a later `poll`.
                         shell.submit("/remote").await;
                     }
@@ -459,17 +484,83 @@ async fn drive(
     }
 }
 
-/// Whether the link is off (not on, not registering).
-fn off(link: &RemoteLink) -> bool {
-    matches!(link.current(), RemoteState::Off { .. })
+/// Why the link is off.
+#[derive(Debug, Clone, PartialEq)]
+enum Off {
+    /// Not on yet, detached, AMP unreachable, an org limit: retried with the doubling backoff.
+    Other,
+    /// AMP refused the agent token, or the relay is too old for one (13.1): retried slowly.
+    Refused(String),
+}
+
+impl Off {
+    fn refused(&self) -> bool {
+        matches!(self, Off::Refused(_))
+    }
+}
+
+/// `None` while the link is on or registering, else why it is off.
+fn off(link: &RemoteLink) -> Option<Off> {
+    match link.current() {
+        RemoteState::Off { reason } => Some(off_kind(reason.as_deref())),
+        _ => None,
+    }
+}
+
+/// Classifies an off reason. The texts are `amp_core::remote::device_approval`'s
+/// (`agent_token_refused_text`, `agent_token_refresh_refused_text`); a test here pins them, so a
+/// change there fails it rather than silently retrying a refused token every few seconds.
+fn off_kind(reason: Option<&str>) -> Off {
+    match reason {
+        Some(r)
+            if r.contains("refused the agent token") || r.contains("too old for agent tokens") =>
+        {
+            Off::Refused(r.to_owned())
+        }
+        _ => Off::Other,
+    }
+}
+
+/// A factor in `[1 - REFUSED_JITTER, 1 + REFUSED_JITTER]`, so a fleet of daemons whose token was
+/// revoked at once doesn't retry in step. No RNG dependency: `RandomState` is randomly keyed.
+fn jitter() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    let unit = (h.finish() >> 11) as f64 / (1u64 << 53) as f64;
+    1.0 - REFUSED_JITTER + 2.0 * REFUSED_JITTER * unit
+}
+
+/// When to log that the token is refused: at once, then at most every [`REFUSED_LOG_EVERY`].
+#[derive(Default)]
+struct RefusedLog {
+    last: Option<tokio::time::Instant>,
+}
+
+impl RefusedLog {
+    fn due(&mut self, now: tokio::time::Instant) -> bool {
+        if self.last.is_some_and(|last| now < last + REFUSED_LOG_EVERY) {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
 }
 
 /// When to turn remote control on again: at once the first time, then after a wait that doubles
 /// from [`REMOTE_RETRY_FIRST`] to [`REMOTE_RETRY_MAX`] while it stays off, back to the first wait
-/// once it was on.
+/// once it was on. While AMP refuses the agent token, [`REFUSED_RETRY`] (jittered) after the last
+/// try instead.
 struct RemoteRetry {
     next: tokio::time::Instant,
     wait: Duration,
+    last_try: Option<tokio::time::Instant>,
+    /// The jittered [`REFUSED_RETRY`] drawn at the last try.
+    refused_wait: Duration,
 }
 
 impl RemoteRetry {
@@ -477,20 +568,30 @@ impl RemoteRetry {
         Self {
             next: now,
             wait: REMOTE_RETRY_FIRST,
+            last_try: None,
+            refused_wait: REFUSED_RETRY,
         }
     }
 
-    /// Whether to try now; `off` is whether the link is off.
-    fn due(&mut self, off: bool, now: tokio::time::Instant) -> bool {
-        if !off {
+    /// Whether to try now. `refused` is `None` while the link is on or registering, else whether
+    /// it is off because AMP refused the agent token. `jitter` scales the refused wait drawn for
+    /// the next time (see [`jitter`]).
+    fn due(&mut self, refused: Option<bool>, now: tokio::time::Instant, jitter: f64) -> bool {
+        let Some(refused) = refused else {
             // On or registering: the next time it goes off, wait the first wait.
             self.wait = REMOTE_RETRY_FIRST;
             self.next = now + REMOTE_RETRY_FIRST;
             return false;
-        }
-        if now < self.next {
+        };
+        let next = match (refused, self.last_try) {
+            (true, Some(last)) => last + self.refused_wait,
+            _ => self.next,
+        };
+        if now < next {
             return false;
         }
+        self.last_try = Some(now);
+        self.refused_wait = REFUSED_RETRY.mul_f64(jitter);
         self.next = now + self.wait;
         self.wait = (self.wait * 2).min(REMOTE_RETRY_MAX);
         true
@@ -567,16 +668,96 @@ mod tests {
     fn remote_is_turned_on_at_once_then_with_a_doubling_backoff() {
         let t0 = tokio::time::Instant::now();
         let mut r = RemoteRetry::new(t0);
-        assert!(r.due(true, t0), "at start");
-        assert!(!r.due(true, t0 + Duration::from_secs(4)));
-        assert!(r.due(true, t0 + Duration::from_secs(5)));
+        let off = Some(false);
+        assert!(r.due(off, t0, 1.0), "at start");
+        assert!(!r.due(off, t0 + Duration::from_secs(4), 1.0));
+        assert!(r.due(off, t0 + Duration::from_secs(5), 1.0));
         // Next wait is 10 s from that try.
-        assert!(!r.due(true, t0 + Duration::from_secs(14)));
-        assert!(r.due(true, t0 + Duration::from_secs(15)));
+        assert!(!r.due(off, t0 + Duration::from_secs(14), 1.0));
+        assert!(r.due(off, t0 + Duration::from_secs(15), 1.0));
         // On: the backoff resets; off again waits the first wait.
         let t1 = t0 + Duration::from_secs(100);
-        assert!(!r.due(false, t1));
-        assert!(!r.due(true, t1 + Duration::from_secs(1)));
-        assert!(r.due(true, t1 + REMOTE_RETRY_FIRST));
+        assert!(!r.due(None, t1, 1.0));
+        assert!(!r.due(off, t1 + Duration::from_secs(1), 1.0));
+        assert!(r.due(off, t1 + REMOTE_RETRY_FIRST, 1.0));
+    }
+
+    /// #6280 (13.1): a refused agent token is tried again 10 minutes (±20%) after the last try,
+    /// not on the doubling backoff; once AMP takes a token again the backoff is back.
+    #[test]
+    fn a_refused_token_is_retried_every_ten_minutes_with_jitter() {
+        let t0 = tokio::time::Instant::now();
+        let mut r = RemoteRetry::new(t0);
+        // The first try draws a short wait (-20%): 480 s.
+        assert!(r.due(Some(false), t0, 0.8));
+        let refused = Some(true);
+        assert!(!r.due(refused, t0 + Duration::from_secs(5), 1.2));
+        assert!(!r.due(refused, t0 + Duration::from_secs(479), 1.2));
+        assert!(r.due(refused, t0 + Duration::from_secs(480), 1.2));
+        // That try drew +20%: 720 s.
+        let t1 = t0 + Duration::from_secs(480);
+        assert!(!r.due(refused, t1 + Duration::from_secs(719), 1.0));
+        assert!(r.due(refused, t1 + Duration::from_secs(720), 1.0));
+        // A new token works: on, then off for another reason waits the first wait.
+        let t2 = t1 + Duration::from_secs(2000);
+        assert!(!r.due(None, t2, 1.0));
+        assert!(!r.due(Some(false), t2 + Duration::from_secs(4), 1.0));
+        assert!(r.due(Some(false), t2 + REMOTE_RETRY_FIRST, 1.0));
+    }
+
+    #[test]
+    fn jitter_stays_within_twenty_percent() {
+        for _ in 0..1000 {
+            let j = jitter();
+            assert!((0.8..=1.2).contains(&j), "{j}");
+        }
+    }
+
+    #[test]
+    fn the_refused_line_is_logged_at_most_hourly() {
+        let t0 = tokio::time::Instant::now();
+        let mut l = RefusedLog::default();
+        assert!(l.due(t0));
+        assert!(!l.due(t0 + Duration::from_secs(600)));
+        assert!(!l.due(t0 + Duration::from_secs(3599)));
+        assert!(l.due(t0 + REFUSED_LOG_EVERY));
+    }
+
+    /// The off reasons the link gives for a refused token (device_approval's texts) are the ones
+    /// classified as refused; reaching AMP failing, or anything else, is not.
+    #[test]
+    fn refused_token_reasons_are_recognised() {
+        use amp_core::remote::{
+            device_approval::{
+                ApiOutcome, agent_token_refresh_refused_text, agent_token_refused_text,
+            },
+            relay::RelayError,
+        };
+        let token = "aat_abcdef0123456789xxxxxxxxxxxxxxxxxxxx";
+        let origin = "https://amp.example";
+        let failed = |status| {
+            ApiOutcome::Failed(RelayError {
+                status,
+                code: None,
+                message: String::new(),
+                body: Box::default(),
+            })
+        };
+        for text in [
+            agent_token_refused_text(origin, token, &failed(401)),
+            agent_token_refused_text(origin, token, &ApiOutcome::Missing),
+            agent_token_refused_text(origin, token, &ApiOutcome::Ok(())),
+            agent_token_refresh_refused_text(token),
+        ] {
+            assert!(off_kind(Some(&text)).refused(), "{text}");
+        }
+        for text in [
+            agent_token_refused_text(origin, token, &failed(503)),
+            "AMP unreachable".to_owned(),
+            "detached".to_owned(),
+        ] {
+            assert_eq!(off_kind(Some(&text)), Off::Other, "{text}");
+        }
+        assert_eq!(off_kind(None), Off::Other);
     }
 }

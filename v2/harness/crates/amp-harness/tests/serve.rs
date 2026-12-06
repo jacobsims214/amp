@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use amp_core::remote::mock_relay::{MockOptions, MockRelay};
 use common::{MockAmp, spawn, workdir, xdg_env};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -144,6 +145,114 @@ async fn serve_starts_without_a_tty_stays_running_and_stops_on_sigterm() {
             .any(|v| v["event"] == "stopping" && v["signal"] == "SIGTERM"),
         "{seen:#?}"
     );
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("serve exited within 30 s of SIGTERM")
+        .unwrap();
+    assert!(status.success(), "exit {status:?}");
+}
+
+/// #6280 (protocol 8.4.3, 12.6): a daemon with only `AMP_AGENT_TOKEN` (no stored login, no
+/// `AMP_TOKEN`: HOME is fresh, nobody ran `login`) turns remote control on by itself at start. One loopback origin serves the mock
+/// AMP at `/mcp` (it takes only the agent token as its bearer) and the mock relay (it registers
+/// only the agent token); plain http to loopback is allowed by the dev override.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_links_remote_at_start_with_only_an_agent_token() {
+    const AGENT: &str = "aat_serveAgentToken6280xxxxxxxxxxxxxxxxxxxxxxx";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let relay = MockRelay::serve(
+        MockOptions {
+            oauth_token: AGENT.into(),
+            ..MockOptions::default()
+        },
+        listener,
+        common::app(&MockAmp::new(), Some(AGENT)),
+    );
+    let dir = workdir("serve-agent-token", Some(2));
+    let config = dir.join("home/.config/amp-harness");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.toml"), FAUX_CONFIG).unwrap();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_amp-harness"))
+        .arg("serve")
+        .arg("--no-session")
+        .current_dir(dir.join("project"))
+        .env("HOME", dir.join("home"))
+        .env("XDG_CONFIG_HOME", dir.join("home/.config"))
+        .envs(xdg_env(&dir.join("home")))
+        .env("AMP_CREDENTIAL_STORE", "file")
+        .env("AMP_HARNESS_KEYCHAIN_SERVICE", "amp-harness-test")
+        .env("AMP_HARNESS_REMOTE_INSECURE_LOOPBACK", "1")
+        .env("AMP_HARNESS_HOST_NAME", "serve-test")
+        .env("AMP_AGENT_TOKEN", AGENT)
+        .env("AMP_MCP_URL", format!("{base}/mcp"))
+        .env("AMP_HARNESS_CEILING_DIR", &dir)
+        .env_remove("AMP_HARNESS_DISABLE_REMOTE")
+        .env_remove("AMP_HARNESS_MANAGED_CONFIG")
+        .env_remove("AMP_TOKEN")
+        .env_remove("AMP_CA_FILE")
+        .env_remove("AMP_WEB_URL")
+        .env_remove("AMP_HARNESS_PROFILE")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn amp-harness serve");
+    let pid = child.id().expect("pid");
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = Vec::new();
+
+    let on = read_until(&mut lines, &mut seen, Duration::from_secs(60), |v| {
+        v["type"] == "remote" && v["state"] == "on"
+    })
+    .await;
+    if !on {
+        let _ = child.start_kill();
+        let out = child.wait_with_output().await.unwrap();
+        panic!(
+            "remote never on; stdout so far: {seen:#?}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let ready = seen
+        .iter()
+        .find(|v| v["type"] == "serve" && v["event"] == "ready")
+        .expect("ready before remote on");
+    assert_eq!(ready["amp"], "connected", "{ready}");
+    assert_eq!(ready["remote"]["available"], true, "{ready}");
+    // No `/remote` was typed: the daemon registered by itself, with the agent token.
+    let hello = relay
+        .wait_event(Duration::from_secs(20), |e| e["op"] == "hello")
+        .await
+        .expect("the harness said hello to the relay");
+    let hid = hello["harness_id"].as_str().unwrap().to_owned();
+    assert!(
+        relay
+            .wait_until(Duration::from_secs(20), |m| m
+                .harness_record(&hid)
+                .is_some())
+            .await,
+        "the identity is published with the agent token"
+    );
+    // The token never reaches the log.
+    let log = serde_json::to_string(&seen).unwrap();
+    assert!(!log.contains(AGENT), "{log}");
+
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let stopped = read_until(&mut lines, &mut seen, Duration::from_secs(30), |v| {
+        v["type"] == "serve" && v["event"] == "stopped"
+    })
+    .await;
+    assert!(stopped, "no stopped line: {seen:#?}");
     let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
         .expect("serve exited within 30 s of SIGTERM")

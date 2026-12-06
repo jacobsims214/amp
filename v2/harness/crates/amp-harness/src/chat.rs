@@ -461,6 +461,23 @@ pub async fn run(args: ChatArgs) -> Result<(), CliError> {
             }
             Err(why) => shell.set_remote(Err(why.clone()), None),
         }
+        // #6280 (like Claude Code's `remoteControlAtStartup`): `AMP_HARNESS_REMOTE_AT_STARTUP`
+        // or the person's `[remote] at_startup = true` turns remote control on now, through the
+        // chat's own `/remote` (so every off switch still wins and the badge and pairing show as
+        // when typed). Only when it can be used here: otherwise `/remote` says why on demand.
+        if remote.is_ok() {
+            let env = |k: &str| std::env::var(k).ok();
+            match amp_core::remote::policy::resolve_at_startup(&env, config_text(&args).as_deref())
+            {
+                Ok(true) => {
+                    shell.submit("/remote").await;
+                }
+                Ok(false) => {}
+                Err(e) => shell
+                    .view()
+                    .add_warning(&format!("remote control not turned on at start: {e}")),
+            }
+        }
         if let Ok((w, h)) = crossterm::terminal::size() {
             shell.set_screen(usize::from(w), usize::from(h));
         }
