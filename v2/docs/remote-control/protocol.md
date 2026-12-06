@@ -1719,6 +1719,16 @@ a different credential that they accept.
   login is needed or read. It wins over the credential store and over `AMP_TOKEN` (the harness says so once when
   both are set). `AMP_TOKEN` with an `amp_` token is still refused for remote control. The token is a known secret
   for redaction (6.4, R-M11) and is never logged; a log line names its prefix only (`aat_` + 6 chars).
+- **The token never reaches a child process.** `AMP_AGENT_TOKEN` joins the harness's secret env set the same way
+  `AMP_TOKEN` does: `secret_env_names` (amp-core `agent.rs`) always includes it, so it is in `Runtime::secret_env`
+  (removed from every bash call's environment, `bash_env`), in the stdio MCP strip set (`mcp_stdio::strip_set` /
+  `inherited_env`, whatever the server's `inherit`), and in the names no repo MCP server may read
+  (`mcp_protected_names`, `McpHub::protect_env`). It can't be exempted: a `[secrets] pass_to_bash` entry naming it (the
+  runtime's `pass_env`) is ignored (and the harness says so once, naming the variable, never its value). In addition the
+  harness reads it once at start and then removes it from its own process environment, before it starts the async
+  runtime, any thread or any child process, so a later spawn that bypasses the filters still can't inherit it. The
+  agent-container README (#6292) states that the token is set for the harness only and that tools and MCP servers
+  never see it.
 
 #### 8.4.4 Revocation and expiry
 
@@ -2703,6 +2713,10 @@ sequenceDiagram
 - #6251: `AMP_AGENT_TOKEN` replaces the OAuth login for MCP and the relay (8.4.3); the precondition that refuses
   `AMP_TOKEN` stays. The daemon keeps `remote-daemon.json` and `remote-daemon-seq.json` (12.6) and runs 7.8.5 on
   every fetched request; it never acts on a `device_request` frame's content.
+- `AMP_AGENT_TOKEN` is in `secret_env_names` next to `amp_mcp::ENV_TOKEN`, so bash, stdio MCP servers and repo MCP
+  servers never get it (8.4.3), and `pass_to_bash` (`pass_env`) can't hand it out. `main` reads it and calls
+  `std::env::remove_var` (an `unsafe` call in edition 2024) before building the tokio runtime or spawning anything.
+  Test: a bash call and a stdio MCP server started with it set in the parent see it unset.
 - `cost_usd_micros = (cost_usd * 1e6).round() as i64`.
 
 **TypeScript (amp-ui)**
