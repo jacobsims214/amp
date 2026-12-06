@@ -1356,6 +1356,26 @@ struct RemoteConfigWait {
     reply: tokio::sync::oneshot::Sender<SlashOutcome>,
 }
 
+/// A remote command whose panel was still loading its AMP data when the command returned
+/// (`/plan`'s `amp_get_plan`, `/ticket <id>`'s ticket, #6339): the reply waits, bounded by
+/// `deadline`, for the data, then carries the loaded panel.
+struct RemotePanelWait {
+    /// The command, for the timeout note (`/plan`, `/ticket 1`).
+    command: String,
+    /// What the command printed before its panel.
+    lines: Vec<String>,
+    /// The panel the command opened; `/plan`'s result is filled in when it arrives.
+    state: PanelState,
+    /// The panel's text when the command returned (the `loading…` placeholder).
+    placeholder: String,
+    deadline: Instant,
+    reply: tokio::sync::oneshot::Sender<SlashOutcome>,
+}
+
+/// How long a remote command's reply waits for its panel's AMP data ([`RemotePanelWait`]):
+/// under the link's 30 s `SLASH_WAIT`, so the timeout note reaches the device.
+const REMOTE_PANEL_WAIT: Duration = Duration::from_secs(20);
+
 /// The width a panel is laid out at for a remote command's output.
 const REMOTE_PANEL_WIDTH: usize = 100;
 
@@ -1576,6 +1596,10 @@ pub struct Shell {
     remote_slashes: std::collections::VecDeque<RemoteSlash>,
     /// A remote `slash` command whose output is a configuration command's reply, still running.
     remote_config: Option<RemoteConfigWait>,
+    /// Remote `slash` commands whose panel is still loading its AMP data (#6339).
+    remote_panels: Vec<RemotePanelWait>,
+    /// How long those wait ([`REMOTE_PANEL_WAIT`]; tests shorten it).
+    remote_panel_wait: Duration,
     /// The `/…` text of the configuration command [`Shell::config_command`] last started, so a
     /// remote command knows its output comes later.
     config_launched: Option<String>,
@@ -1761,6 +1785,8 @@ impl Shell {
                 pending_command: None,
                 remote_slashes: std::collections::VecDeque::new(),
                 remote_config: None,
+                remote_panels: Vec::new(),
+                remote_panel_wait: REMOTE_PANEL_WAIT,
                 config_launched: None,
                 esc_hint_until: None,
                 quit_hint_until: None,
@@ -2074,7 +2100,26 @@ impl Shell {
         self.config_launched = None;
         let before = self.begin_capture();
         let _ = self.command(&name, &arg).await;
-        let lines = self.end_capture(before);
+        let opened = self.view.panel().state();
+        let mut lines = self.end_capture(before);
+        if let Some(state) = opened.filter(|s| !self.panel_loaded(s)) {
+            // Its AMP data lands in a later `poll` (#6339): the output waits for it, bounded.
+            if let Some(placeholder) = lines.pop() {
+                let command = match arg.as_str() {
+                    "" => format!("/{name}"),
+                    a => format!("/{name} {a}"),
+                };
+                self.remote_panels.push(RemotePanelWait {
+                    command,
+                    lines,
+                    state,
+                    placeholder,
+                    deadline: Instant::now() + self.remote_panel_wait,
+                    reply,
+                });
+                return;
+            }
+        }
         if let Some(command) = self.config_launched.take() {
             // Its reply lands in a later `poll` (`ShellMsg::Config`): the output waits for it.
             self.remote_config = Some(RemoteConfigWait {
@@ -2114,6 +2159,88 @@ impl Shell {
             None => self.view.panel().close(),
         }
         lines
+    }
+
+    /// Whether a panel a remote command opened has its AMP data (#6339): `/plan`'s
+    /// `amp_get_plan` result, the `/ticket` panel's ticket (or the error reading it). Other
+    /// panels are complete when they open.
+    fn panel_loaded(&self, state: &PanelState) -> bool {
+        match state.kind {
+            PanelKind::Plan => state.plan.is_some(),
+            PanelKind::Ticket => {
+                let Some(meta) = &self.meta else {
+                    return true;
+                };
+                let m = meta.snapshot();
+                match m.ticket_id {
+                    None => true,
+                    Some(id) => {
+                        m.ticket.get().is_some_and(|t| t.id == id) || m.ticket.error.is_some()
+                    }
+                }
+            }
+            _ => true,
+        }
+    }
+
+    /// The text of `state` as a panel, without disturbing the panel the person has open.
+    fn panel_text_of(&mut self, state: PanelState) -> Option<String> {
+        let shown = self.view.panel().state();
+        self.view.panel().open(state);
+        let text = self.view.panel().text(REMOTE_PANEL_WIDTH);
+        match shown {
+            Some(s) => self.view.panel().open(s),
+            None => self.view.panel().close(),
+        }
+        text
+    }
+
+    /// Answers the remote commands whose panel data arrived (#6339), and those past their
+    /// deadline with the placeholder and a note saying it is still loading. Returns true when
+    /// one was answered.
+    fn settle_remote_panels(&mut self, now: Instant) -> bool {
+        if self.remote_panels.is_empty() {
+            return false;
+        }
+        let mut answered = false;
+        for wait in std::mem::take(&mut self.remote_panels) {
+            if wait.reply.is_closed() {
+                // The link stopped waiting (or the session ended).
+                continue;
+            }
+            let loaded = self.panel_loaded(&wait.state);
+            if !loaded && now < wait.deadline {
+                self.remote_panels.push(wait);
+                continue;
+            }
+            let RemotePanelWait {
+                command,
+                mut lines,
+                state,
+                placeholder,
+                reply,
+                ..
+            } = wait;
+            if loaded {
+                lines.push(self.panel_text_of(state).unwrap_or(placeholder));
+            } else {
+                lines.push(placeholder);
+                lines.push(format!(
+                    "(still loading from AMP after {} s; run {command} again in a moment)",
+                    self.remote_panel_wait.as_secs().max(1)
+                ));
+            }
+            let _ = reply.send(SlashOutcome::Done(slash_output(lines)));
+            answered = true;
+        }
+        answered
+    }
+
+    /// How long a remote `/plan` or `/ticket <id>` waits for its AMP data before it answers with
+    /// the `loading…` placeholder (default 20 s). For tests.
+    #[doc(hidden)]
+    pub fn set_remote_panel_wait(&mut self, wait: Duration) {
+        self.remote_panel_wait = wait;
     }
 
     /// A configuration command's reply: the waiting remote command's output when it is the one
@@ -6184,6 +6311,13 @@ impl Shell {
                 } => {
                     let current = self.meta.as_ref().and_then(|m| m.snapshot().project_id);
                     if current == Some(project_id) {
+                        // A remote `/plan` waiting for this read (#6339) gets it too.
+                        for wait in &mut self.remote_panels {
+                            if wait.state.kind == PanelKind::Plan && wait.state.plan.is_none() {
+                                wait.state.plan = Some(result.clone());
+                                wait.state.plan_blocked = blocked.clone();
+                            }
+                        }
                         self.view.panel().update(|s| {
                             if s.kind == PanelKind::Plan {
                                 s.plan = Some(result);
@@ -6264,6 +6398,7 @@ impl Shell {
                 },
             }
         }
+        changed |= self.settle_remote_panels(Instant::now());
         self.refresh_remote_status();
         // The Done marker first (sync_meta), then let the finished ticket go.
         let synced = self.sync_meta();

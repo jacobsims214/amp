@@ -2322,3 +2322,111 @@ async fn remote_answer_goes_to_amp_and_drops_the_question() {
         r.mock.events()
     );
 }
+
+/// #6339: a remote `/plan` and `/ticket <id>` answer with the loaded panel, not the `loading…`
+/// line their AMP read shows until it lands in a later poll; a read that never lands is answered,
+/// bounded, with the placeholder and a note that it is still loading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_slash_plan_and_ticket_wait_for_their_amp_data() {
+    let opts = MockOptions::default();
+    let mut r = rig(opts.clone(), "slash-panels", &opts.oauth_token).await;
+    // A snapshot with no current ticket; the mock AMP answers `/plan`'s reads.
+    let meta = amp_core::meta::MetaHandle::stub(
+        amp_tui::chrome::sample::meta(false),
+        Arc::new(|tool, _args| match tool {
+            "amp_get_plan" => Ok(json!({"epics": [{
+                "id": 258,
+                "name": "E2E input parity",
+                "tickets": {},
+                "stories": [{"id": 760, "name": "Questions", "tickets": {}}],
+            }]})),
+            "amp_list_tasks" => Ok(json!({"tasks": []})),
+            other => Err(format!("{other}: not in the stub")),
+        }),
+    );
+    r.shell.set_meta(meta.clone());
+    let device = r.enable_and_pair().await;
+    let ack = |m: &MockRelay, seq: i64| {
+        m.events()
+            .into_iter()
+            .find(|e| e["op"] == "ack" && e["body"]["ref"]["seq"] == seq)
+    };
+    let output = |m: &MockRelay, seq: i64| {
+        let a = ack(m, seq).unwrap();
+        assert_eq!(a["body"]["result"], "done", "{a}");
+        a["body"]["output"].as_str().unwrap_or_default().to_owned()
+    };
+
+    // `/plan`: the plan tree, read after the command returned, is in the ack.
+    let mut seq = now_ms();
+    seq += 1;
+    let plan_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        plan_seq,
+        "slash",
+        json!({"name": "plan", "args": null}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, plan_seq).is_some()).await,
+        "/plan ack"
+    );
+    let plan = output(&r.mock, plan_seq);
+    assert!(plan.contains("E2E input parity"), "{plan}");
+    assert!(plan.contains("Questions"), "{plan}");
+    assert!(!plan.contains("loading the plan"), "{plan}");
+    assert!(!plan.contains("still loading"), "{plan}");
+    assert!(meta.stub_calls().iter().any(|(t, _)| t == "amp_get_plan"));
+
+    // `/ticket 2106`: the poller fetches the ticket a moment later; the ack waits for it.
+    seq += 1;
+    let ticket_seq = seq;
+    let poller = meta.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        poller.stub_update(|m| m.ticket = amp_tui::chrome::sample::meta(true).ticket);
+    });
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        ticket_seq,
+        "slash",
+        json!({"name": "ticket", "args": "2106"}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, ticket_seq).is_some()).await,
+        "/ticket ack"
+    );
+    let ticket = output(&r.mock, ticket_seq);
+    assert!(
+        ticket.contains("M3-3 Header and AMP status line"),
+        "{ticket}"
+    );
+    assert!(ticket.contains("state in_progress"), "{ticket}");
+    assert!(!ticket.contains("loading…"), "{ticket}");
+
+    // `/ticket 2999` never loads: the bounded wait answers with the placeholder and a note.
+    r.shell.set_remote_panel_wait(Duration::from_millis(300));
+    seq += 1;
+    let slow_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        slow_seq,
+        "slash",
+        json!({"name": "ticket", "args": "2999"}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, slow_seq).is_some()).await,
+        "the bounded /ticket ack"
+    );
+    let slow = output(&r.mock, slow_seq);
+    assert!(slow.contains("loading…"), "{slow}");
+    assert!(
+        slow.contains("still loading from AMP") && slow.contains("/ticket 2999"),
+        "{slow}"
+    );
+    assert!(
+        !r.shell.view().panel().is_open(),
+        "no panel opened at the laptop"
+    );
+    assert!(r.link.is_on());
+}
