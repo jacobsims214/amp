@@ -2147,3 +2147,78 @@ async fn remote_slash_commands_run_or_are_refused() {
     );
     assert!(r.mock.ended().is_none());
 }
+
+/// Protocol 5.9 (AMP #6269): a remote `stop` while `/compact` runs stops the compaction, as Esc
+/// and `/stop` do: "compaction stopped", not an error, and no compaction entry is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_stop_during_compaction_stops_it() {
+    use rpi_harness::session::types::{Entry, EntryQuery};
+    let opts = MockOptions::default();
+    let mut r = rig(opts.clone(), "stop-compact", &opts.oauth_token).await;
+    let summary = (0..400)
+        .map(|i| format!("sum{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    r.script.set_responses(vec![
+        FauxStep::text("first answer"),
+        FauxStep::text(format!("SUMMARY-MARK {summary}")),
+    ]);
+    let device = r.enable_and_pair().await;
+
+    r.shell.submit("hello there").await;
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| is_chat(e, "run_end")))
+            .await,
+        "the first reply ends"
+    );
+    assert!(!r.shell.is_running());
+    r.shell.submit("/compact").await;
+    assert!(r.shell.is_compacting(), "/compact runs");
+    // Wait (bounded) until the summary's model call has taken its step and is streaming.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while r.script.pending_count() > 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never summarized");
+        r.drive(Duration::from_millis(10), |_| false).await;
+    }
+    r.drive(Duration::from_millis(50), |_| false).await;
+    assert!(r.shell.is_compacting(), "still summarizing");
+
+    let seq = now_ms() + 1;
+    assert!(
+        r.mock
+            .send_command(&r.command(&device, seq, "stop", json!({})))
+    );
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| e["op"] == "ack"
+            && e["body"]["ref"]["seq"] == seq
+            && e["body"]["op"] == "stop"
+            && e["body"]["result"] == "done"))
+            .await,
+        "the stop ack"
+    );
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while r.shell.is_compacting() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "remote stop never stopped the compaction"
+        );
+        r.drive(Duration::from_millis(20), |_| false).await;
+    }
+    let screen = r.shell.view().render_plain(100, 400).join("\n");
+    assert!(
+        screen.contains("compaction stopped — context unchanged"),
+        "{screen}"
+    );
+    assert!(!screen.contains("compaction failed"), "{screen}");
+    assert!(!screen.contains("compacted: ~"), "{screen}");
+    let compactions = r
+        .harness
+        .session()
+        .find_entries(&EntryQuery::default())
+        .await
+        .expect("entries")
+        .into_iter()
+        .filter(|e| matches!(e, Entry::Compaction(_)))
+        .count();
+    assert_eq!(compactions, 0, "nothing written");
+}

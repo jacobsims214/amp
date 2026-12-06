@@ -1914,8 +1914,16 @@ impl Shell {
             }
             crate::remote::RemoteCall::Stop { reply } => {
                 // As Esc / `/abort`: the reply stops; what that does to the workers depends on
-                // the dispatch mode (AMP #2858).
-                if self.running {
+                // the dispatch mode (AMP #2858). While `/compact` runs it stops the compaction
+                // only, as Esc / `/stop` do (X1, protocol 5.9; AMP #6269).
+                if self.compacting {
+                    self.view.set_stopping(true);
+                    self.clear_esc_hint();
+                    let harness = Arc::clone(&self.harness);
+                    tokio::spawn(async move {
+                        let _ = harness.abort().await;
+                    });
+                } else if self.running {
                     self.warn_reply_stop();
                     self.view.set_stopping(true);
                     self.clear_esc_hint();
