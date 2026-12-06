@@ -4,7 +4,9 @@ import { join } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { VitePWA } from 'vite-plugin-pwa'
 import { cspFor } from './src/remote/csp'
+import { isShellNavigation } from './src/pwaRoutes'
 
 /** The static home pages (public/home/**) and their asset URLs. */
 const isHomePage = (path: string) => path === '/home' || path.startsWith('/home/')
@@ -64,8 +66,52 @@ function publicHomePages(): Plugin {
   }
 }
 
+/**
+ * The service worker (AMP #6252): precache the built app shell, serve it for app navigations
+ * only when the network fails, and leave everything else to the browser. src/pwa.ts registers
+ * it and shows the update prompt; src/pwaRoutes.ts says which navigations it may answer.
+ *
+ *  - manifest: false keeps public/manifest.webmanifest (#6250) as the only manifest.
+ *  - injectRegister: null because src/pwa.ts registers it. The plugin's inline or injected
+ *    registration script would need a CSP change, and would run on /sessions/, where
+ *    Trusted Types refuses register('<string>').
+ *  - registerType 'prompt': a new worker waits until the person chooses Reload.
+ *  - No navigateFallback: Workbox's NavigationRoute answers navigations from cache first,
+ *    which would hide oauth2-proxy's sign-in redirects. A NetworkOnly route with a precache
+ *    fallback reaches the network every time and uses the cache only offline.
+ *  - No runtime caching beyond that route, so /api (JSON, SSE, uploads), /oauth2, /mcp and
+ *    /sessions/ are never cached or answered by the worker.
+ *  - The precache leaves out public/home/** (static pages, not the app).
+ */
+const pwa = VitePWA({
+  strategies: 'generateSW',
+  registerType: 'prompt',
+  injectRegister: null,
+  manifest: false,
+  includeManifestIcons: false,
+  devOptions: { enabled: false },
+  workbox: {
+    globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2,webmanifest}'],
+    globIgnores: ['home/**', 'sw.js', 'workbox-*.js'],
+    // The main bundle is above Workbox's 2 MiB default; a precache without it is useless offline.
+    maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
+    navigateFallback: null,
+    navigationPreload: true,
+    cleanupOutdatedCaches: true,
+    clientsClaim: true,
+    skipWaiting: false,
+    runtimeCaching: [
+      {
+        urlPattern: isShellNavigation,
+        handler: 'NetworkOnly',
+        options: { precacheFallback: { fallbackURL: '/index.html' } },
+      },
+    ],
+  },
+})
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), pageCsp(), publicHomePages()],
+  plugins: [react(), tailwindcss(), pageCsp(), publicHomePages(), pwa],
   server: {
     port: 5173,
     proxy: {
