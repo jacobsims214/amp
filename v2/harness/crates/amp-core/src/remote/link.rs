@@ -615,6 +615,10 @@ struct Shared {
     /// Interactive (a TUI) or a daemon (12.6): a daemon never asks at a keyboard and never signs
     /// a device decision (7.8.4).
     mode: Mutex<HarnessMode>,
+    /// The person's name for this harness (12.6 `label`, ≤ 64 chars, `""` when unset).
+    label: Mutex<String>,
+    /// Who may approve a new device (7.8.4): `Keyboard` closes every AMP request as failed.
+    device_approval: Mutex<approval::DeviceApproval>,
     /// Device requests from AMP this harness handled, and when (7.8.5 step 7: 24 h).
     amp_handled: Mutex<std::collections::HashMap<String, i64>>,
 }
@@ -645,6 +649,8 @@ impl RemoteLink {
                 retrying: std::sync::atomic::AtomicBool::new(false),
                 outbox_stats: Arc::new(Mutex::new(OutboxStats::default())),
                 mode: Mutex::new(HarnessMode::Interactive),
+                label: Mutex::new(approval::label_from_env()),
+                device_approval: Mutex::new(approval::DeviceApproval::Amp),
                 amp_handled: Mutex::new(Default::default()),
                 deps,
                 state,
@@ -666,6 +672,27 @@ impl RemoteLink {
 
     pub fn mode(&self) -> HarnessMode {
         *lock(&self.shared.mode)
+    }
+
+    /// Sets this harness's label (12.6; `AMP_HARNESS_LABEL` by default), cut to 64 chars. It is
+    /// sent in the next `hello` and identity publish.
+    pub fn set_label(&self, label: &str) {
+        *lock(&self.shared.label) = label.trim().chars().take(64).collect();
+    }
+
+    pub fn label(&self) -> String {
+        lock(&self.shared.label).clone()
+    }
+
+    /// `[remote] device_approval` (7.8.4). With `Keyboard`, AMP device requests are never
+    /// asked about or pinned: each is closed as `failed` with `amp_approval_disabled` (signed,
+    /// #6322) and only link pairing pins a device. `Amp` by default.
+    pub fn set_device_approval(&self, setting: approval::DeviceApproval) {
+        *lock(&self.shared.device_approval) = setting;
+    }
+
+    pub fn device_approval(&self) -> approval::DeviceApproval {
+        *lock(&self.shared.device_approval)
     }
 
     /// The badge's state; changes are sent as they happen.
@@ -859,6 +886,7 @@ impl RemoteLink {
                     &key,
                     &deps.setup.host,
                     &deps.setup.os,
+                    &self.label(),
                     self.mode(),
                     now_ms(),
                 );
@@ -1559,6 +1587,8 @@ impl Actor {
             "harness": {
                 "harness_id": self.key.id(), "harness_pub": self.key.public_b64u(),
                 "host": cap(&setup.host, 64), "os": setup.os, "version": cap(&setup.version, 64),
+                // 12.6 (#6251, additive).
+                "mode": self.link.mode(), "label": self.link.label(),
             },
             "user_id": self.user_id,
             "ops": self.ops(),
@@ -2978,6 +3008,7 @@ impl Actor {
             &self.key,
             &setup.host,
             &setup.os,
+            &self.link.label(),
             self.link.mode(),
             now_ms(),
         );
@@ -3091,6 +3122,7 @@ impl Actor {
             h.retain(|_, at| now - *at < approval::HANDLED_FOR_MS);
             h.keys().cloned().collect()
         };
+        let keyboard_only = self.link.device_approval() == approval::DeviceApproval::Keyboard;
         let mut open = false;
         let mut listed = std::collections::HashSet::new();
         for row in rows {
@@ -3115,6 +3147,10 @@ impl Actor {
                 // A denied row that isn't this session's (or isn't sound) needs nothing.
                 ("denied", Err(_)) => self.amp_handled(&row.request_id),
                 ("pending" | "approved", Err(code)) => self.amp_failed(&row, code),
+                // 7.8.4: this harness approves devices only by link pairing.
+                ("pending" | "approved", Ok(_)) if keyboard_only => {
+                    self.amp_failed(&row, Code::AmpApprovalDisabled)
+                }
                 ("pending", Ok(req)) => {
                     open = true;
                     self.amp_prompt(&row, &req);

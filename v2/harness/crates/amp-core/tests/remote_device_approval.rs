@@ -76,6 +76,16 @@ impl Drop for Rig {
 
 /// A link on the mock, turned on (`mode` set first), with its identity published.
 async fn rig(tag: &str, mode: HarnessMode, harness_v1: bool) -> Rig {
+    rig_with(tag, mode, harness_v1, |_| {}).await
+}
+
+/// [`rig`], with `setup` run on the link before it is turned on.
+async fn rig_with(
+    tag: &str,
+    mode: HarnessMode,
+    harness_v1: bool,
+    setup: impl FnOnce(&RemoteLink),
+) -> Rig {
     let dir = std::env::temp_dir().join(format!(
         "amp-remote-devreq-{tag}-{}-{}",
         std::process::id(),
@@ -108,6 +118,7 @@ async fn rig(tag: &str, mode: HarnessMode, harness_v1: bool) -> Rig {
         tuning: tuning(),
     });
     link.set_mode(mode);
+    setup(&link);
     let local = link.take_local_events().unwrap();
     link.enable().await.expect("enable");
     let hello = mock
@@ -532,5 +543,99 @@ async fn an_amp_without_harness_v1_is_said_once_and_remote_still_works() {
         "no read without /harness/v1"
     );
     assert!(r.link.is_on());
+    r.link.disable().await;
+}
+
+/// #6324 (12.6): `hello.harness` carries the harness's `mode` and `label`, as the identity
+/// publish does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hello_carries_mode_and_label() {
+    let r = rig_with("hello-daemon", HarnessMode::Daemon, true, |l| {
+        l.set_label("  homelab  ")
+    })
+    .await;
+    let hello = r
+        .mock
+        .wait_event(WAIT, |e| e["op"] == "hello")
+        .await
+        .unwrap();
+    assert_eq!(hello["body"]["harness"]["mode"], "daemon", "{hello}");
+    assert_eq!(hello["body"]["harness"]["label"], "homelab", "{hello}");
+    let proof = r.mock.harness_record(&r.hid).unwrap();
+    assert_eq!(proof["label"], "homelab");
+    r.link.disable().await;
+
+    // Interactive, with no label set: `""`, never left out. A label is cut to 64 chars.
+    let r = rig_with("hello-tui", HarnessMode::Interactive, true, |l| {
+        l.set_label("")
+    })
+    .await;
+    let hello = r
+        .mock
+        .wait_event(WAIT, |e| e["op"] == "hello")
+        .await
+        .unwrap();
+    assert_eq!(hello["body"]["harness"]["mode"], "interactive", "{hello}");
+    assert_eq!(hello["body"]["harness"]["label"], "", "{hello}");
+    r.link.set_label(&"x".repeat(80));
+    assert_eq!(r.link.label().len(), 64);
+    r.link.disable().await;
+}
+
+/// #6324 (7.8.4): with `[remote] device_approval = "keyboard"` a sound AMP request is never
+/// asked about or pinned, even once approved in AMP: it is closed as `failed`
+/// `amp_approval_disabled`, with the signed result (#6322) and a `pair_result`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyboard_only_closes_amp_requests_as_failed() {
+    use amp_core::remote::device_approval::DeviceApproval;
+    let mut r = rig_with("kbd-only", HarnessMode::Interactive, true, |l| {
+        l.set_device_approval(DeviceApproval::Keyboard)
+    })
+    .await;
+    let device = KeyPair::generate();
+    let rid = r.request(&device, "Safari on iPhone");
+    let row = r.state(&rid, "failed").await;
+    assert_eq!(row["result_code"], "amp_approval_disabled", "{row}");
+    let res = r.pair_result(&rid).await;
+    assert_eq!(res["body"]["result"], "failed", "{res}");
+    assert_eq!(res["body"]["code"], "amp_approval_disabled");
+    assert_eq!(res["body"]["via"], "amp");
+    assert!(r.pinned(&device).is_none());
+    assert!(
+        !std::iter::from_fn(|| r.local.try_recv().ok())
+            .any(|e| matches!(e, LocalEvent::Pairing(_))),
+        "nobody is asked at the keyboard"
+    );
+    assert!(
+        !r.mock.requests().iter().any(|x| x == "decision"),
+        "no decision is signed"
+    );
+
+    // A request AMP already approved (raced in before the harness read it) isn't pinned either.
+    let other = KeyPair::generate();
+    let rid2 = crypto::new_nonce();
+    let signed = envelope::sign_device_request(
+        &other,
+        &rid2,
+        &r.sid,
+        &r.hid,
+        "Chrome on macOS",
+        now_ms(),
+        &crypto::new_nonce(),
+    );
+    r.mock
+        .add_device_request(&signed, USER, "jsims@example.test");
+    // The mock's compare-and-set: approve while it is still pending, if the harness hasn't
+    // closed it yet; either way it must end failed and unpinned.
+    let _ = r.mock.decide_device_request(&rid2, true);
+    let row = r.state(&rid2, "failed").await;
+    assert_eq!(row["result_code"], "amp_approval_disabled", "{row}");
+    assert!(r.pinned(&other).is_none());
+    assert!(
+        !r.mock
+            .events()
+            .iter()
+            .any(|e| is_chat(e, "notice") && e["body"]["code"] == "device_added")
+    );
     r.link.disable().await;
 }

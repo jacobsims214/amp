@@ -398,13 +398,125 @@ pub fn label_from_env() -> String {
 }
 
 /// The identity proof for `PUT /harness/v1/harnesses/:id`.
-pub fn identity_body(key: &KeyPair, host: &str, os: &str, mode: HarnessMode, now_ms: i64) -> Value {
-    envelope::harness_identity_body(key, host, os, &label_from_env(), mode, now_ms)
+pub fn identity_body(
+    key: &KeyPair,
+    host: &str,
+    os: &str,
+    label: &str,
+    mode: HarnessMode,
+    now_ms: i64,
+) -> Value {
+    envelope::harness_identity_body(key, host, os, label, mode, now_ms)
+}
+
+/// Who may approve a new device for this harness (7.8.4, `[remote] device_approval`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DeviceApproval {
+    /// In the AMP web UI and at the keyboard (the default).
+    #[default]
+    Amp,
+    /// Only link pairing: every AMP device request is closed as `failed` with
+    /// `amp_approval_disabled`, and nobody is asked about one.
+    Keyboard,
+}
+
+impl DeviceApproval {
+    /// The stricter of the two: a config can only ever narrow (7.8.1).
+    pub fn narrow(self, other: Self) -> Self {
+        if self == Self::Keyboard || other == Self::Keyboard {
+            Self::Keyboard
+        } else {
+            Self::Amp
+        }
+    }
+
+    /// `[remote] device_approval` in a config's TOML text: missing or `"amp"` → `Amp`,
+    /// `"keyboard"` → `Keyboard`. Anything else (a typo, the wrong type, a file that doesn't
+    /// parse) fails closed to `Keyboard`: a config that meant to turn AMP approval off must not
+    /// leave it on.
+    pub fn from_toml(text: &str) -> Self {
+        let Ok(table) = toml::from_str::<toml::Table>(text) else {
+            return Self::Keyboard;
+        };
+        match table.get("remote").and_then(|r| r.get("device_approval")) {
+            None => Self::Amp,
+            Some(toml::Value::String(v)) if v.trim() == "amp" => Self::Amp,
+            Some(toml::Value::String(v)) if v.trim() == "keyboard" => Self::Keyboard,
+            Some(v) => {
+                tracing::warn!(value = %v, "remote: [remote] device_approval must be \"amp\" or \"keyboard\"; using \"keyboard\"");
+                Self::Keyboard
+            }
+        }
+    }
+
+    /// The setting over the harness's config files (the managed ones and the person's
+    /// config.toml): any one saying `"keyboard"` wins. A missing file says nothing.
+    pub fn from_files<'a>(paths: impl IntoIterator<Item = &'a std::path::Path>) -> Self {
+        paths.into_iter().fold(Self::Amp, |acc, path| {
+            match std::fs::read_to_string(path) {
+                Ok(text) => acc.narrow(Self::from_toml(&text)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => acc,
+                // Exists but can't be read: fail closed, like a broken managed file (8.1).
+                Err(_) => Self::Keyboard,
+            }
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_approval_reads_the_remote_table_and_fails_closed() {
+        use DeviceApproval::{Amp, Keyboard};
+        assert_eq!(DeviceApproval::from_toml(""), Amp);
+        assert_eq!(DeviceApproval::from_toml("[remote]\nenabled = true\n"), Amp);
+        assert_eq!(
+            DeviceApproval::from_toml("[remote]\ndevice_approval = \"amp\"\n"),
+            Amp
+        );
+        assert_eq!(
+            DeviceApproval::from_toml("[remote]\ndevice_approval = \"keyboard\"\n"),
+            Keyboard
+        );
+        assert_eq!(
+            DeviceApproval::from_toml("[remote]\ndevice_approval = \"kbd\"\n"),
+            Keyboard
+        );
+        assert_eq!(
+            DeviceApproval::from_toml("[remote]\ndevice_approval = true\n"),
+            Keyboard
+        );
+        assert_eq!(DeviceApproval::from_toml("[remote\n"), Keyboard);
+        assert_eq!(Amp.narrow(Amp), Amp);
+        assert_eq!(Amp.narrow(Keyboard), Keyboard);
+        assert_eq!(Keyboard.narrow(Amp), Keyboard);
+    }
+
+    #[test]
+    fn device_approval_over_files_any_keyboard_wins() {
+        let dir = std::env::temp_dir().join(format!(
+            "amp-devapproval-{}-{}",
+            std::process::id(),
+            crypto::b64u(&crypto::random_bytes(6))
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (amp, kbd, missing) = (
+            dir.join("a.toml"),
+            dir.join("k.toml"),
+            dir.join("none.toml"),
+        );
+        std::fs::write(&amp, "[remote]\ndevice_approval = \"amp\"\n").unwrap();
+        std::fs::write(&kbd, "[remote]\ndevice_approval = \"keyboard\"\n").unwrap();
+        let of =
+            |ps: &[&std::path::PathBuf]| DeviceApproval::from_files(ps.iter().map(|p| p.as_path()));
+        assert_eq!(of(&[]), DeviceApproval::Amp);
+        assert_eq!(of(&[&missing, &amp]), DeviceApproval::Amp);
+        assert_eq!(of(&[&amp, &kbd]), DeviceApproval::Keyboard);
+        assert_eq!(of(&[&kbd, &missing]), DeviceApproval::Keyboard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn err(status: u16, code: Option<&str>, body: Value) -> RelayError {
         RelayError {

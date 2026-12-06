@@ -270,6 +270,15 @@ pub async fn build(
                 .wrapping_add(amp_mcp::keychain_generation())
         }));
     }
+    // `[remote] device_approval` (7.8.4): the managed files and the person's config; any one
+    // saying "keyboard" wins. A repo config can't set it (repo_config.rs).
+    let device_approval = amp_core::remote::device_approval::DeviceApproval::from_files(
+        switches
+            .managed
+            .iter()
+            .chain(switches.user.as_ref())
+            .map(|p| p.as_path()),
+    );
     let keys = KeyStore::resolve()?;
     let state: PathBuf = rt.state_dir.clone();
     let link = RemoteLink::new(RemoteDeps {
@@ -296,6 +305,7 @@ pub async fn build(
         switches: Arc::new(move || switches.check(&|k: &str| std::env::var(k).ok())),
         tuning: LinkTuning::default(),
     });
+    link.set_device_approval(device_approval);
     Ok((link, server.warning))
 }
 
