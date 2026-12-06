@@ -22,7 +22,7 @@ package api
 //	PUT  /harness/v1/harnesses/{harness_id}                   (≤ 8 KiB) → {"harness_id", "first_seen_at_ms", "last_seen_at_ms"}
 //	GET  /harness/v1/harnesses/{harness_id}/device-requests             → {"requests": [...]}
 //	POST /harness/v1/device-requests/{id}/decision            (≤ 8 KiB) → {"state"}
-//	POST /harness/v1/device-requests/{id}/result                        → {"state"}
+//	POST /harness/v1/device-requests/{id}/result              (≤ 8 KiB) → {"state"}
 
 import (
 	"encoding/json"
@@ -342,16 +342,7 @@ func (h *RestHandler) harnessResult(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var body struct {
-		Result        string  `json:"result"`
-		Code          *string `json:"code"`
-		PinnedUntilMs *int64  `json:"pinned_until_ms"`
-	}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		jsonErr(w, authz.Coded(400, domain.RemoteCodeMalformed, "bad JSON: %v", err), 400)
-		return
-	}
-	d, err := h.svc.HarnessDeviceRequestResult(r.Context(), p, r.PathValue("id"), body.Result, body.Code)
+	d, err := h.svc.HarnessDeviceRequestResult(r.Context(), p, r.PathValue("id"), raw)
 	if err != nil {
 		fail(w, err, 500)
 		return

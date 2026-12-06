@@ -195,3 +195,93 @@ func TestDecisionProofRoundTrip(t *testing.T) {
 		t.Fatalf("path: %s", code)
 	}
 }
+
+// device_result.json (protocol.md 8.5.3, section 16, #6322).
+func TestDeviceResultVectors(t *testing.T) {
+	var f struct {
+		SigningInput string `json:"signing_input"`
+		Vectors      []struct {
+			Name     string
+			Body     string
+			Expect   string
+			Receiver struct {
+				NowMS         int64    `json:"now_ms"`
+				PathRequestID string   `json:"path_request_id"`
+				HarnessID     string   `json:"harness_id"`
+				HarnessPub    string   `json:"harness_pub"`
+				SeenNonces    []string `json:"seen_nonces"`
+			}
+		}
+	}
+	loadVectors(t, "device_result.json", &f)
+	if len(f.Vectors) < 20 || f.SigningInput == "" {
+		t.Fatal("no device_result vectors")
+	}
+	for _, v := range f.Vectors {
+		pub, ok := ParsePub(v.Receiver.HarnessPub)
+		if !ok {
+			t.Fatalf("%s: bad harness_pub", v.Name)
+		}
+		seen := v.Receiver.SeenNonces
+		got := CheckDeviceResult([]byte(v.Body), v.Receiver.PathRequestID, DecisionReceiver{
+			NowMS: v.Receiver.NowMS, HarnessID: v.Receiver.HarnessID, HarnessPub: pub,
+			Seen: func(n string) bool { return slices.Contains(seen, n) },
+		})
+		if got != v.Expect {
+			t.Errorf("%s: got %s, want %s", v.Name, got, v.Expect)
+		}
+		// signing_input is valid_pinned's, byte for byte.
+		if v.Name == "valid_pinned" {
+			code, d := ParseResultProof([]byte(v.Body), v.Receiver.PathRequestID)
+			if code != CodeOK || string(SigningInput(PrefixDeviceResult, d.value)) != f.SigningInput {
+				t.Errorf("valid_pinned signing input differs: %s", code)
+			}
+		}
+	}
+}
+
+func TestResultProofRoundTrip(t *testing.T) {
+	priv, _, id := newKey(t)
+	base := map[string]any{"v": int64(1), "alg": Alg, "request_id": "BBBBBBBBBBBBBBBBBBBBBB", "harness_id": id,
+		"result": "failed", "code": "wrong_user", "pinned_until_ms": nil, "ts": int64(1000), "nonce": "DDDDDDDDDDDDDDDDDDDD_D"}
+	signed, err := Sign(priv, PrefixDeviceResult, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := Wrap("proof", signed)
+	code, d := ParseResultProof(body, "BBBBBBBBBBBBBBBBBBBBBB")
+	if code != CodeOK || d.Result != "failed" || d.Code == nil || *d.Code != "wrong_user" || d.PinnedUntilMS != nil {
+		t.Fatalf("got %s %+v", code, d)
+	}
+	nonces := map[string]bool{}
+	seen := func(n string) bool { s := nonces[n]; nonces[n] = true; return s }
+	rx := DecisionReceiver{NowMS: 1000, HarnessID: id, HarnessPub: &priv.PublicKey, Seen: seen}
+	if c := d.Check(rx); c != CodeOK {
+		t.Fatalf("check: %s", c)
+	}
+	if c := d.Check(rx); c != CodeReplayedNonce {
+		t.Fatalf("replay: %s", c)
+	}
+	other, _, _ := newKey(t)
+	if c := d.Check(DecisionReceiver{NowMS: 1000, HarnessID: id, HarnessPub: &other.PublicKey}); c != CodeBadSignature {
+		t.Fatalf("other key: %s", c)
+	}
+	// A decision proof's signature over the same object doesn't pass as a result.
+	asDecision, _ := Sign(priv, PrefixDeviceDecision, base)
+	if c := CheckDeviceResult(Wrap("proof", asDecision), "BBBBBBBBBBBBBBBBBBBBBB",
+		DecisionReceiver{NowMS: 1000, HarnessID: id, HarnessPub: &priv.PublicKey}); c != CodeBadSignature {
+		t.Fatalf("decision prefix: %s", c)
+	}
+	pinned, _ := Sign(priv, PrefixDeviceResult, withSig(base, map[string]any{"result": "pinned", "code": nil,
+		"pinned_until_ms": int64(99)}))
+	if code, d := ParseResultProof(Wrap("proof", pinned), "BBBBBBBBBBBBBBBBBBBBBB"); code != CodeOK || d.Code != nil ||
+		d.PinnedUntilMS == nil || *d.PinnedUntilMS != 99 {
+		t.Fatalf("pinned: %s", code)
+	}
+	if code, _ := ParseResultProof(body, "EEEEEEEEEEEEEEEEEEEEEE"); code != CodeMalformed {
+		t.Fatalf("path: %s", code)
+	}
+	if code, _ := ParseResultProof([]byte(`{"result":"failed","code":"wrong_user","pinned_until_ms":null}`), "BBBBBBBBBBBBBBBBBBBBBB"); code != CodeMalformed {
+		t.Fatalf("bare body: %s", code)
+	}
+}

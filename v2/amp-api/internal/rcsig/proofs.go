@@ -8,7 +8,10 @@ package rcsig
 //     the device key under "amp-rc/1 device-request\n";
 //   - the keyboard device decision (8.5.3, POST /harness/v1/device-requests/
 //     :id/decision), signed by the harness key under
-//     "amp-rc/1 device-decision\n" (#6307).
+//     "amp-rc/1 device-decision\n" (#6307);
+//   - the device request result (8.5.3, POST /harness/v1/device-requests/
+//     :id/result), signed by the harness key under "amp-rc/1 device-result\n"
+//     (#6322).
 //
 // Every signature covers prefix ‖ JCS(object without "sig") (3.2). The checks
 // run in the normative order of their section and return the first failing
@@ -38,6 +41,7 @@ const (
 	PrefixHarness        = "amp-rc/1 harness\n"
 	PrefixDeviceRequest  = "amp-rc/1 device-request\n"
 	PrefixDeviceDecision = "amp-rc/1 device-decision\n"
+	PrefixDeviceResult   = "amp-rc/1 device-result\n"
 )
 
 // Codes (protocol.md 9.1).
@@ -444,6 +448,109 @@ func (d *DecisionProof) Check(rx DecisionReceiver) string {
 // rx the request's harness and key.
 func CheckDeviceDecision(body []byte, pathRequestID string, rx DecisionReceiver) string {
 	code, d := ParseDecisionProof(body, pathRequestID)
+	if code != CodeOK {
+		return code
+	}
+	return d.Check(rx)
+}
+
+// ---- 8.5.3 device request result (#6322) ----
+
+var resultProofMembers = []string{"v", "alg", "request_id", "harness_id", "result", "code", "pinned_until_ms", "ts",
+	"nonce", "sig"}
+
+// resultCodeRE is a 9.3 code as the result carries it: 1-64 characters of
+// lower-case letters, digits and "_".
+var resultCodeRE = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+// ResultProof is a parsed result proof: the harness reports what it did with
+// a request (7.8.5): "pinned" with pinned_until_ms, or "failed" with a code.
+type ResultProof struct {
+	RequestID, HarnessID, Result string
+	Code                         *string // "failed" only
+	PinnedUntilMS                *int64  // "pinned" only
+	TS                           int64
+	Nonce                        string
+
+	sig   string
+	value map[string]any
+}
+
+// ParseResultProof is the first half of 8.5.3's result check, before the
+// request is looked up: the profile and exactly the 10 members, with
+// result "pinned" (code null, pinned_until_ms an integer) or "failed" (code a
+// 9.3 code, pinned_until_ms null) (malformed), unsupported_version,
+// unsupported_alg, and request_id is the path's (malformed).
+func ParseResultProof(body []byte, pathRequestID string) (string, *ResultProof) {
+	p, code := single(body, "proof")
+	if code != CodeOK {
+		return code, nil
+	}
+	if !exactly(p, resultProofMembers) {
+		return CodeMalformed, nil
+	}
+	v, ok1 := num(p, "v")
+	alg, ok2 := str(p, "alg")
+	d := &ResultProof{value: p}
+	var ok3, ok4, ok5, ok6, ok7, ok8 bool
+	d.RequestID, ok3 = str(p, "request_id")
+	d.HarnessID, ok4 = str(p, "harness_id")
+	d.Result, ok5 = str(p, "result")
+	d.TS, ok6 = num(p, "ts")
+	d.Nonce, ok7 = str(p, "nonce")
+	d.sig, ok8 = str(p, "sig")
+	if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8) || !Nonce22.MatchString(d.Nonce) {
+		return CodeMalformed, nil
+	}
+	switch d.Result {
+	case "pinned":
+		until, ok := num(p, "pinned_until_ms")
+		if p["code"] != nil || !ok || until <= 0 {
+			return CodeMalformed, nil
+		}
+		d.PinnedUntilMS = &until
+	case "failed":
+		c, ok := str(p, "code")
+		if !ok || !resultCodeRE.MatchString(c) || p["pinned_until_ms"] != nil {
+			return CodeMalformed, nil
+		}
+		d.Code = &c
+	default:
+		return CodeMalformed, nil
+	}
+	switch {
+	case v != Version:
+		return CodeUnsupportedVersion, nil
+	case alg != Alg:
+		return CodeUnsupportedAlg, nil
+	case d.RequestID != pathRequestID:
+		return CodeMalformed, nil
+	}
+	return CodeOK, d
+}
+
+// Check is the second half of the result check, after the request was found
+// and is the caller's: wrong_harness, bad_signature (verified with the
+// request's harness key under "amp-rc/1 device-result\n"), stale_ts,
+// replayed_nonce. The receiver is the same as for a decision.
+func (d *ResultProof) Check(rx DecisionReceiver) string {
+	switch {
+	case d.HarnessID != rx.HarnessID:
+		return CodeWrongHarness
+	case !VerifyES256(rx.HarnessPub, SigningInput(PrefixDeviceResult, d.value), d.sig):
+		return CodeBadSignature
+	case staleTS(d.TS, rx.NowMS):
+		return CodeStaleTS
+	case rx.Seen != nil && rx.Seen(d.Nonce):
+		return CodeReplayedNonce
+	}
+	return CodeOK
+}
+
+// CheckDeviceResult runs both halves for a request that exists and is the
+// caller's (device_result.json's receiver).
+func CheckDeviceResult(body []byte, pathRequestID string, rx DecisionReceiver) string {
+	code, d := ParseResultProof(body, pathRequestID)
 	if code != CodeOK {
 		return code
 	}

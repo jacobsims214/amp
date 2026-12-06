@@ -37,6 +37,7 @@ ends in `_hex`.
 | `commands.json` | `vectors[]`: `{name, note, receiver, wire, expect, signing_input?}` | The harness (and the relay, for steps 1-10) runs `wire` through its command check with `receiver` and expects `expect` |
 | `events.json` | `vectors[]`: the same shape, with a browser `receiver` | The browser (and the relay, for steps 1-7) runs its event check |
 | `pairing.json` | `inputs`, `link`, `derived`, `request`, `signing_input`, `message`, `reject[]` | Reproduce `derived` and `message.mac` exactly; verify `message.sig`; each `reject[]` gives the harness code |
+| `device_result.json` | `signing_input`, `vectors[]`: `{name, note, receiver, body, expect}` | amp-api runs `body` through its 8.5.3 result check (`rcsig.CheckDeviceResult`). The harness (#6276) signs: build the unsigned proof of `valid_pinned` (parse its `body`, drop `sig`), check that `"amp-rc/1 device-result\n"` ‖ JCS(it) equals `signing_input` byte for byte, then sign it with the `harness-1` key from `keys.json` (the vectors' `HARNESS`) and check the result verifies with that key (and passes the Python/Go check with that vector's `receiver`) |
 
 `receiver` in `commands.json`:
 
@@ -102,6 +103,25 @@ fn command_vectors() {
         };
         assert_eq!(got, v.expect, "vector {}", v.name);
     }
+}
+```
+
+For the device-result proof (`POST /harness/v1/device-requests/:id/result`, 8.5.3, #6322), the harness-side test is
+a byte-exact signing input plus a round trip:
+
+```rust
+#[test]
+fn device_result_signing_input() {
+    let text = std::fs::read_to_string(vectors_dir().join("device_result.json")).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let v = file["vectors"].as_array().unwrap().iter().find(|v| v["name"] == "valid_pinned").unwrap();
+    let body: serde_json::Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
+    let mut proof = body["proof"].as_object().unwrap().clone();
+    proof.remove("sig");
+    // Your signer's input builder: prefix ‖ JCS(proof without sig).
+    let input = device_result_signing_input(&serde_json::Value::Object(proof));
+    assert_eq!(input, file["signing_input"].as_str().unwrap().as_bytes());
+    // Then: sign with the keys.json "harness-1" scalar, wrap as {"proof": {...,"sig"}}, and verify.
 }
 ```
 

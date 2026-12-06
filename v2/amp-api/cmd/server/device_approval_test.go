@@ -121,6 +121,24 @@ func decision(t *testing.T, k rcKey, requestID, harnessID, what string, ts int64
 		"request_id": requestID, "harness_id": harnessID, "decision": what, "ts": ts, "nonce": nonce})
 }
 
+// resultProof is an 8.5.3 result proof (#6322) signed by k: "pinned" with
+// pinnedUntil, or "failed" with code.
+func resultProof(t *testing.T, k rcKey, requestID, harnessID, what string, code any, pinnedUntil any, ts int64, nonce string) []byte {
+	return signedBody(t, k, rcsig.PrefixDeviceResult, "proof", map[string]any{"v": int64(1), "alg": "ES256",
+		"request_id": requestID, "harness_id": harnessID, "result": what, "code": code, "pinned_until_ms": pinnedUntil,
+		"ts": ts, "nonce": nonce})
+}
+
+// pinnedBy and failedBy are fresh result proofs for s's harness.
+func pinnedBy(t *testing.T, s *rcSession, id string) []byte {
+	return resultProof(t, s.harness, id, s.harness.id, "pinned", nil, time.Now().Add(30*24*time.Hour).UnixMilli(),
+		time.Now().UnixMilli(), rcNonce())
+}
+
+func failedBy(t *testing.T, s *rcSession, id, code string) []byte {
+	return resultProof(t, s.harness, id, s.harness.id, "failed", code, nil, time.Now().UnixMilli(), rcNonce())
+}
+
 func (d *devEnv) state(t *testing.T, who, id string) map[string]any {
 	t.Helper()
 	st, out, _ := d.do(t, "GET", "/api/remote/device-requests/"+id, nil, as(who))
@@ -295,12 +313,11 @@ func TestDeviceApproval_RequestApprovePin(t *testing.T) {
 		t.Fatalf("stored request doesn't verify: %s", code)
 	}
 
-	pinned := map[string]any{"result": "pinned", "code": nil, "pinned_until_ms": time.Now().Add(30 * 24 * time.Hour).UnixMilli()}
-	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+id+"/result", []byte(mustJSON(pinned)))
+	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+id+"/result", pinnedBy(t, s, id))
 	if st != 200 || out["state"] != "pinned" {
 		t.Fatalf("result pinned: %d %v", st, out)
 	}
-	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+id+"/result", []byte(mustJSON(pinned)))
+	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+id+"/result", pinnedBy(t, s, id))
 	wantStatus(t, "result again", st, out, 409, "already_decided")
 	if got := d.state(t, "alice", id); got["state"] != "pinned" || got["decided_via"] != "ui" || got["decided_at_ms"] == nil {
 		t.Fatalf("after pin: %v", got)
@@ -386,7 +403,7 @@ func TestDeviceApproval_DenyAndCancel(t *testing.T) {
 	if reqs, _ := out["requests"].([]any); st != 200 || len(reqs) != 1 || reqs[0].(map[string]any)["state"] != "denied" {
 		t.Fatalf("harness sees the denial: %d %v", st, out)
 	}
-	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+id+"/result", []byte(`{"result":"failed","code":"wrong_user"}`))
+	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+id+"/result", failedBy(t, s, id, "wrong_user"))
 	wantStatus(t, "result of a denied request", st, out, 409, "already_decided")
 
 	c := d.ask(t, s)
@@ -403,9 +420,10 @@ func TestDeviceApproval_DenyAndCancel(t *testing.T) {
 	}
 	// A failed result from the harness (7.8.5 steps 1-7).
 	f := d.ask(t, s)
-	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+f+"/result", []byte(`{"result":"failed","code":null}`))
+	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+f+"/result",
+		resultProof(t, s.harness, f, s.harness.id, "failed", nil, nil, time.Now().UnixMilli(), rcNonce()))
 	wantStatus(t, "failed without a code", st, out, 400, "malformed")
-	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+f+"/result", []byte(`{"result":"failed","code":"amp_approval_disabled"}`))
+	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+f+"/result", failedBy(t, s, f, "amp_approval_disabled"))
 	if st != 200 || out["state"] != "failed" {
 		t.Fatalf("failed result: %d %v", st, out)
 	}
@@ -467,7 +485,7 @@ func TestDeviceApproval_Expiry(t *testing.T) {
 			t.Fatalf("%s after the sweep: %v", id, got)
 		}
 	}
-	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+b+"/result", []byte(`{"result":"pinned","code":null,"pinned_until_ms":1}`))
+	st, out = d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+b+"/result", pinnedBy(t, s, b))
 	wantStatus(t, "pin after expiry", st, out, 409, "already_decided")
 	var n int
 	if err := db.QueryRow(ctx, `SELECT count(*) FROM remote_harness_nonces WHERE harness_id = $1 AND nonce = 'old-nonce'`,
@@ -548,6 +566,52 @@ func TestDeviceApproval_KeyboardDecision(t *testing.T) {
 	if out["state"] != "denied" {
 		t.Fatalf("409 state: %v", out)
 	}
+}
+
+// POST …/result needs a harness-key proof (#6322): a bearer credential alone
+// (a leaked agent or MCP token) can't fail, in effect deny, a pending request.
+func TestDeviceApproval_ResultProof(t *testing.T) {
+	d := newDevEnv(t)
+	s := d.register(t, "alice")
+	d.publish(t, "alice", s.harness)
+	now := time.Now().UnixMilli()
+	path := func(id string) string { return "/harness/v1/device-requests/" + id + "/result" }
+
+	a := d.ask(t, s)
+	other := newRCKey(t)
+	st, out := d.hv(t, "alice", "POST", path(a), []byte(`{"result":"failed","code":"wrong_user","pinned_until_ms":null}`))
+	wantStatus(t, "the old unsigned body", st, out, 400, "malformed")
+	st, out = d.hv(t, "alice", "POST", path(a), resultProof(t, other, a, s.harness.id, "failed", "wrong_user", nil, now, rcNonce()))
+	wantStatus(t, "signed by another key", st, out, 403, "bad_signature")
+	st, out = d.hv(t, "alice", "POST", path(a), resultProof(t, other, a, other.id, "failed", "wrong_user", nil, now, rcNonce()))
+	wantStatus(t, "another harness", st, out, 400, "wrong_harness")
+	st, out = d.hv(t, "alice", "POST", path(a), decision(t, s.harness, a, s.harness.id, "deny", now, rcNonce()))
+	wantStatus(t, "a decision proof", st, out, 400, "malformed")
+	asDecision := signedBody(t, s.harness, rcsig.PrefixDeviceDecision, "proof", map[string]any{"v": int64(1),
+		"alg": "ES256", "request_id": a, "harness_id": s.harness.id, "result": "failed", "code": "wrong_user",
+		"pinned_until_ms": nil, "ts": now, "nonce": rcNonce()})
+	st, out = d.hv(t, "alice", "POST", path(a), asDecision)
+	wantStatus(t, "signed under the decision prefix", st, out, 403, "bad_signature")
+	st, out = d.hv(t, "alice", "POST", path(a), resultProof(t, s.harness, rcNonce(), s.harness.id, "failed", "wrong_user", nil, now, rcNonce()))
+	wantStatus(t, "request_id isn't the path's", st, out, 400, "malformed")
+	st, out = d.hv(t, "alice", "POST", path(a), resultProof(t, s.harness, a, s.harness.id, "failed", "wrong_user", nil, now-61_000, rcNonce()))
+	wantStatus(t, "stale", st, out, 400, "stale_ts")
+	good := failedBy(t, s, a, "wrong_user")
+	st, out = d.hv(t, "bob", "POST", path(a), good)
+	wantStatus(t, "bob with alice's proof", st, out, 404, "not_found")
+	if got := d.state(t, "alice", a); got["state"] != "pending" {
+		t.Fatalf("refused results changed the request: %v", got)
+	}
+	st, out = d.hv(t, "alice", "POST", path(a), good)
+	if st != 200 || out["state"] != "failed" {
+		t.Fatalf("signed failed result: %d %v", st, out)
+	}
+	if got := d.state(t, "alice", a); got["result_code"] != "wrong_user" {
+		t.Fatalf("result_code: %v", got)
+	}
+	// The same proof again is a replay, before the state check.
+	st, out = d.hv(t, "alice", "POST", path(a), good)
+	wantStatus(t, "the same proof again", st, out, 400, "replayed_nonce")
 }
 
 // The browser's request checks, the org's keyboard-only policy, and the

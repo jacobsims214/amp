@@ -152,6 +152,7 @@ The bytes that are signed are a fixed ASCII prefix followed by the JCS canonical
 | Device request (7.8.2, #6251) | `"amp-rc/1 device-request\n"` ‖ UTF-8(JCS(request object)) |
 | Harness identity proof (8.5.1, #6251) | `"amp-rc/1 harness\n"` ‖ UTF-8(JCS(proof **without** the `sig` member)) |
 | Keyboard device decision (8.5.3, #6307) | `"amp-rc/1 device-decision\n"` ‖ UTF-8(JCS(proof **without** the `sig` member)) |
+| Device request result (8.5.3, #6322) | `"amp-rc/1 device-result\n"` ‖ UTF-8(JCS(proof **without** the `sig` member)) |
 
 The prefixes end in one LF (0x0A) byte. The signer computes ECDSA-SHA256 over the whole signing input. The
 WebCrypto, Go and Rust APIs hash internally, so pass them the signing input, not its hash. Go's `ecdsa.Verify`
@@ -1240,8 +1241,8 @@ Then:
 
 | Outcome | `POST …/result` (8.5.3) | `pair_result` event (`device_id` = the requester) |
 |---|---|---|
-| Steps 1-7 fail | `{result: "failed", code}` | `result: "failed"`, that `code` |
-| Approved | `{result: "pinned", pinned_until_ms}` | `result: "accepted"`, `pinned_until_ms` |
+| Steps 1-7 fail | proof with `result: "failed"`, `code` | `result: "failed"`, that `code` |
+| Approved | proof with `result: "pinned"`, `pinned_until_ms` | `result: "accepted"`, `pinned_until_ms` |
 | Denied | none (already final) | `result: "rejected"`, `code: "rejected"` |
 
 The pin is the same pin as 7.7 (`via: "amp"` recorded with it, for the local device list); `pinned_until_ms`
@@ -1989,12 +1990,36 @@ member (#6307):
 - `200 {"state"}`. Audited like the UI's, with `via: keyboard`: approve fail closed (`503 audit_unavailable`), deny
   best effort; both send the hint (7.8.3).
 - A caller without the harness key (a leaked agent token or MCP OAuth token) gets `403 bad_signature` and can
-  neither approve nor deny, so it can't deny every request either. A headless daemon (12.6) never calls this route.
+  neither approve nor deny, so it can't deny every request either (nor fail one: `…/result` needs a proof too,
+  #6322). A headless daemon (12.6) never calls this route.
 
-`POST /harness/v1/device-requests/:request_id/result`:
-`{"result": "pinned" | "failed", "code": string|null, "pinned_until_ms": integer|null}`. Moves `approved` to
-`pinned`, or `pending`/`approved` to `failed` with the code (a 9.3 code). `200 {"state"}`; `409` if the request is
-already final.
+`POST /harness/v1/device-requests/:request_id/result` (≤ 8 KiB): what the harness did with the request (7.8.5),
+exactly one member, signed by the harness key (#6322):
+
+```json
+{"proof": {"v": 1, "alg": "ES256", "request_id": "…", "harness_id": "<fp>",
+           "result": "pinned", "code": null, "pinned_until_ms": 1795540800000,
+           "ts": 1792948799500, "nonce": "<22 chars>", "sig": "<86 chars>"}}
+```
+
+- `result` is `"pinned"` (with `code: null` and `pinned_until_ms` an integer > 0, the pin's end from 7.7) or
+  `"failed"` (with `code` a 9.3 code, 1-64 characters of `[a-z0-9_]`, and `pinned_until_ms: null`). All 10 members
+  are always present. `sig` is the harness key's signature over `"amp-rc/1 device-result\n"` ‖ JCS(proof without
+  `sig`) (3.2): its own prefix, so a decision proof can't pass as a result or the other way round.
+- Checks, in the same order as the decision's: profile and exactly these 10 members, with the `result`/`code`/
+  `pinned_until_ms` combinations above → `400 malformed`; `v`, `alg` → `400 unsupported_version`/`unsupported_alg`;
+  `request_id` is the path's → `400 malformed`; the request exists and is the caller's → `404 not_found`;
+  `harness_id` is the request's `harness_id` → `400 wrong_harness`; the signature, verified with
+  `remote_harnesses.harness_pub` of that harness → `403 bad_signature`; `ts` ±60 s → `400 stale_ts` (with `now_ms`);
+  the nonce unused for this harness in 120 s (the same per-harness nonce cache as 8.5.1 and the decision) → `400
+  replayed_nonce`. Only then the state: `pinned` moves `approved` to `pinned`; `failed` moves `pending` or
+  `approved` to `failed` with the code; `409 already_decided {"state"}` if the request is already final (`expired`
+  included).
+- `200 {"state"}`.
+- Why a proof (#6322): `failed` on a `pending` request is in effect a deny. With a bearer credential alone, a leaked
+  agent or MCP OAuth token could fail every pending request; with the proof it gets `403 bad_signature`, as on the
+  decision route. Unlike the decision, the harness signs a result for a daemon too: no person is involved, it is
+  the harness reporting its own 7.8.5 outcome.
 
 #### 8.5.4 Tables (amp-api migration; the relay's role gets no grant on either)
 
@@ -2024,7 +2049,7 @@ already final.
 | 400 | `unsupported_alg` | `alg` isn't `ES256` |
 | 400 | `wrong_session` / `wrong_harness` | The envelope doesn't match the session in the path |
 | 400 | `stale_ts` | Outside ±60 s |
-| 400 | `replayed_nonce` | A signed proof whose nonce was already used: the token refresh proof (8.2), the harness-identity publish proof (8.5.1) or the keyboard device-decision proof (8.5.3) |
+| 400 | `replayed_nonce` | A signed proof whose nonce was already used: the token refresh proof (8.2), the harness-identity publish proof (8.5.1), the keyboard device-decision proof or the device-result proof (8.5.3) |
 | 401 | `unauthenticated` | No credential, or an invalid one |
 | 401 | `token_expired` | The connect token has expired; refresh it |
 | 403 | `token_not_allowed` | An `amp_` API token on the harness leg |
@@ -2956,6 +2981,7 @@ only, deterministic). The `README.md` there shows how to load them from Rust, Go
 | `pairing.json` | Link, `pairing_id`, `k_mac`, `k_sas`, MAC, signature and SAS code, plus the pairing rejection cases |
 | `token.json` | Token refresh proofs (8.2): valid (incl. high-S), and every refusal of the relay's proof check |
 | `device_decision.json` | #6307, to be generated with amp-api's 8.5.3: keyboard device-decision proofs, valid `approve` and `deny` (incl. high-S), and every refusal of 8.5.3's proof check (malformed, `request_id` not the path's, `wrong_harness`, signed by another harness's key, `stale_ts`, `replayed_nonce`) |
+| `device_result.json` | #6322: device-result proofs (8.5.3): valid `pinned` and `failed` (incl. high-S and `amp_approval_disabled`), every refusal of the proof check (the old unsigned body, bad `result`/`code`/`pinned_until_ms` combinations, `request_id` not the path's, `wrong_harness`, another harness's key, the device-decision prefix, a pinned proof changed to failed, `stale_ts`, `replayed_nonce`), and `signing_input`: valid_pinned's exact bytes for a harness's signer test |
 
 Each vector's `receiver` holds the state the check needs (`now_ms`, pins, `last_seq`, seen nonces). Signing is
 tested as a round trip, because production ECDSA is randomized. Verification, canonical bytes, fingerprints and

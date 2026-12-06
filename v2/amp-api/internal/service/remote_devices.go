@@ -24,10 +24,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/simstech/amp-api/internal/authz"
 	"github.com/simstech/amp-api/internal/domain"
@@ -540,23 +538,42 @@ func (s *Service) HarnessDecideDeviceRequest(ctx context.Context, p authz.Princi
 }
 
 // HarnessDeviceRequestResult is POST /harness/v1/device-requests/:id/result
-// (8.5.3): approved -> pinned, or pending/approved -> failed with a 9.3 code.
-// 409 when the request is already final.
-func (s *Service) HarnessDeviceRequestResult(ctx context.Context, p authz.Principal, id, result string, code *string) (*repository.DeviceRequest, error) {
+// (8.5.3, #6322): approved -> pinned, or pending/approved -> failed with a 9.3
+// code, proven with the harness key under "amp-rc/1 device-result\n" so a
+// bearer credential alone can't fail (in effect deny) a pending request.
+// Checks in the same order as a decision; then 409 when the request is
+// already final (expired included).
+func (s *Service) HarnessDeviceRequestResult(ctx context.Context, p authz.Principal, id string, body []byte) (*repository.DeviceRequest, error) {
 	if err := s.requireHarnessCaller(p); err != nil {
 		return nil, err
 	}
-	switch result {
-	case repository.DeviceRequestPinned:
-		code = nil
-	case repository.DeviceRequestFailed:
-		if code == nil || *code == "" || utf8.RuneCountInString(*code) > 64 || strings.ContainsAny(*code, " \n\t") {
-			return nil, authz.Coded(400, domain.RemoteCodeMalformed, "a failed result needs its code (protocol 9.3)")
-		}
-	default:
-		return nil, authz.Coded(400, domain.RemoteCodeMalformed, `result must be "pinned" or "failed"`)
+	now := time.Now()
+	code, proof := rcsig.ParseResultProof(body, id)
+	if code != rcsig.CodeOK {
+		return nil, proofErr(code, now)
 	}
-	d, err := s.Repo.RecordDeviceRequestResult(ctx, p.UserID, id, result, code, time.Now())
+	cur, err := s.Repo.GetDeviceRequest(ctx, p.UserID, id)
+	if err != nil {
+		return nil, deviceErr(err, id)
+	}
+	h, err := s.Repo.GetRemoteHarness(ctx, cur.HarnessID)
+	if err != nil {
+		return nil, err
+	}
+	key, ok := rcsig.ParsePub(h.HarnessPub)
+	if !ok {
+		return nil, fmt.Errorf("harness %s: stored key isn't a P-256 point", h.HarnessID)
+	}
+	var dbErr error
+	code = proof.Check(rcsig.DecisionReceiver{NowMS: now.UnixMilli(), HarnessID: cur.HarnessID, HarnessPub: key,
+		Seen: s.nonceCache(ctx, cur.HarnessID, now, &dbErr)})
+	if dbErr != nil {
+		return nil, dbErr
+	}
+	if code != rcsig.CodeOK {
+		return nil, proofErr(code, now)
+	}
+	d, err := s.Repo.RecordDeviceRequestResult(ctx, p.UserID, id, proof.Result, proof.Code, now)
 	if errors.Is(err, repository.ErrDeviceRequestExpired) {
 		// 8.5.3: any final request is 409 here, expired included.
 		err = &repository.DeviceRequestStateError{State: repository.DeviceRequestExpired}
