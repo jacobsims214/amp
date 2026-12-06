@@ -1,0 +1,127 @@
+# AMP agent container (#6287, epic 258): amp-harness built from this repo's source, running
+# `amp-harness serve` (the always-online daemon, #6284) on Ubuntu 24.04, the base NVIDIA OpenShell
+# sandboxes use. Multi-arch: linux/arm64 and linux/amd64.
+#
+# Build (context is v2/, like every other image in the repo; the ignore file is
+# agent-container/Dockerfile.dockerignore, which BuildKit picks up next to this Dockerfile):
+#
+#   cd v2
+#   docker buildx build --platform linux/arm64 -f agent-container/Dockerfile \
+#     --build-arg AMP_HARNESS_BUILD_COMMIT=$(git rev-parse --short HEAD) \
+#     -t amp-agent:local --load .
+#
+# Run (stop grace: the daemon bounds its own wind-down by AMP_HARNESS_STOP_TIMEOUT, plus ~2 s, so
+# give the container a few seconds more; the image default of 7 fits Docker's default 10 s):
+#
+#   docker run -d --name amp-agent --stop-timeout 30 -e AMP_HARNESS_STOP_TIMEOUT=25 \
+#     -e AMP_MCP_URL=https://amp.example.com/mcp -e AMP_AGENT_TOKEN=aat_... \
+#     -e OPENROUTER_API_KEY=... \
+#     -v amp-agent-state:/data/state -v amp-agent-work:/workspace amp-agent:local
+#
+# Corporate / VPN CAs: drop *.pem / *.crt into v2/certs/ (gitignored) before building; they are
+# trusted in both stages, as in amp-api/Dockerfile.
+
+ARG RUST_VERSION=1.98.1
+ARG NODE_VERSION=22
+ARG GO_VERSION=1.25
+
+# Toolchain sources: copied into the runtime instead of installed from the network, so each is a
+# pinned, checksummed image layer for the target platform.
+FROM node:${NODE_VERSION}-bookworm-slim AS node
+FROM golang:${GO_VERSION}-bookworm AS go
+
+# ---------------------------------------------------------------------------------------------
+# Builder: Debian bookworm (glibc 2.36). Its binary runs on Ubuntu 24.04 (glibc 2.39), and the
+# harness needs glibc >= 2.35 anyway (install.sh refuses musl).
+FROM rust:${RUST_VERSION}-bookworm AS builder
+ARG RUST_VERSION
+ARG TARGETPLATFORM
+# build.rs stamps `amp-harness --version` from git; the build context has no .git, so pass it in.
+ARG AMP_HARNESS_BUILD_COMMIT=unknown
+ENV AMP_HARNESS_BUILD_COMMIT=${AMP_HARNESS_BUILD_COMMIT} \
+    # Use the image's toolchain as-is: rust-toolchain.toml would otherwise ask rustup for
+    # clippy/rustfmt, which a release build doesn't need.
+    RUSTUP_TOOLCHAIN=${RUST_VERSION} \
+    CARGO_TARGET_DIR=/build/target \
+    CARGO_TERM_COLOR=never
+COPY certs/ /tmp/certs/
+RUN cat /tmp/certs/*.pem /tmp/certs/*.crt > /usr/local/share/ca-certificates/custom.crt 2>/dev/null || true; \
+    update-ca-certificates \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build/harness
+COPY harness/ ./
+# The cargo registry and target dir are BuildKit cache mounts, so a rebuild after a source change
+# only recompiles the workspace crates. The binary is copied out of the cache mount in the same step.
+RUN --mount=type=cache,id=amp-agent-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=amp-agent-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=amp-agent-target-${TARGETPLATFORM},target=/build/target \
+    cargo build --release --locked -p amp-harness \
+    && install -D -m 0755 /build/target/release/amp-harness /out/amp-harness
+
+# ---------------------------------------------------------------------------------------------
+# Runtime: Ubuntu 24.04 with what agents reach for through the bash tool.
+FROM ubuntu:24.04 AS runtime
+
+ARG AGENT_UID=1000
+ARG AGENT_GID=1000
+
+COPY certs/ /tmp/certs/
+# bash, git and sh are what the harness itself spawns; tini reaps the processes agents' bash tool
+# leaves behind and forwards SIGTERM; the rest are tools agents commonly use. gh is Ubuntu's package.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        bash ca-certificates curl git gh openssh-client tini jq less procps \
+        python3 python3-venv python3-pip make xz-utils unzip \
+    && (cat /tmp/certs/*.pem /tmp/certs/*.crt > /usr/local/share/ca-certificates/custom.crt 2>/dev/null || true) \
+    && update-ca-certificates \
+    && rm -rf /var/lib/apt/lists/* /tmp/certs \
+    # Ubuntu 24.04 ships a uid 1000 `ubuntu` user; replace it with `agent`.
+    && (userdel -r ubuntu 2>/dev/null || true) \
+    && groupadd -g "${AGENT_GID}" agent \
+    && useradd -m -u "${AGENT_UID}" -g agent -s /bin/bash agent \
+    && mkdir -p /workspace /data/state /data/config /etc/amp-harness \
+    && chown -R agent:agent /workspace /data
+
+# Node LTS (with npm/npx, for stdio MCP servers) and Go.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=go /usr/local/go /usr/local/go
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
+
+COPY --from=builder /out/amp-harness /usr/local/bin/amp-harness
+
+# Config and state live under /data; state is a volume so a restart resumes the same chat and
+# remote session (remote-daemon.json). No keychain in a container: credentials go to a file.
+ENV HOME=/home/agent \
+    XDG_STATE_HOME=/data/state \
+    XDG_CONFIG_HOME=/data/config \
+    AMP_CREDENTIAL_STORE=file \
+    AMP_HARNESS_KEYCHAIN_PROMPTS=never \
+    # Wind-down can take AMP_HARNESS_STOP_TIMEOUT + ~2 s; 7 fits Docker's default 10 s stop
+    # grace. Run with --stop-timeout 30 (compose: stop_grace_period: 30s) and
+    # AMP_HARNESS_STOP_TIMEOUT=25 to give workers more time.
+    AMP_HARNESS_STOP_TIMEOUT=7 \
+    PATH=/home/agent/go/bin:/usr/local/go/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LANG=C.UTF-8
+
+USER agent
+WORKDIR /workspace
+VOLUME ["/workspace", "/data/state"]
+
+# The daemon handles SIGTERM itself (checkpoint, cancel workers, suspend remote, exit 0).
+STOPSIGNAL SIGTERM
+# Healthy only once ready and linked to the relay with a status file < 45 s old; start-period
+# covers the first registration. This is for Docker's health status only: it reports unhealthy
+# during an AMP or relay outage, so don't use `serve --health` as a Kubernetes liveness probe
+# (restarts would not fix an outage); it suits a readiness probe.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["amp-harness", "serve", "--health"]
+
+# tini is PID 1: amp-harness as PID 1 would not reap the processes tool calls leave behind.
+# #6288 replaces this with an env-validating entrypoint script.
+ENTRYPOINT ["/usr/bin/tini", "--", "amp-harness"]
+CMD ["serve"]
