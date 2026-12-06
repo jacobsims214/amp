@@ -2,7 +2,7 @@
 # Run the AMP agent image (v2/agent-container) as an NVIDIA OpenShell sandbox (#6291, epic 258).
 #
 #   run.sh up       import the provider profiles, create the providers, create the sandbox
-#   run.sh down     delete the sandbox, its providers and the profiles (idempotent)
+#   run.sh down     delete the sandbox, its providers and its profiles (idempotent)
 #   run.sh status   sandbox state, attached providers, effective policy
 #   run.sh logs     the sandbox's logs (amp-agent entrypoint + amp-harness JSON lines)
 #
@@ -14,7 +14,7 @@
 # Configuration (environment of this script):
 # | Variable                | Req. | What it does |
 # |-------------------------|------|--------------|
-# | AMP_URL                 | yes  | AMP origin, e.g. https://amp.example.com. localhost/127.0.0.1 becomes host.openshell.internal (the sandbox can't reach loopback). Its host/port are rendered into policy.yaml and providers/amp.yaml. |
+# | AMP_URL                 | yes  | AMP origin, https only, e.g. https://amp.example.com; its certificate must chain to a CA the image trusts. An http URL is refused (exit 64): see "AMP must be https" below. localhost/127.0.0.1 becomes host.openshell.internal (the sandbox can't reach loopback), so a local https front needs a certificate for that name. Its host/port are rendered into policy.yaml and providers/amp.yaml. |
 # | AMP_AGENT_TOKEN_FILE    | yes§ | File holding the agent token (aat_...). Read here, stored as an OpenShell provider credential; the sandbox only gets a placeholder. |
 # | AMP_AGENT_TOKEN         | yes§ | The token itself, instead of the file. |
 # | AMP_PROJECT_ID          | yes† | The AMP project (or the cloned repo's .amp.json). Passed as plain env. |
@@ -22,10 +22,22 @@
 # | ANTHROPIC_API_KEY[_FILE]  | yes‡ | Becomes provider `<name>-anthropic`. |
 # | GH_TOKEN[_FILE]         | no   | Becomes provider `<name>-github`; git (via the image's credential helper) and gh use it. |
 # | AMP_AGENT_IMAGE         | no   | Image reference (default amp-agent:local). |
-# | AMP_SANDBOX_NAME        | no   | Sandbox name (default amp-agent); providers are named after it. |
+# | AMP_SANDBOX_NAME        | no   | Sandbox name (default amp-agent; lowercase letters, digits, '-'). Providers and provider profiles are named after it (`<name>-amp`, ...), so two sandboxes never share or delete each other's. |
 # | AMP_SANDBOX_CPU / _MEMORY | no | --cpu / --memory (e.g. 2, 4Gi). |
 # | GIT_REPO_URL, GIT_REF, GIT_USER_NAME, GIT_USER_EMAIL, GIT_USERNAME, AMP_HARNESS_MODEL, AMP_HARNESS_ROLE, AMP_HARNESS_PROFILE, AMP_HARNESS_LABEL, AMP_HARNESS_STOP_TIMEOUT, AMP_HARNESS_DISABLE_REMOTE, AMP_WEB_URL | no | Passed through as plain env (--env-from) when set; meanings in ../entrypoint.sh. |
 # § one of the two.  † unless the repo has .amp.json.  ‡ at least one model key.
+#
+# AMP must be https. Remote control is the point of this sandbox, and amp-harness only links it
+# (amp-core remote/policy.rs) over https, or over plain http to a *loopback* host with
+# AMP_HARNESS_REMOTE_INSECURE_LOOPBACK=1. The sandbox can't reach loopback, and
+# host.openshell.internal is not loopback, so an http AMP would start an agent that never comes
+# online in AMP. run.sh refuses it up front instead. Alternatives:
+#   - an https AMP whose certificate the image trusts: a public CA, or a private/corporate CA put
+#     in v2/certs/ before building the image;
+#   - for a local AMP, an https front (a TLS reverse proxy) on the host whose certificate covers
+#     host.openshell.internal and whose CA is in v2/certs/, then AMP_URL=https://localhost:<port>;
+#   - for the local remote-control env (http://localhost:18480), plain Docker's local-dev mode
+#     (../docker-compose.example.yml, README "Local-dev mode"), not OpenShell.
 #
 # Secrets. All three kinds go in as OpenShell providers, never as --env, so a value never enters
 # the sandbox: processes there hold `openshell:resolve:env:...` placeholders, and the supervisor
@@ -80,12 +92,16 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 name=${AMP_SANDBOX_NAME:-amp-agent}
 image=${AMP_AGENT_IMAGE:-amp-agent:local}
 OPENSHELL=${OPENSHELL:-openshell}
+profiles=(amp openrouter anthropic github)
 
 log() { printf 'run.sh: %s\n' "$*" >&2; }
 die() {
 	printf 'run.sh: error: %s\n' "$*" >&2
 	exit 64
 }
+# The name goes into provider/profile names and a sed replacement: keep it to a safe charset.
+[[ $name =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] ||
+	die "AMP_SANDBOX_NAME ($name) must be lowercase letters, digits and '-' (not at either end)"
 os() { "$OPENSHELL" "$@"; }
 
 # NAME_FILE -> NAME in this process only (never argv, never printed).
@@ -100,40 +116,55 @@ load_secret() {
 	export "$name=${v%$'\r'}"
 }
 
-# Renders {{AMP_HOST}}/{{AMP_PORT}} into a copy of $1; prints the copy's path.
+# Renders {{AMP_HOST}}/{{AMP_PORT}} and the per-sandbox profile id (`id: amp-agent-<p>` ->
+# `id: <name>-<p>`) into a copy of $1; prints the copy's path.
 render() {
 	local out
 	out=$(mktemp "${tmp}/$(basename "$1" .yaml).XXXXXX.yaml")
-	sed -e "s|{{AMP_HOST}}|${amp_host}|g" -e "s|{{AMP_PORT}}|${amp_port}|g" "$1" >"$out"
+	sed -e "s|{{AMP_HOST}}|${amp_host}|g" -e "s|{{AMP_PORT}}|${amp_port}|g" \
+		-e "s|^id: amp-agent-|id: ${name}-|" "$1" >"$out"
 	printf '%s\n' "$out"
+}
+
+# AMP_URL -> amp_host, amp_port, amp_url. Exits 64 on anything but an https origin (see header).
+parse_amp_url() {
+	[ -n "${AMP_URL:-}" ] || die "AMP_URL is not set (e.g. https://amp.example.com)"
+	[[ $AMP_URL =~ ^(https?)://([^/:@]+)(:([0-9]+))?/*$ ]] ||
+		die "AMP_URL must be an origin like https://amp.example.com[:port], no path or credentials"
+	if [ "${BASH_REMATCH[1]}" != https ]; then
+		die "AMP_URL ($AMP_URL) is plain http: under OpenShell, remote control needs an https AMP.
+  amp-harness links remote control over plain http only to a loopback host, and the sandbox can't
+  reach loopback (localhost becomes host.openshell.internal, which is not loopback), so this agent
+  would never come online in AMP. Use one of:
+  - an https AMP whose certificate the image trusts (public CA, or your CA in v2/certs/ at build);
+  - a local https front whose certificate covers host.openshell.internal (CA in v2/certs/), then
+    AMP_URL=https://localhost:<port>;
+  - for the local remote-control env (http://localhost:18480), plain Docker's local-dev mode
+    (v2/agent-container/docker-compose.example.yml), not OpenShell."
+	fi
+	amp_host=${BASH_REMATCH[2]}
+	amp_port=${BASH_REMATCH[4]:-443}
+	case $amp_host in localhost | 127.0.0.1) amp_host=host.openshell.internal ;; esac
+	amp_url="https://${amp_host}:${amp_port}"
 }
 
 down() {
 	# Each delete is a no-op when the object doesn't exist (the CLI exits 0 then too).
 	os sandbox delete "$name" >/dev/null 2>&1 || true
 	local p
-	for p in amp openrouter anthropic github; do
+	for p in "${profiles[@]}"; do
 		os provider delete "${name}-${p}" >/dev/null 2>&1 || true
 	done
-	for p in amp openrouter anthropic github; do
-		os provider profile delete "amp-agent-${p}" >/dev/null 2>&1 || true
+	for p in "${profiles[@]}"; do
+		os provider profile delete "${name}-${p}" >/dev/null 2>&1 || true
 	done
-	log "removed sandbox $name, providers ${name}-*, profiles amp-agent-* (where present)"
+	log "removed sandbox $name, its providers and profiles ${name}-* (where present)"
 }
 
 up() {
+	# --- AMP URL -> host/port for policy and the amp profile (https only; before any openshell call)
+	parse_amp_url
 	command -v "$OPENSHELL" >/dev/null || die "openshell CLI not found (set OPENSHELL=/path/to/openshell)"
-
-	# --- AMP URL -> host/port for policy and the amp profile ---------------------------------
-	[ -n "${AMP_URL:-}" ] || die "AMP_URL is not set (e.g. https://amp.example.com)"
-	[[ $AMP_URL =~ ^(https?)://([^/:@]+)(:([0-9]+))?/*$ ]] ||
-		die "AMP_URL must be an origin like https://amp.example.com[:port], no path or credentials"
-	local scheme=${BASH_REMATCH[1]}
-	amp_host=${BASH_REMATCH[2]}
-	amp_port=${BASH_REMATCH[4]:-}
-	[ -n "$amp_port" ] || { [ "$scheme" = https ] && amp_port=443 || amp_port=80; }
-	case $amp_host in localhost | 127.0.0.1) amp_host=host.openshell.internal ;; esac
-	local amp_url="${scheme}://${amp_host}:${amp_port}"
 
 	# --- secrets: files -> env of this script -> provider credentials -----------------------
 	load_secret AMP_AGENT_TOKEN
@@ -156,14 +187,14 @@ up() {
 	local providers=() p
 	import_and_create() { # <profile file> <short name> <credential env key>
 		os provider profile import -f "$1" >/dev/null
-		os provider create --name "${name}-$2" --type "amp-agent-$2" --credential "$3" >/dev/null
+		os provider create --name "${name}-$2" --type "${name}-$2" --credential "$3" >/dev/null
 		providers+=(--provider "${name}-$2")
 		log "provider ${name}-$2 ($3)"
 	}
 	import_and_create "$(render "$here/providers/amp.yaml")" amp AMP_AGENT_TOKEN
-	[ -z "${OPENROUTER_API_KEY:-}" ] || import_and_create "$here/providers/openrouter.yaml" openrouter OPENROUTER_API_KEY
-	[ -z "${ANTHROPIC_API_KEY:-}" ] || import_and_create "$here/providers/anthropic.yaml" anthropic ANTHROPIC_API_KEY
-	[ -z "${GH_TOKEN:-}" ] || import_and_create "$here/providers/github.yaml" github GH_TOKEN
+	[ -z "${OPENROUTER_API_KEY:-}" ] || import_and_create "$(render "$here/providers/openrouter.yaml")" openrouter OPENROUTER_API_KEY
+	[ -z "${ANTHROPIC_API_KEY:-}" ] || import_and_create "$(render "$here/providers/anthropic.yaml")" anthropic ANTHROPIC_API_KEY
+	[ -z "${GH_TOKEN:-}" ] || import_and_create "$(render "$here/providers/github.yaml")" github GH_TOKEN
 
 	# --- plain (non-secret) configuration --------------------------------------------------
 	# AMP_HARNESS_DUMPABLE=1: OpenShell can't attribute a non-dumpable amp-harness (see header).

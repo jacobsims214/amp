@@ -253,6 +253,23 @@ GH_TOKEN_FILE=../secrets/gh_token \
 The image must already be in the Docker the OpenShell gateway uses (`AMP_AGENT_IMAGE`, default
 `amp-agent:local`). `run.sh`'s header has its full variable table.
 
+**`AMP_URL` must be https.** amp-harness links remote control over https, or over plain http only
+to a *loopback* host (with `AMP_HARNESS_REMOTE_INSECURE_LOOPBACK=1`). The sandbox can't reach
+loopback: a `localhost` / `127.0.0.1` `AMP_URL` is rewritten to `host.openshell.internal`, which
+is not loopback. So an http AMP would give an agent that never comes online in AMP, and `run.sh up`
+refuses it (exit 64) before creating anything. Your options:
+
+- an https AMP whose certificate the image trusts: a public CA, or your own CA put in `v2/certs/`
+  before building the image (see [Published images](#published-images));
+- for a local AMP, an https front (a TLS reverse proxy) on the host whose certificate covers
+  `host.openshell.internal` and whose CA is in `v2/certs/`, with `AMP_URL=https://localhost:<port>`;
+- for the shared local remote-control env (`http://localhost:18480`), plain Docker's
+  [local-dev mode](#local-dev-mode) instead of OpenShell.
+
+Several sandboxes can run side by side: `AMP_SANDBOX_NAME` (default `amp-agent`) names the sandbox,
+its providers and its provider profiles (`<name>-amp`, `<name>-openrouter`, ...), and
+`run.sh down` removes only that sandbox's.
+
 What changes compared with plain Docker:
 
 - **Secrets never enter the sandbox.** The agent token, model keys and GitHub token become
@@ -264,8 +281,7 @@ What changes compared with plain Docker:
   into OpenShell's `aat_`-prefixed alias, because amp-harness refuses a token without `aat_`.)
 - **Egress is deny-by-default** ([`policy.yaml`](openshell/policy.yaml)): amp-harness may reach
   AMP and the two model APIs (OpenRouter, Anthropic); git and gh may reach github.com (clone,
-  fetch, push) and api.github.com. Nothing else, including loopback: a `localhost` `AMP_URL` is
-  rewritten to `host.openshell.internal`.
+  fetch, push) and api.github.com. Nothing else, including loopback (hence the https rule above).
 - **`AMP_HARNESS_DUMPABLE=1`.** amp-harness normally marks itself non-dumpable so other processes
   can't read its environment. OpenShell identifies the calling binary through `/proc`, which fails
   for a non-dumpable process: DNS and `connect()` are refused and amp-harness reaches neither AMP
