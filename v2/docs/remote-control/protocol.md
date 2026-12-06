@@ -5,7 +5,9 @@ amended by #2424 (2026-10-26): no idle limit or lifetime by default (section 12.
 resync added by #2438 (2026-10-26, section 11). History from the harness (snapshot on attach, `history` /
 `history_page`) added within v1 by #6245 (2026-12-06, section 6.6). Remote slash commands, answers to ticket
 questions, attachments (`commands`, `slash`, `answer`, `attach`) and `stop` stopping a compaction added within v1
-by #6249 (2026-12-06, section 5.9).
+by #6249 (2026-12-06, section 5.9). Agent tokens for a harness without a browser login (8.4), device approval in
+the AMP web UI (7.8, 8.5) and a daemon that keeps its harness and session identity across restarts (12.6) added
+within v1 by #6251 (2026-12-06).
 **Implemented by:** the Rust harness (`v2/harness`), the Go relay service amp-relay (`v2/amp-api/cmd/relay`,
 its own binary, image and Deployment since #2387; the code is shared in the `v2/amp-api` module) and the
 TypeScript web app (`v2/ui`). All three test suites load the shared vectors in
@@ -66,8 +68,11 @@ flowchart LR
     token itself, with the same MCP-audience verifier amp-api uses for `/mcp`.
   - **Browser leg** `/api/sessions/...`: the normal oauth2-proxy cookie through Envoy ext_authz. Every call
     requires a person in the web UI (`Channel == ui`).
+- **amp-api (#6251)** holds what the relay must not be able to forge: agent tokens (8.4), the harnesses' public keys
+  and device approvals (7.8, 8.5). The harness reaches it on `/harness/v1/...` with its own credential; the browser
+  on `/api/agent-tokens` and `/api/remote/...` with the cookie.
 - **End-to-end authentication, not end-to-end encryption.** The browser signs every command with a key that the
-  harness pinned during a pairing confirmed at the laptop. The harness signs every event with its own key, which
+  harness pinned during a pairing confirmed at the laptop, or approved by the owner in the AMP web UI (7.8). The harness signs every event with its own key, which
   the browser pinned from the pairing link. The relay can read the traffic, because it is TLS only, but it cannot
   forge, change or replay anything.
 - **The relay never stores payloads.** Events live only in a bounded in-memory buffer (section 11). Logs and
@@ -96,6 +101,8 @@ or an equivalent check).
 | Pairing secret | 32 random bytes, b64u (43 chars) | Lives only in the link fragment and in harness memory. |
 | `pairing_id` | b64u(SHA-256(`"amp-rc/1 pairing-id\n"` ‖ secret)[0..16]), 22 chars | Lets the relay count tries without knowing the secret. |
 | `connect_token` | `rct_` + b64u(32 random bytes) | Opaque. Stored hashed (SHA-256) by the relay. Never logged; log a prefix only. |
+| Agent token | `aat_` + b64u(32 random bytes), 47 chars | #6251, 8.4. A bearer secret: stored hashed (SHA-256) by amp-api in `api_tokens`, shown once, never logged (prefix only). |
+| `request_id` | b64u(16 random bytes), 22 chars | #6251, 7.8. A device request's id, chosen by the browser; the `pair_result` for it carries it as `pairing_id`. |
 | `prompt_id`, `message_id`, `run_id` | Harness-chosen strings ≤ 64 chars, `^[A-Za-z0-9_-]+$` | For example `p_12`, `msg_7`, `run_3`. |
 | `client_msg_id` | Browser-chosen, `^[A-Za-z0-9_-]{1,64}$` | Correlates the UI's optimistic message with its `ack`. |
 
@@ -142,6 +149,8 @@ The bytes that are signed are a fixed ASCII prefix followed by the JCS canonical
 | Envelope (command or event) | `"amp-rc/1 envelope\n"` ‖ UTF-8(JCS(envelope **without** the `sig` member)) |
 | Pairing request | `"amp-rc/1 pair-request\n"` ‖ UTF-8(JCS(request object)) |
 | Token refresh proof (8.2) | `"amp-rc/1 token\n"` ‖ UTF-8(JCS(proof **without** the `sig` member)) |
+| Device request (7.8.2, #6251) | `"amp-rc/1 device-request\n"` ‖ UTF-8(JCS(request object)) |
+| Harness identity proof (8.5.1, #6251) | `"amp-rc/1 harness\n"` ‖ UTF-8(JCS(proof **without** the `sig` member)) |
 
 The prefixes end in one LF (0x0A) byte. The signer computes ECDSA-SHA256 over the whole signing input. The
 WebCrypto, Go and Rust APIs hash internally, so pass them the signing input, not its hash. Go's `ecdsa.Verify`
@@ -463,7 +472,7 @@ answers them in AMP as the session's owner, the same call the TUI's `/questions`
   device key. With no confirmer at the laptop (headless, or nobody answers in 120 s) the write is denied, as now.
 - **Pairing y/N** (7.5): a device never approves trust for itself or another device. Decision
   `decisions/remote-control-v2-design-2026-12-06.md` section 3 moves device approval to the AMP web UI, which is
-  a web UI action, not an `answer`.
+  a web UI action, not an `answer` (section 7.8, #6251).
 - **Plan approval and human-ticket approval**: people approve in the AMP web UI, as for the TUI
   (`status.plan_approval` is counts only).
 - **The TUI's stop-worker confirm** isn't a question: it confirms the TUI's own key action. A remote
@@ -625,7 +634,7 @@ harness that doesn't advertise it SHOULD.
 | `chat_event` | null | A ChatEvent (section 6.4) | Transcript activity |
 | `ack` | The command's device | `{ref: {device_id, seq}, op, result: "started"\|"queued"\|"done", prompt_id: string\|null, queue_position: integer\|null, output: string\|null}` | A command was accepted. `output` (#6249, additive) is a `slash` command's text (5.9.2), else `null` |
 | `refused` | The command's device, or null | `{ref: {device_id, seq}\|null, op: string\|null, code, message, last_seq: integer\|null}` | A command was refused (codes in 9.2) |
-| `pair_result` | The requesting device | `{pairing_id, result: "accepted"\|"rejected"\|"failed"\|"expired"\|"locked", code: string\|null, tries_left: integer\|null, pinned_until_ms: integer\|null}` | Section 7.5 |
+| `pair_result` | The requesting device | `{pairing_id, result: "accepted"\|"rejected"\|"failed"\|"expired"\|"locked", code: string\|null, tries_left: integer\|null, pinned_until_ms: integer\|null, via: "link"\|"amp"}` | Section 7.5; for a device approved in AMP, 7.8.5 (`pairing_id` = the `request_id`). `via` is #6251's (additive) |
 | `bye` | null | `{reason}`. The reasons are in section 12.2. | The harness is ending remote control |
 | `history_page` | The requesting device | Section 6.6.6 | The answer to a `history` command (#6245) |
 | `commands` | null | Section 5.9.1 | After every `hello`, and when the remote slash list changes (#6249) |
@@ -686,7 +695,8 @@ browser MUST ignore body members it doesn't know, because later v1 harnesses may
   nothing. `context_pct` is an integer
   0-100, or null. `devices` lists the devices **currently pinned at the harness** for this user. The relay uses it
   to reconcile its device table (section 7.6).
-- `host` and `os` are display strings ≤ 64 chars. `os` is one of `macos`, `linux`, `windows`.
+- `host` and `os` are display strings ≤ 64 chars. `os` is one of `macos`, `linux`, `windows`. #6251 adds
+  `harness.mode` (`"interactive"` or `"daemon"`) and `harness.label` (≤ 64 chars, `""` when unset), additive (12.6).
 - **What the TUI shows besides** (#2388). These members are optional within v1: a harness that predates them
   omits them, and a browser treats a missing member like `null` ("not known"; draw nothing for it). A harness that
   has them always sends every one, `null` when unknown (for example before AMP answered, or without a project).
@@ -731,7 +741,7 @@ harness keeps `run --json` unchanged (decision section 9).
 | `message_end` | `message_id`, `stop_reason`, `error: string\|null`, `model`, `provider`, `usage`, `error_summary: string\|null` | `MessageEnd` (assistant). `usage` = `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd_micros}`, all integers. `cost_usd_micros = round(cost_usd × 1e6)`. `error` is the provider's raw text (the detail); `error_summary` (#2388) is the one sentence the TUI shows for it (`provider_error::summarize`), `null` without an error. |
 | `retry` | `attempt`, `max_retries`, `delay_ms`, `error` | `RetryScheduled` (the error text already goes through `provider_error::redact`) |
 | `run_end` | `run_id`, `outcome: "completed"\|"aborted"\|"failed"\|"suspended"`, `error: string\|null` | `finish_run` in the shell |
-| `notice` | `level: "info"\|"warn"\|"error"`, `code: string\|null`, `text` | Notices the TUI shows: MCP hub changes, approval refusals, repeat guard, "Stopped.", offline. Code `events_dropped` (`warn`) marks a gap: the harness dropped events at this point (section 11, #2438) |
+| `notice` | `level: "info"\|"warn"\|"error"`, `code: string\|null`, `text` | Notices the TUI shows: MCP hub changes, approval refusals, repeat guard, "Stopped.", offline. Code `events_dropped` (`warn`) marks a gap: the harness dropped events at this point (section 11, #2438). Code `harness_restarted` (`info`, #6251) marks a daemon restart: events signed before it may be missing (12.6) |
 | `queue` | `items: [{prompt_id, origin, device_id: string\|null, preview}]` | The follow-up queue changed. `preview` is the first 80 chars. |
 | `worker_status` | `workers: [{task_id, name, role, state: "running"\|"done"\|"failed"\|"stopped"\|"blocked", model: string\|null, started_at_ms: integer\|null, ended_at_ms: integer\|null, usage: {…}\|null, context_tokens: integer\|null, context_window: integer\|null, epic: string\|null, story: string\|null, ticket_state: string\|null}]` | A snapshot from `Supervisor::workers()` when the roster changes (also when a worker's tokens change). M1 shows read-only chips. The members after `started_at_ms` are #2388's (below). |
 | `questions` | `items: [{question_id, kind, answerable, task_id, title, text, options, recommended, asked_at_ms}]` | #6249, section 5.9.4. The open ticket questions, and a self-management confirm waiting at the laptop; a snapshot, like `queue` |
@@ -1036,6 +1046,8 @@ The browser sends `POST /api/sessions/:id/pair` with:
     - The harness MUST strip C0 and C1 control characters, ESC sequences and bidi controls (U+202A..U+202E,
       U+2066..U+2069) from `device_name`, `email` and `user_agent` before printing them (terminal injection).
     - The prompt times out when the secret expires.
+    - A harness with no keyboard (the headless daemon of 12.6) never mints a pairing secret or opens a pairing
+      window: its devices are approved in AMP (7.8). The TUI also shows AMP device requests at the keyboard (7.8.4).
 
 Results, sent as `pair_result` with `device_id` = the requester:
 
@@ -1071,9 +1083,154 @@ for `rejected`, `failed` and `locked` results.
 - The harness checks pins again on every reconnect.
 - **Unpin:** locally with `/remote devices` (M1 only needs "unpin all"; the list is M2), or when the relay sends
   `device_revoked` (section 8.3), or when the pin expires.
+- A pin made through AMP approval (7.8) records `via: "amp"` (else `"link"`) and is otherwise the same pin.
 - **Browser pin:** `{harness_id, harness_pub, host, pinned_until_ms}`. A session whose `harness_id` is pinned
   and unexpired opens directly. Otherwise the page shows "Pair this device from the laptop" with instructions.
-  It MUST NOT trust on first use: a relay-supplied key is never pinned without the link's `h` (T-R-1).
+  It MUST NOT trust on first use: a relay-supplied key is never pinned without the link's `h` (T-R-1). Since
+  #6251 a key from amp-api's harness record (8.5.1, checked `fp(harness_pub) == harness_id`) may be pinned too,
+  once the harness accepts the device's AMP request (7.8.5); a key from the relay never is.
+
+### 7.8 Device approval through AMP (#6251)
+
+Link pairing (7.1-7.5) needs a person at the laptop's keyboard, who sees the link and the code and answers
+`y`. A headless or 24/7 harness (12.6) has no such person. Decision `decisions/remote-control-v2-design-2026-12-06.md`
+section 3: a new device is approved **by the harness's owner in the AMP web UI**; keyboard approval stays for the
+interactive TUI. The signed-envelope model is unchanged: every command is still signed by a pinned device key and
+checked by the harness (5.6). What this section adds is a second way for a device key to become pinned.
+
+It is additive within v1 (section 13). Link pairing keeps working exactly as before.
+
+#### 7.8.1 Who vouches for what
+
+| | Link pairing (7.1-7.5) | AMP approval (this section) |
+|---|---|---|
+| The device learns the harness key from | the link's `h` | amp-api's harness record (8.5.1), published by the harness with a proof of its key |
+| The harness learns the device key from | the relay's `pair_request`, bound by the link secret's MAC | amp-api's device request (8.5.2), signed by the device key |
+| A person says yes | at the laptop's keyboard, after comparing the SAS code | in the AMP web UI as the owner (`Channel == ui`), after comparing the device's display fingerprint; or at the keyboard (7.8.4) |
+| The harness learns the decision from | its own keyboard | amp-api, over the harness's own authenticated connection (8.5.3), never from the relay |
+
+**What AMP approval trusts.** amp-api and the owner's AMP web sign-in: anyone signed in to AMP as the owner, in any
+browser, can approve a device for the owner's harnesses. **The relay alone still can't add a device or swap a
+key:** the request, the decision and the harness key a browser pins all live in amp-api's tables
+(`remote_harnesses`, `remote_device_requests`), which the relay's database role can neither read nor write, and
+the harness fetches them from amp-api, not from the relay. The relay only passes an unsigned hint (`event:
+device_request`, 8.2) that makes the harness look. A relay that forges, drops or replays hints can delay an
+approval, never cause one (T-R-1 still holds).
+
+Mitigations for the wider trust:
+- Both the requesting page and the AMP UI's approval prompt show the **device's display fingerprint** (section 2)
+  and its name and user agent. The prompt says "Only approve a device you are holding right now".
+- The request is signed by the device key (proof of possession), lives at most 10 minutes, and is audited fail
+  closed on creation and on approval (12.4).
+- An org can turn AMP approval off (`device_approval: "keyboard"`, 8.3 "Org policy"); a harness can too (`[remote]
+  device_approval = "keyboard"` in its config, which only ever narrows the org's setting). Then only link pairing
+  pins devices, and a daemon only accepts devices that were pinned before.
+- Pins keep their 30-day limit (7.7). Revoke-all and per-harness unpinning work as before.
+
+#### 7.8.2 The device request
+
+A device asks from the session page (`/sessions/:id`) when it has no unexpired pin for the session's harness and
+didn't come from a link with `#p=`. The page:
+
+1. reads the session (`GET /api/sessions/:id`, relay) for its `harness_id`, then the harness record from amp-api
+   (`GET /api/remote/harnesses`, 8.5.1). It continues only if amp-api lists that `harness_id` and
+   `fp(harness_pub) == harness_id`; else it says "This laptop hasn't registered with AMP; pair it from the laptop"
+   and stops. It does **not** pin yet;
+2. loads or creates its device key (3.1) and opens the session's event stream (8.3), so it sees the result;
+3. builds and signs the request, and sends it to **amp-api** (`POST /api/remote/device-requests`, 8.5.2):
+
+```json
+{
+  "request": {
+    "type": "device_request", "v": 1,
+    "request_id": "<16 random bytes, b64u, 22 chars>",
+    "session_id": "rs_...", "harness_id": "<fp>",
+    "device_id": "<fp(device_pub)>", "device_pub": "<b64u raw>",
+    "device_name": "Safari on iPhone",
+    "ts": 1792948798000, "nonce": "<16 bytes b64u>"
+  },
+  "sig": "<b64u>"
+}
+```
+
+- `request` has exactly these 10 members, in the profile of 3.3. `device_name` is as in 7.3.
+- `sig` is the device key's ES256 signature over `"amp-rc/1 device-request\n"` ‖ JCS(request) (3.2).
+- `request_id` is browser-chosen and random. It has the same format as a `pairing_id` (section 2), and the
+  harness's `pair_result` for this request carries it as `pairing_id` (7.8.5), so the browser matches it like a
+  link pairing.
+- The page shows "Waiting for approval in AMP" with the device's display fingerprint and a link to the approval
+  prompt (the owner is usually holding this very device), polls `GET /api/remote/device-requests/:request_id`
+  every 3 s for `denied`, `expired` or `cancelled`, and waits for the signed `pair_result` on the event stream for
+  `accepted`. Leaving the page cancels the request (`DELETE`, best effort).
+
+#### 7.8.3 Where it is held, and its states
+
+amp-api holds the request in Postgres, `remote_device_requests` (8.5.4): the signed request as received, the owner
+(`user_id`, from the verified caller, never from the body), the user agent (≤ 200 chars), the state, who decided
+and how. Device public keys are not secret; nothing else from the chat is stored (D3 holds).
+
+```
+pending ──approve (AMP UI, or keyboard 7.8.4)──▶ approved ──harness pins──▶ pinned
+   │  └──deny (AMP UI, or keyboard)──▶ denied                └─harness check fails─▶ failed
+   ├──10 min without a decision──▶ expired          approved and not closed within 10 min ──▶ expired
+   └──DELETE by the requester──▶ cancelled
+```
+
+- First decision wins: `approve` and `deny` are compare-and-set on `pending` (`409 already_decided` with the
+  state otherwise), whichever of the AMP UI and the keyboard is first.
+- `pinned`, `failed`, `denied`, `expired` and `cancelled` are final. Rows are deleted 7 days after they become final.
+- On creation and on every decision, amp-api tells the relay replica that holds the session (`POST
+  /internal/relay/ctl/device-request`, cluster token, section 11), which sends `event: device_request` with
+  `{"request_id"}` on the harness's command stream. If that fails, the harness's poll (7.8.4) finds it.
+
+#### 7.8.4 Harness side: learning about requests and the keyboard path
+
+- The harness reads its open requests from amp-api: `GET /harness/v1/harnesses/:harness_id/device-requests`
+  (8.5.3) when it gets a `device_request` hint, after every connection of its command stream, and every **30 s**
+  while it knows of a request that isn't final. It never acts on the hint itself.
+- **Interactive TUI:** a `pending` request is also shown at the keyboard, with the same sanitising as 7.5 step 13:
+  `Allow "Safari on iPhone" (jsims@…) to control this session? device 29CA-E6B5-00C2-66CB [y/N] (or approve in
+  AMP)`. `y` / `N` sends `POST /harness/v1/device-requests/:id/decision` (`approve` / `deny`). A `409
+  already_decided` means AMP answered first: the harness uses that decision and closes the prompt. A decision
+  made in AMP closes the TUI prompt too.
+- **Headless daemon (12.6):** no prompt; the harness waits for the AMP decision.
+- When the harness's config or the org says `device_approval: "keyboard"`, the harness ignores AMP requests and
+  closes them as `failed` with code `amp_approval_disabled` (amp-api already refuses to create them when the
+  org's setting says so).
+
+#### 7.8.5 Harness check (normative order)
+
+For an `approved` request (and, before prompting at the keyboard, for a `pending` one: steps 1-7):
+
+1. The request isn't in the profile, or doesn't have exactly the 10 members → `malformed`
+2. `type != "device_request"` or `v != 1` → `unsupported_version`
+3. `session_id` isn't a live remote session of this harness → `wrong_session`; `harness_id` isn't this harness →
+   `wrong_harness`
+4. The row's `user_id` (from amp-api) isn't the harness's own AMP user → `wrong_user`
+5. `fp(device_pub) != device_id` → `device_id_mismatch`
+6. `sig` doesn't verify with `device_pub` → `bad_signature`
+7. The `request_id` was already handled by this harness in the last 24 h → `replayed_request`; amp-api's
+   `expires_at_ms` has passed → `request_expired`
+8. The decision: `approved` → pin; `denied` → reject
+
+Then:
+
+| Outcome | `POST …/result` (8.5.3) | `pair_result` event (`device_id` = the requester) |
+|---|---|---|
+| Steps 1-7 fail | `{result: "failed", code}` | `result: "failed"`, that `code` |
+| Approved | `{result: "pinned", pinned_until_ms}` | `result: "accepted"`, `pinned_until_ms` |
+| Denied | none (already final) | `result: "rejected"`, `code: "rejected"` |
+
+The pin is the same pin as 7.7 (`via: "amp"` recorded with it, for the local device list); `pinned_until_ms`
+follows 7.7. The `pair_result` has `pairing_id` = the `request_id`, `tries_left: null`, and the additive member
+`via: "link" | "amp"` (a link pairing's `pair_result` says `"link"`; an older harness omits it). The relay treats
+it as any accepted `pair_result` (7.6: it upserts `remote_devices`). A harness that is offline when a request is
+approved handles it when it reconnects, if it is still within its 10 minutes.
+
+The browser, on `accepted` for its `request_id`: verifies the envelope with the `harness_pub` from amp-api (step 1
+of 7.8.2), then pins `{harness_id, harness_pub, host, pinned_until_ms}` as in 7.5. A browser pin made this way is
+as good as one made from a link; the rule of 7.7 becomes: a key is pinned only from a link's `h` **or** from
+amp-api's harness record, never from the relay.
 
 ## 8. HTTP API
 
@@ -1093,6 +1250,8 @@ for `rejected`, `failed` and `locked` results.
   - `POST /relay/v1/sessions` and `POST …/token` take the harness's **OAuth access token**: a Dex JWT whose
     audience includes `amp-mcp`, verified as `/mcp` verifies it. `POST …/token` also takes a proof signed by
     the session's harness key (8.2): the OAuth login alone never renews a session's connect token.
+  - Since #6251 they also take an **agent token** (`aat_…`, 8.4) in place of the OAuth token: the caller is then
+    the token's owner, verified through `relay_agent_token_principal` (8.4.3).
   - Refused: `amp_` API tokens (`403 token_not_allowed`), agent accounts (`users.kind = 'agent'`,
     `403 agent_not_allowed`) and an auth-disabled server (the routes don't exist, so `404`).
   - Every other harness call takes `Authorization: Bearer rct_…`, the connect token, which is bound to one
@@ -1144,6 +1303,10 @@ Request (≤ 8 KiB):
              "prompts_per_min": 20, "ops_per_min": 120, "viewers": 3, "pairing_tries": 5}
 }
 ```
+
+Optional request members (#6251, 12.6): `mode` (`"interactive"`, the default, or `"daemon"`) and `label` (0..64
+chars, display). A `daemon` registration ends the owner's other live sessions of the same `harness_id` and project
+(reason `superseded`).
 
 `expires_at_ms` is when the session's lifetime ends and `idle_timeout_s` its idle limit. Both are `null` unless the
 project's org set them (section 12.5, #2424): by default a session has no time limit. A harness MUST treat `null`
@@ -1200,7 +1363,9 @@ for the web page) when a refresh is refused with `stale_ts`, `bad_signature`, `w
 runs out (#2399).
 
 Ownership comes first (someone else's session `404`, an ended one `410`), then the proof, then the org policy
-(`403 remote_disabled`). Response `200 {"connect_token", "connect_token_expires_at_ms"}`. The token lasts
+(`403 remote_disabled`). Response `200 {"connect_token", "connect_token_expires_at_ms", "accepted_through"}`;
+`accepted_through` (#6251, additive) is the last event seq the relay accepted for the session (0 before any), which
+a restarted daemon continues from (12.6). The token lasts
 **15 minutes**; the harness refreshes it when two thirds of that has passed. Every other harness call needs the
 connect token, so a client without the harness key can't open the command stream, post events, open a pairing
 window or end the session. The vectors are in `token.json`.
@@ -1224,6 +1389,7 @@ Frames (the relay never sends `id:`, because commands are never replayed):
 | `viewers` | `{"count": n}` (the number of live browser event streams). Sent on every change and right after connect. It drives `REMOTE ON · n devices`. |
 | `device_revoked` | `{"device_id": "<fp>"}` or `{"all": true}`. The harness unpins. It is unsigned, but it only reduces access. |
 | `end` | `{"reason": "<section 12.2>"}`. Then the stream closes. The harness turns remote off locally. It is unsigned, but it only reduces access. |
+| `device_request` | `{"request_id": "<22 chars>"}` (#6251). A device request for this harness was made or decided in AMP. Unsigned: the harness only fetches the requests from amp-api (7.8.4) and never acts on the frame itself. |
 | *(comment)* | `: ka` every 20 s |
 
 The harness reconnects when the stream drops, or when it hears nothing for 60 s: backoff 1, 2, 4 … up to 30 s
@@ -1346,8 +1512,17 @@ session row, so an ended session reports 0 even if it ended with workers running
 another replica, the presence control call carries it too (section 11). The UI treats 0 as "no workers" and
 shows it as a fact on each live row.
 
+#6251 adds (additive) `mode` (`"interactive"` or `"daemon"`), `label` (string, `""` when unset) and `auth`
+(`"oauth"` or `"agent_token"`: the credential of the latest register or refresh). A daemon's row links to
+`/sessions/h/<harness_id>` (12.6).
+
 `GET /api/sessions/:id/...` on an ended session stays `410 session_ended`; the list is the only place ended
 sessions show.
+
+#### `GET /api/sessions/by-harness/:harness_id?project_id=N` (#6251)
+
+`200 {"session_id"}`: the caller's newest live session of that harness (and project, when given); `404 not_found`
+when there is none. The UI route `/sessions/h/:harness_id` uses it (12.6).
 
 #### `GET /api/sessions/:id`
 
@@ -1431,8 +1606,12 @@ The per-device `DELETE /api/sessions/devices/:device_id` and the device list are
 `GET /api/orgs/:id/remote-control` and `PUT /api/orgs/:id/remote-control` with
 
 ```json
-{"enabled": false, "idle_timeout_min": 0, "max_lifetime_hours": 0, "device_pin_days": 30}
+{"enabled": false, "idle_timeout_min": 0, "max_lifetime_hours": 0, "device_pin_days": 30, "device_approval": "amp"}
 ```
+
+- `device_approval` (#6251): `"amp"` (the default: devices may be approved in the AMP web UI and at the keyboard,
+  7.8) or `"keyboard"` (link pairing at the laptop only; amp-api refuses device requests with `403
+  amp_approval_disabled`). Left out of a `PUT`, it keeps its value.
 
 - Defaults: `enabled: false`; `idle_timeout_min` 0 (no idle limit) or 5..240, default 0; `max_lifetime_hours` 0
   (no lifetime) or 1..720, default 0; `device_pin_days` 0..30, default 30. Members left out of a `PUT` keep their
@@ -1464,6 +1643,256 @@ so the flag is a new member there:
 - The UI shows the Sessions entry points only when `available` is true. An old UI ignores the member; an old
   API lacks it, and the UI treats that as unavailable.
 
+### 8.4 Agent tokens: harness auth without a browser (#6251)
+
+Decision `decisions/remote-control-v2-design-2026-12-06.md` section 2: a container gets a scoped, revocable **agent
+token**, made in the AMP web UI and passed as the env var `AMP_AGENT_TOKEN`. No login step runs in the container.
+Until now both the relay and the harness refused every `amp_` API token for remote control (8.1); an agent token is
+a different credential that they accept.
+
+#### 8.4.1 The token
+
+- Format: `aat_` + b64u(32 random bytes), 47 chars (section 2). The prefix differs from `amp_` on purpose:
+  every verifier tells the two apart without a lookup, and a verifier that predates agent tokens sees neither
+  `amp_` nor a JWT and refuses it (`401`). Only the SHA-256 is stored, as for API tokens; the UI shows it once.
+- Storage: a row in `api_tokens` with `scope = 'agent'`, a third value of the closed scope vocabulary
+  (`domain.TokenScopes`; the table's CHECK gains it; `scope_team_id` is null). Expiry, `last_used_at` and
+  `revoked_at` work as for every API token.
+- **It acts for its owner.** The verified identity is the owner (`users.kind = 'person'`, active), with
+  `APIToken: true`, `TokenScope: "agent"`, `TokenID`, `AuthMethod: "agent_token"` and `Channel: "token"`. It is
+  never `Channel == ui`, so nothing that needs a person in the web UI (approvals, the browser leg, minting tokens,
+  approving devices) can be done with it.
+- **Who can make one:** a person, in the web UI (`Channel == ui`), for themselves. Not an agent account, not with
+  an API token or another agent token (`RequireUnscoped` refuses a scoped principal), not with auth off.
+- Lifetime: `expires_in_days` 0..365, default 90; 0 is "never" (the UI warns). At most 20 live (unrevoked,
+  unexpired) agent tokens per person.
+
+#### 8.4.2 Where it is accepted (the scope)
+
+| Surface | Agent token | Notes |
+|---|---|---|
+| amp-api MCP `/mcp` | **yes**, as the owner | The harness's manager and workers call AMP tools. The owner's authority, except what needs `Channel == ui` |
+| amp-api `/harness/v1/...` (8.5.3) | **yes** | Harness identity and device requests |
+| amp-relay `POST /relay/v1/sessions` and `POST …/token` | **yes** | Exactly where an OAuth access token is taken today; every other harness call uses the session's `rct_` connect token |
+| amp-api REST `/api/...` | **no**: `403 token.scope_denied` | The harness doesn't use REST. A harness feature that needs a REST route adds it to this table explicitly |
+| amp-relay browser leg `/api/sessions/...` | **no**: `403 not_ui_channel` | As for every token |
+| `amp_` API tokens anywhere on the harness leg | unchanged: `403 token_not_allowed` | An agent token is the only token remote control accepts |
+
+#### 8.4.3 How amp-api and the relay verify it
+
+- **amp-api** (MCP listener, `/harness/v1/`): the verifier treats `aat_` like `amp_` (hash, look up the row, the
+  owner must be active and not the Local Dev user) and also requires `scope = 'agent'` for an `aat_` token and
+  `scope != 'agent'` for an `amp_` one, so a row can never be used with the other prefix's rules. The REST
+  listener refuses `TokenScope == "agent"` before any handler, in the same middleware layer that confines
+  submit-scoped tokens (`mcp/token_scope.go`, `authz/token_scope.go`).
+- **amp-relay**: its verifier stays lookup-only and still can't read `api_tokens`. For `aat_` it calls the
+  database function `relay_agent_token_principal(token_hash text) RETURNS TABLE (user_id int, token_id int)`,
+  `SECURITY DEFINER`, owned by amp-api's role, `EXECUTE` granted to the relay's role only. It returns one row only
+  when the token exists, `scope = 'agent'`, isn't revoked or expired, and its owner is an active person; it also
+  sets `last_used_at` (at most once a minute). No row → `401 unauthenticated`. With a row, the caller is the owner
+  and every other check of register and refresh applies unchanged (the project is visible, the org has remote
+  control on, the limits, the proof on refresh).
+- The relay records the token on the session (`remote_sessions.agent_token_id`, null for OAuth). On a refresh it
+  takes any valid credential of the owner (OAuth or any of their agent tokens; a container that got a new token
+  keeps its session) and stores the one used.
+- **The harness**: `AMP_AGENT_TOKEN` (must start with `aat_`) is its credential for MCP and for the relay; no OAuth
+  login is needed or read. It wins over the credential store and over `AMP_TOKEN` (the harness says so once when
+  both are set). `AMP_TOKEN` with an `amp_` token is still refused for remote control. The token is a known secret
+  for redaction (6.4, R-M11) and is never logged; a log line names its prefix only (`aat_` + 6 chars).
+
+#### 8.4.4 Revocation and expiry
+
+- Revoking (8.4.5, or `DELETE /api/tokens/:id`) sets `revoked_at`. At once: MCP calls with it get `401`; the relay's
+  function returns no row, so register and refresh get `401 unauthenticated`.
+- Within 5 s, amp-api ends every live remote session whose `agent_token_id` is that token, with the reason
+  **`token_revoked`** (12.2), the same way as the org switch: it ends the rows in Postgres and tells each holder
+  with `POST /internal/relay/ctl/end` (section 11), which sends `end {reason: "token_revoked"}` and closes the
+  streams. The connect tokens of those sessions are refused (`410`) on every replica.
+- An expired token ends nothing by itself: a live session keeps its connect token until that runs out (15 min),
+  then the refresh fails, and the harness says "the agent token has expired" and stops remote control locally
+  (no end reaches the relay without a credential; the org idle limit or Disconnect ends the row).
+- Deactivating the owner refuses all their tokens, as today, and ends their sessions (`deactivated`).
+
+#### 8.4.5 Endpoints (amp-api REST, `Channel == ui`)
+
+All three are the owner's own; a global admin uses the existing `/api/users/:id/tokens` and `/api/tokens/:id`.
+Errors use the 8.1 shape. The UI puts them under Settings → Remote control → Agent tokens.
+
+`POST /api/agent-tokens` (≤ 4 KiB)
+
+```json
+{"name": "homelab container", "expires_in_days": 90}
+```
+
+- `name`: 1..100 chars after trimming, required ("say where it will run"). `expires_in_days`: 0..365, default 90.
+- `201`: `{"token": AgentToken, "secret": "aat_…"}`. `secret` is shown once and never again.
+- `400 malformed` (bad JSON, bad name or days), `403 not_ui_channel`, `403 agent_not_allowed`, `409 token_limit`
+  (20 live already), `503 audit_unavailable` (fail closed, 12.4).
+
+`GET /api/agent-tokens`
+
+```json
+{"tokens": [{
+  "id": 41, "name": "homelab container", "prefix": "aat_Xk3p9Q", "scope": "agent",
+  "created_at_ms": 1792948800000, "expires_at_ms": 1800724800000, "last_used_at_ms": 1792949100000,
+  "revoked_at_ms": null, "live_sessions": 1,
+  "harnesses": [{"harness_id": "…", "harness_fp_display": "29CA-E6B5-00C2-66CB", "host": "amp-agent-1", "label": "homelab"}]
+}]}
+```
+
+- The caller's agent tokens: live ones first (newest first), then those revoked or expired in the last 30 days.
+- `harnesses`: the harness records (8.5.1) last published with this token, so the person can tell which container
+  uses which token. `live_sessions`: remote sessions whose `agent_token_id` is this token and that are live.
+
+`DELETE /api/agent-tokens/:id`
+
+- `200 {"token_id": 41, "revoked": true, "sessions_ended": 1}`; revoking a revoked token is `200` with
+  `sessions_ended: 0`.
+- `404 not_found` for a token that isn't the caller's agent token (deliberately the same as one that doesn't exist).
+
+The existing routes, for agent tokens: `POST /api/users/:id/tokens` with `scope: "agent"` is `400` ("make agent
+tokens in Settings → Remote control"), so they are only ever minted on the UI channel; `GET /api/users/:id/tokens`
+lists them with `scope: "agent"`; `DELETE /api/tokens/:id` revokes one with the same session ends as above.
+
+### 8.5 amp-api: harness identities and device requests (#6251)
+
+Served by **amp-api**, never the relay (that is the point of 7.8.1). Two groups: the browser's, on the REST listener
+(cookie, `Channel == ui`, `RejectCrossSiteWrites` on non-GET, owner only with the deliberate `404`), and the
+harness's, on the MCP listener under `/harness/v1/` (8.5.3).
+
+#### 8.5.1 Harness identities
+
+The harness publishes its key to amp-api so that a browser can pin it without a link (7.8.2) and so that the owner
+can see their harnesses. amp-api keeps one row per `harness_id` (8.5.4).
+
+`PUT /harness/v1/harnesses/:harness_id` (harness, ≤ 8 KiB), exactly one member:
+
+```json
+{"proof": {"v": 1, "alg": "ES256", "harness_id": "<fp>", "harness_pub": "<b64u raw>",
+           "host": "amp-agent-1", "os": "linux", "label": "homelab", "mode": "daemon",
+           "ts": 1792948799500, "nonce": "<22 chars>", "sig": "<86 chars>"}}
+```
+
+- `sig` is the harness key's signature over `"amp-rc/1 harness\n"` ‖ JCS(proof without `sig`) (3.2): proof that
+  the caller holds the key. `host` and `os` as in 6.3; `label`: 0..64 chars, the person's name for it
+  (`AMP_HARNESS_LABEL`, else `""`); `mode`: `"interactive"` or `"daemon"` (12.6).
+- Checks, in order: profile and exactly these 11 members → `400 malformed`; `v`, `alg` → `400
+  unsupported_version`/`unsupported_alg`; `harness_id` is the path's and `fp(harness_pub) == harness_id` → `400
+  malformed`; the signature → `403 bad_signature`; `ts` ±60 s → `400 stale_ts` (with `now_ms`); the nonce unused
+  for this harness in 120 s → `400 replayed_nonce`; the `harness_id` isn't already owned by another user → `409
+  harness_owned_elsewhere`; ≤ 10 calls a minute per harness → `429 rate_limited`.
+- `200 {"harness_id", "first_seen_at_ms", "last_seen_at_ms"}`. It updates `host`, `os`, `label`, `mode`,
+  `last_seen_at`, and the agent token used (`agent_token_id`, null with OAuth). The key never changes for an id.
+- The harness calls it when a TUI enables `/remote` and when a daemon starts, before it registers or resumes its
+  relay session (12.6), and again once a day while running. Best-effort for an interactive TUI (a failure only
+  means AMP approval isn't available, which the TUI says once); required for a daemon (it retries with backoff).
+
+`GET /api/remote/harnesses` (browser)
+
+```json
+{"harnesses": [{
+  "harness_id": "…", "harness_pub": "<b64u raw>", "harness_fp_display": "29CA-E6B5-00C2-66CB",
+  "host": "amp-agent-1", "os": "linux", "label": "homelab", "mode": "daemon",
+  "first_seen_at_ms": …, "last_seen_at_ms": …,
+  "live_session": {"session_id": "rs_…", "project": {"id": 2, "name": "AMP"}, "online": true}
+}]}
+```
+
+- The caller's harnesses, newest `last_seen_at` first, at most 100. `live_session` is the newest live remote
+  session of that harness (amp-api reads `remote_sessions`; `online` is from the row's holder heartbeat, best
+  effort), else `null`.
+- The browser MAY pin `harness_pub` from here, after checking `fp(harness_pub) == harness_id` (7.8.5).
+
+#### 8.5.2 Device requests: the browser's side
+
+`POST /api/remote/device-requests` (≤ 8 KiB): the body of 7.8.2.
+
+- Checks, in order: profile, exactly the 10 request members and `sig` → `400 malformed`; the session is the
+  caller's (`404 not_found` otherwise) and live (`410 session_ended`); `harness_id` is the session's → `400
+  wrong_harness`; amp-api has a harness record for it → `409 harness_unknown`; `fp(device_pub) == device_id` →
+  `400 malformed`; the signature → `403 bad_signature`; `ts` ±60 s → `400 stale_ts`; `request_id` unused → `409
+  duplicate_request`; the org of the session's project allows AMP approval → `403 amp_approval_disabled`; ≤ 3
+  pending requests per harness and ≤ 10 new requests a minute per person → `429 rate_limited`; the audit row
+  `remote.device.request` → `503 audit_unavailable` (fail closed).
+- `201 {"request_id", "state": "pending", "expires_at_ms"}`. amp-api then sends the hint (7.8.3).
+- It doesn't require the harness to be online: a daemon that reconnects within the 10 minutes still sees it.
+
+`GET /api/remote/device-requests?state=pending` (the AMP UI's approval prompt)
+
+```json
+{"requests": [{
+  "request_id": "…", "state": "pending",
+  "harness": {"harness_id": "…", "host": "amp-agent-1", "label": "homelab"},
+  "session_id": "rs_…", "project": {"id": 2, "name": "AMP"},
+  "device_id": "…", "device_fp_display": "X5PP-2GXB-…", "device_name": "Safari on iPhone",
+  "user_agent": "Mozilla/5.0 (iPhone; …)", "created_at_ms": …, "expires_at_ms": …
+}]}
+```
+
+- `state` is `pending` (the default) or `all` (the last 7 days, newest first, at most 100). The UI polls it every
+  10 s while it is open, and shows a prompt (a banner on every page, and the Sessions page) for each pending one.
+- `device_fp_display`: the display fingerprint (section 2) of `device_pub`; the requesting page shows the same.
+
+`GET /api/remote/device-requests/:request_id`: the same object plus `decided_via` (`"ui"`, `"keyboard"` or
+null), `decided_at_ms`, and `result_code` (the harness's `failed` code, else null). The requesting page polls it.
+
+`POST /api/remote/device-requests/:request_id/approve` and `…/deny` (empty body)
+
+- `200 {"request_id", "state": "approved" | "denied"}`; `409 already_decided {"state"}`; `410 request_expired`;
+  `404 not_found` (not the caller's).
+- Approve writes `remote.device.approve` fail closed (`503 audit_unavailable`); deny writes `remote.device.deny`
+  best effort. Both send the hint.
+
+`DELETE /api/remote/device-requests/:request_id`: the requester gives up. `pending` becomes `cancelled`; `204`.
+Any other state is left as it is (`204`).
+
+#### 8.5.3 Device requests: the harness's side (`/harness/v1/`)
+
+Auth for every `/harness/v1/` call: the harness's own credential, verified exactly as for `/mcp` (8.4.3): a person's
+MCP-audience OAuth token or an agent token. `amp_` tokens get `403 token_not_allowed`, agent accounts `403
+agent_not_allowed`. The caller must own the harness record (`404 not_found` otherwise). Envoy routes `/harness/`
+to amp-api's MCP listener with ext_authz off and a 30 s timeout; amp-api serves it next to `/mcp` behind the
+same verifier. With auth disabled the routes don't exist (`404`), as for the relay.
+
+`GET /harness/v1/harnesses/:harness_id/device-requests`
+
+```json
+{"requests": [{
+  "request_id": "…", "state": "pending" | "approved" | "denied",
+  "user_id": 1001, "user_email": "jsims@…",
+  "request": {…the 10 members, as received…}, "sig": "<b64u>",
+  "user_agent": "…", "created_at_ms": …, "expires_at_ms": …,
+  "decided_via": "ui" | "keyboard" | null, "decided_at_ms": …|null
+}]}
+```
+
+- The requests for this harness that aren't final, plus `denied` ones from the last 10 minutes (so the harness can
+  send the `rejected` result), oldest first, at most 20. The harness runs 7.8.5 on each.
+
+`POST /harness/v1/device-requests/:request_id/decision`: `{"decision": "approve" | "deny"}`, the keyboard's answer
+(7.8.4). `200 {"state"}`; `409 already_decided {"state"}`; `410 request_expired`. Audited like the UI's, with
+`via: keyboard`.
+
+`POST /harness/v1/device-requests/:request_id/result`:
+`{"result": "pinned" | "failed", "code": string|null, "pinned_until_ms": integer|null}`. Moves `approved` to
+`pinned`, or `pending`/`approved` to `failed` with the code (a 9.3 code). `200 {"state"}`; `409` if the request is
+already final.
+
+#### 8.5.4 Tables (amp-api migration; the relay's role gets no grant on either)
+
+- `remote_harnesses(harness_id text PRIMARY KEY, user_id int NOT NULL REFERENCES users, harness_pub text NOT NULL,
+  host text, os text, label text, mode text CHECK (mode IN ('interactive','daemon')), agent_token_id int NULL
+  REFERENCES api_tokens, first_seen_at timestamptz, last_seen_at timestamptz)`.
+- `remote_device_requests(request_id text PRIMARY KEY, user_id int NOT NULL, harness_id text NOT NULL REFERENCES
+  remote_harnesses, session_id text NOT NULL, device_id text NOT NULL, request jsonb NOT NULL, sig text NOT NULL,
+  user_agent text, state text NOT NULL CHECK (state IN ('pending','approved','denied','expired','cancelled','pinned','failed')),
+  decided_via text NULL, decided_by int NULL, decided_at timestamptz NULL, result_code text NULL,
+  created_at timestamptz NOT NULL, expires_at timestamptz NOT NULL)`, with an index on `(harness_id, state)`. A
+  sweep moves overdue rows to `expired` and deletes final rows after 7 days.
+- `remote_sessions` gains `agent_token_id int NULL`, `mode text NOT NULL DEFAULT 'interactive'` and `label text`
+  (12.6), written by the relay at register and refresh.
+- `api_tokens.scope`'s CHECK gains `'agent'`.
+
 ## 9. Error and refusal codes
 
 ### 9.1 HTTP (`code` member)
@@ -1492,7 +1921,13 @@ so the flag is a new member there:
 | 413 | `too_large` | Over the size limit |
 | 415 | `unsupported_media_type` | Not JSON |
 | 429 | `rate_limited` / `too_many_sessions` / `too_many_viewers` / `pairing_locked` | With `Retry-After` and `retry_after_s` |
-| 503 | `audit_unavailable` | A fail-closed audit write failed (enable, pair) |
+| 503 | `audit_unavailable` | A fail-closed audit write failed (enable, pair; #6251: agent token create, device request, device approve) |
+| 403 | `token.scope_denied` | #6251: an agent token on amp-api's REST `/api/...` (8.4.2) |
+| 403 | `amp_approval_disabled` | #6251: the org allows only keyboard pairing (7.8) |
+| 409 | `token_limit` | #6251: 20 live agent tokens already |
+| 409 | `harness_unknown` / `harness_owned_elsewhere` | #6251: no harness record for a device request; a harness id registered to another person (8.5) |
+| 409 | `duplicate_request` / `already_decided` | #6251: a reused `request_id`; a decision on a request that isn't pending |
+| 410 | `request_expired` | #6251: the device request's 10 minutes have passed |
 
 ### 9.2 Harness command refusals (`refused.code`)
 
@@ -1507,7 +1942,8 @@ and `prompt.attachments` (5.9.5): `upload_too_large`, `upload_quota`, `unknown_u
 ### 9.3 Pairing (`pair_result.code`)
 
 `malformed`, `unsupported_version`, `wrong_session`, `wrong_harness`, `unknown_pairing`, `pairing_expired`,
-`pairing_locked`, `wrong_user`, `device_id_mismatch`, `stale_ts`, `bad_mac`, `bad_signature`, `rejected`.
+`pairing_locked`, `wrong_user`, `device_id_mismatch`, `stale_ts`, `bad_mac`, `bad_signature`, `rejected`; for a
+device approved in AMP (#6251, 7.8.5): `replayed_request`, `request_expired`, `amp_approval_disabled`.
 
 ### 9.4 Browser-side verdicts on events (local only, never sent)
 
@@ -1560,6 +1996,11 @@ Clients MUST treat an unknown `code` as a generic failure of that HTTP status. N
 | `attach` chunk rate | 300/min per session, burst 20 (own bucket; `start`/`cancel` are other ops) | relay, harness |
 | Uploads | 1 in progress per device; 8 ready-but-unsent per session; 100 MiB on disk per remote session; ≤ 4 per prompt | harness |
 | Upload timeouts | 120 s without a chunk drops it; a ready upload no prompt names is deleted after 1 h or at the session's end | harness |
+| Agent tokens (#6251) | ≤ 20 live per person; `expires_in_days` 0..365, default 90 (0 = never) | amp-api |
+| Device requests (#6251) | pending ≤ 10 min, approved-but-not-pinned ≤ 10 min; ≤ 3 pending per harness; ≤ 10 new a minute per person; final rows kept 7 days | amp-api |
+| Device request poll | harness: on a hint, on every command-stream connect, and every 30 s while one isn't final; requesting page: every 3 s; approval UI: every 10 s | harness, browser |
+| Harness identity publish | ≤ 10/min per harness; daemon: on start and daily | amp-api |
+| Envoy `/harness/` (#6251) | `timeout: 30s`, ext_authz off, to amp-api's MCP listener | Helm |
 | Envoy `/relay/` | The command stream: `timeout: 0s`, `idle_timeout: 120s` (`relay.streamIdleTimeout`), `max_stream_duration: 12h` (`relay.maxStreamDuration`, per stream: the harness reopens it); the other calls `timeout: 30s` (`relay.requestTimeout`) | Helm |
 | Envoy `/api/sessions/` | `…/events` as the command stream; the other calls `timeout: 30s` | Helm |
 
@@ -1589,6 +2030,10 @@ streams, so a deployment that puts Traefik in front of AMP sets it to 0 (KB how-
   | `/internal/relay/...` (forwarding between relay replicas; `ctl/end`, `ctl/device-revoked`, `ctl/presence`) | amp-relay (internal `:3003`, cluster token) |
   | `GET`/`PUT /api/orgs/:id/remote-control` (org policy) | amp-api |
   | `GET /api/me` `capabilities.remote_control` | amp-api |
+  | `/api/agent-tokens` (8.4.5), `/api/remote/harnesses`, `/api/remote/device-requests...` (8.5) | amp-api (REST) |
+  | `/harness/v1/...` (8.5.1, 8.5.3) | amp-api (MCP listener, the `/mcp` verifier) |
+  | `/api/sessions/by-harness/:harness_id` (12.6) | amp-relay (public `:3002`) |
+  | `/internal/relay/ctl/device-request` (7.8.3) | amp-relay (internal `:3003`, cluster token), called by amp-api |
   | migrations, the idle/lifetime sweep | amp-api migrates; amp-relay runs the sweep |
 
   amp-api serves none of the relay's routes and doesn't link the relay code, so with no amp-relay pod
@@ -1679,6 +2124,8 @@ laptop registers a new session, and the device pins still apply.
 | `idle` | The org's idle limit without remote activity (only when the org set one, #2424) |
 | `expired` | The org's lifetime since registration (only when the org set one, #2424) |
 | `replaced` | Command stream only: a newer stream of the same session took over (not a session end) |
+| `token_revoked` | #6251: the agent token the session was registered or last refreshed with was revoked (8.4.4) |
+| `superseded` | #6251: the same daemon registered a new session (12.6) |
 | `killed` | Reserved for the M2 admin kill |
 
 Every path ends in under 5 s. The relay closes all of the session's streams (R-M7).
@@ -1722,6 +2169,9 @@ harness_host, op}`. **No prompt text, tool output or secrets.**
 | `remote.slash` | Forwarded `slash` (`{name}`, #6249) | Best effort |
 | `remote.answer` | Forwarded `answer` (`{len}`) | Best effort |
 | `remote.attach` | Forwarded `attach` `start` (`{size}`) | Best effort |
+| `agent_token.create` / `agent_token.revoke` | #6251, amp-api: `{token_id, name, expires_at}` / `{token_id, sessions_ended}` | **Fail closed** (`503`) / best effort |
+| `remote.device.request` | #6251, amp-api: a device request created (`{request_id, harness_id, device_id}`) | **Fail closed** (`503`) |
+| `remote.device.approve` / `remote.device.deny` | #6251, amp-api: `{request_id, via: ui\|keyboard}` | **Fail closed** / best effort |
 
 amp-relay writes these rows only through the database function `relay_record_audit` (#2399): it accepts only the
 actions above that the relay records (not `remote.policy.set` or `remote.kill`), about a session the actor owns,
@@ -1731,6 +2181,10 @@ insert into `audit_log` or the webhook outbox. amp-api's webhook dispatcher take
 `relay_audit_outbox` and renders and signs their deliveries from the stored row. #6249's `remote.slash`,
 `remote.answer` and `remote.attach` (with the detail members `name` and `size`) must be added to the actions
 the function accepts.
+
+The #6251 rows are written by amp-api with its own audit insert, not through `relay_record_audit`. `remote.enable`
+records `auth: "agent_token"` and `token_id` when the session registered with one (the function's accepted detail
+members gain `auth` and `token_id`), and amp-api's ends for `token_revoked` are `remote.disable`.
 
 The harness also keeps a local log of remote ops (op, device, time, result), with no payloads.
 
@@ -1748,8 +2202,9 @@ The **relay's kill switch** (amp-relay scaled to 0, or `relay.enabled: false`) i
 stays `active`, the harness keeps trying (8.2) and the page shows "Laptop offline", and both resume when the relay
 is back. Sleep, network loss, a relay restart or rollout, and a relay outage of any length are the same.
 
-**Harness restart.** The harness has no chat resume: a chat started again is a new chat, with remote control
-off until `/remote` (R-M2: it is turned on per session by a local action). A chat that exits normally ends its
+**Harness restart.** (The interactive TUI; a daemon resumes its session, 12.6.) The harness has no chat resume: a
+chat started again is a new chat, with remote control off until `/remote` (R-M2: it is turned on per session by a
+local action). A chat that exits normally ends its
 session. A chat that is killed, or a reboot, leaves its session `active` and offline in AMP's list. Each running
 session holds a locked record in `<state>/remote-live/<session_id>.json` (0600; the AMP origin, session id and
 harness id, never a token); the OS drops the lock when the process dies. The next `/remote` on that computer
@@ -1768,6 +2223,75 @@ before the restart keep working without pairing again, because pins belong to th
   anyone else;
 - an org that wants the old behaviour sets an idle limit and a lifetime.
 
+### 12.6 A daemon keeps its identity across restarts (#6251)
+
+The agent container runs amp-harness in a **headless remote daemon mode** (decision doc): no terminal, configured by
+env, remote control on from the start. Its start, with `AMP_AGENT_TOKEN` set by the owner (8.4), is the local action
+that turns remote control on (R-M2): no `/remote` is typed. A daemon restarts (an image update, a crash, a node
+drain), and the people watching it must find it again without a new link. Three things stay stable.
+
+**1. The harness identity.** `harness_id` is the fingerprint of the harness key (section 2), so it is stable for as
+long as the key is. A daemon MUST keep its key, its pins (`remote-devices.json`) and its state directory on
+persistent storage: the file credential store (`AMP_CREDENTIAL_STORE=file`; there is no keychain in the container)
+under `$XDG_CONFIG_HOME/amp-harness/`, and `<state>` under `$XDG_STATE_HOME/amp-harness/`, both on the container's
+volume (the container ticket names the paths). A daemon whose key is gone mints a new one: that is a new harness,
+whose devices must be approved again (7.8); AMP still lists the old record until it is forgotten. The daemon
+publishes its identity to amp-api on every start (8.5.1, `mode: "daemon"`).
+
+**2. The remote session.** A daemon keeps one remote session and resumes it after a restart instead of
+registering a new one:
+
+- It keeps `<state>/remote-daemon.json` (0600): `{origin, project_id, session_id, harness_id, chat_session,
+  accepted_through}`, where `chat_session` names its local chat session file and `accepted_through` is the last
+  event seq the relay accepted. Never a token. It rewrites the file (atomically) when these change; it may lag
+  `accepted_through` by a few seconds.
+- **On start**, with a record for the same origin, project and `harness_id`: it refreshes the session's connect
+  token with the signed proof (`POST /relay/v1/sessions/:id/token`, 8.2), which works however long ago the last
+  token expired as long as the session is live. The refresh answer carries the additive member
+  **`accepted_through`** (the relay's last accepted seq for the session; 0 before any event). The daemon continues
+  the event seq at `accepted_through + 1`, opens the command stream and sends `hello`, `status`, `commands` (5.9.1)
+  and a `chat_event` `notice {level: "info", code: "harness_restarted", text: "The agent restarted."}`. It keeps
+  no command state from before: the nonce cache and `last_seq` per device start empty. So that no command signed
+  before the restart can be replayed into the new process, the harness refuses (`stale_ts`) every command whose
+  `ts` is earlier than the moment this process started, on top of the ±60 s window of 5.5. A device's next
+  command is signed after it sees the new `hello`, so it always passes.
+- Events it had signed but the relay hadn't accepted before the restart are lost; the `harness_restarted` notice
+  marks the place. A browser treats it like `events_dropped` (section 11): it clears the open run and asks for a
+  fresh latest history page (6.6.4), which the daemon builds from the same chat session file.
+- **When the session is gone** (`410`, the relay's `404`, `403 remote_disabled` that later clears): the daemon drops
+  the record and registers a new session (`POST /relay/v1/sessions` with `mode: "daemon"`, 8.2), and writes the new
+  record. The relay, when it registers a `daemon` session, ends every other live session of the same owner, the
+  same `harness_id` and the same project with the reason **`superseded`** (12.2), so a daemon shows as one live
+  session.
+- **Chat continuity.** The daemon reopens the same local chat session (`chat_session`) after a restart, so history
+  (6.6) continues across restarts and across new remote sessions. A new chat session is started only when the file
+  is missing or unreadable (the daemon says so in a notice).
+- The `remote-live/` lock records of 12.5 carry `mode`; an interactive `/remote` on the same computer never ends a
+  record whose `mode` is `daemon` (the daemon resumes it itself).
+
+**3. A stable address for viewers.**
+
+- **Same session:** after a restart the session id is unchanged. The page shows "Agent offline" while the daemon is
+  down and goes back online on its `hello`; the pins on both sides still apply. Nothing to re-find.
+- **New session:** `GET /api/sessions/by-harness/:harness_id?project_id=N` (relay, browser leg, owner only) answers
+  `200 {"session_id": "rs_…"}` with the owner's newest live session of that harness (and project, when given), or
+  `404 not_found`. The UI route **`/sessions/h/:harness_id`** calls it and then loads `/sessions/<session_id>` with a
+  full page load (the key gate of section 15). The Sessions page and the agent-token list (8.4.5) link to this
+  address for daemon harnesses, and a session page that gets `relay {type: "ended", reason: "superseded"}` offers
+  "Open the agent's new session" through it. Device pins belong to the harness install (7.7), so a device paired
+  before the restart drives the new session without pairing again; a browser pin is per `harness_id` too.
+
+**What changes on the wire** (all additive within v1, section 13):
+- `POST /relay/v1/sessions` takes optional `mode` (`"interactive"`, the default, or `"daemon"`) and `label` (0..64
+  chars); the relay stores them on the session row (8.5.4) and lists them (8.3 `GET /api/sessions`: `mode`, `label`,
+  and `auth`: `"oauth"` or `"agent_token"`).
+- `POST …/token` answers `accepted_through`.
+- `hello.harness` gains `mode` and `label`.
+- The end reasons `superseded` and `token_revoked` (12.2), the notice code `harness_restarted`.
+
+An interactive TUI keeps the behaviour of 12.5 (a new remote session per `/remote`, `mode: "interactive"`); it
+publishes its identity too (8.5.1), so AMP approval works for it.
+
 ## 13. Versioning and compatibility
 
 - **The envelope's `v` is the protocol major version.** This document is `v: 1`. A receiver MUST refuse any
@@ -1783,6 +2307,11 @@ before the restart keep working without pairing again, because pins belong to th
   - a new member in an existing command's body, **only** under an advertised op that defines it: `prompt`'s
     `attachments` exists only when `attach` is in `hello.ops` (#6249, 5.9.5), so a harness that predates it
     never receives it
+- #6251's additions are all of these kinds: the `pair_result.via`, `hello.harness.mode`/`label` and token-refresh
+  `accepted_through` members, the register members `mode`/`label` (a relay that predates them ignores them), the
+  `device_request` stream frame (a harness ignores an unknown frame), new end reasons (12.2: unknown reasons are
+  shown, never retried), new signing domains for new messages, and new amp-api routes. An older relay refuses an
+  `aat_` token (`401`), so a daemon needs a relay with #6251.
 - **Breaking** (needs `v: 2`): any change to the signing input, canonicalization, the envelope members, the
   meaning of an existing field, or the strictness of command bodies.
 - **Harness leg URL versioning:** `/relay/v1/`. A future `/relay/v2/` may live alongside it. Register negotiates
@@ -2006,6 +2535,46 @@ sequenceDiagram
   Note over R: relay backstop (org limits only): idle + 60 s or expires_at, it ends the session itself
 ```
 
+### 14.7 Daemon with an agent token, device approved in AMP, restart (#6251)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor O as Owner (AMP web UI)
+  participant B as Browser (phone)
+  participant A as amp-api
+  participant R as amp-relay
+  participant H as amp-harness daemon
+  O->>A: POST /api/agent-tokens {name, expires_in_days} (cookie, Channel ui)
+  A-->>O: 201 {token, secret: aat_…} (shown once, set as AMP_AGENT_TOKEN)
+  H->>A: PUT /harness/v1/harnesses/:hid {proof signed by the harness key} (Bearer aat_)
+  H->>R: POST /relay/v1/sessions {…, mode: daemon} (Bearer aat_)
+  R->>R: relay_agent_token_principal(hash) → owner, policy, limits, end older daemon sessions (superseded)
+  R-->>H: 201 {session_id, connect_token}
+  H->>R: GET …/commands, POST events [hello, status, commands]
+  B->>R: GET /api/sessions/:id (or /sessions/h/:hid)
+  B->>A: GET /api/remote/harnesses (harness_pub, fp == hid)
+  B->>R: GET /api/sessions/:id/events (SSE)
+  B->>A: POST /api/remote/device-requests {request signed by the device key}
+  A->>R: ctl/device-request → event: device_request {request_id} (unsigned hint)
+  H->>A: GET /harness/v1/harnesses/:hid/device-requests (pending)
+  O->>A: POST /api/remote/device-requests/:rid/approve (shows the device fingerprint)
+  A->>R: ctl/device-request → event: device_request {request_id}
+  H->>A: GET …/device-requests (approved)
+  H->>H: 7.8.5 checks, pin the device (30 d)
+  H->>A: POST /harness/v1/device-requests/:rid/result {pinned}
+  H->>R: POST events [pair_result accepted (pairing_id = rid, via amp), status]
+  R-->>B: event: envelope pair_result
+  B->>B: verify with harness_pub from amp-api, pin the harness
+  Note over H: the container restarts
+  H->>A: PUT /harness/v1/harnesses/:hid
+  H->>R: POST …/token {proof} (Bearer aat_)
+  R-->>H: 200 {connect_token, accepted_through: 812}
+  H->>R: GET …/commands, POST events [hello seq 813, status, commands, notice harness_restarted]
+  R-->>B: relay online, envelopes
+  B->>R: POST commands {op: history, before: null}
+```
+
 ## 15. Notes for implementers
 
 **All teams**
@@ -2032,6 +2601,12 @@ sequenceDiagram
   changing the helper's behaviour for other routes.
 - Rate-limit `refused` audit rows; audit `remote.enable` and `remote.pair` fail closed (the audit insert is
   best effort everywhere else today).
+- #6251: `auth.IsAPIToken` stays `amp_`-only; add an `aat_` check next to it and route both through
+  `identityFromAPIToken` with the prefix-must-match-scope rule (8.4.3). The relay's lookup-only verifier keeps
+  refusing `amp_` without a read and calls `relay_agent_token_principal` for `aat_`. The relay's database role gets
+  `EXECUTE` on that function and **no** grant on `api_tokens`, `remote_harnesses` or `remote_device_requests`.
+  `/harness/v1/` sits on the MCP listener's mux behind the same `verifier.Middleware` as `/mcp`, outside the
+  streamable handler.
 
 **Rust (harness)**
 - Add `p256 = { version = "0.13", features = ["ecdsa", "sha256"] }` (or use ring/aws-lc-rs with the FIXED
@@ -2046,7 +2621,11 @@ sequenceDiagram
   the code, not derived from `slash.rs`), and their output is captured as text, never drawn in a TUI panel.
 - Remote prompt text goes to the agent as a user turn, **never** through `Shell::submit`'s slash-command
   routing.
-- Sanitize `device_name`, `email` and `user_agent` before printing them in the y/N prompt (section 7.5).
+- Sanitize `device_name`, `email` and `user_agent` before printing them in the y/N prompt (section 7.5), and in
+  the AMP device-request prompt (7.8.4).
+- #6251: `AMP_AGENT_TOKEN` replaces the OAuth login for MCP and the relay (8.4.3); the precondition that refuses
+  `AMP_TOKEN` stays. The daemon keeps `remote-daemon.json` (12.6) and runs 7.8.5 on every fetched request; it never
+  acts on a `device_request` frame's content.
 - `cost_usd_micros = (cost_usd * 1e6).round() as i64`.
 
 **TypeScript (amp-ui)**
@@ -2054,7 +2633,11 @@ sequenceDiagram
   stored as the `CryptoKeyPair` in IndexedDB. `subtle.sign({name: 'ECDSA', hash: 'SHA-256'}, …)` already
   returns P1363 `r‖s`.
 - The canonicalizer is a few lines (section 3.3). Use `Object.keys().sort()`, not `localeCompare`.
-- Treat every `relay` frame as unsigned status. Pin only from the link's `h` or an existing pin.
+- Treat every `relay` frame as unsigned status. Pin only from the link's `h`, an existing pin, or amp-api's
+  harness record after an accepted AMP request (7.8.5), never from the relay.
+- #6251: the device-request page and the AMP-wide approval prompt both show the device's display fingerprint;
+  approve is a deliberate click on the prompt, never automatic. The agent-token secret is shown once with a copy
+  button and never stored by the UI.
 - `EventSource` doesn't notice silence: reopen it after 60 s without a keepalive.
 - Strict CSP on `/sessions/:id` (no inline script, `connect-src 'self'`, no `unsafe-eval`). Render with the
   sanitizing Markdown component, without raw HTML or images.
