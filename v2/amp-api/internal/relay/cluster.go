@@ -135,6 +135,9 @@ func (rl *Relay) holder(ctx context.Context, id string) (string, error) {
 		}
 		if took {
 			slog.Info("remote session taken over", "session", id, "from", h.NodeID)
+			if h.NodeID != "" {
+				rl.tookOver(id)
+			}
 			return "", nil
 		}
 	}

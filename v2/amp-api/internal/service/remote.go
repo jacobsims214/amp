@@ -579,19 +579,32 @@ func (s *Service) ProveRemoteSession(ctx context.Context, sess *domain.RemoteSes
 // ending a session itself (the harness is authoritative; this is the backstop).
 const RemoteIdleGrace = 60 * time.Second
 
+// UnprovenScope is the part of the unproven sweep one relay replica runs
+// (#6321): Node is its api_nodes id ("" with one replica, which sweeps every
+// session) and Skip the sessions it took over from another replica within
+// the last domain.RemoteUnprovenAfter.
+type UnprovenScope struct {
+	Node string
+	Skip []string
+}
+
 // ExpireRemoteSessions ends sessions past their lifetime or idle limit (both
 // opt-in per org, #2424),
-// audited as remote.expire, and sessions whose owner lost access to the
+// audited as remote.expire, sessions that never proved themselves (reason
+// unproven, only those in scope), and sessions whose owner lost access to the
 // project (remote.disable, reason access_lost). The relay calls it periodically.
-func (s *Service) ExpireRemoteSessions(ctx context.Context, now time.Time) ([]domain.RemoteSession, error) {
+func (s *Service) ExpireRemoteSessions(ctx context.Context, now time.Time, scope UnprovenScope) ([]domain.RemoteSession, error) {
 	ended, err := s.Repo.EndExpiredRemoteSessions(ctx, now, RemoteIdleGrace)
 	if err != nil {
 		return nil, err
 	}
 	s.remoteEnded(ctx, authz.Principal{}, ended, domain.AuditRemoteExpire)
 	// Registrations that never signed an envelope (#6305): they can't pile up
-	// against the live-session limit.
-	unproven, err := s.Repo.EndUnprovenRemoteSessions(ctx, now.Add(-domain.RemoteUnprovenAfter))
+	// against the live-session limit. Each replica ends only the sessions it
+	// could have proven (#6321), so one from before #6251 keeps its own
+	// during a rolling update.
+	unproven, err := s.Repo.EndUnprovenRemoteSessions(ctx, now.Add(-domain.RemoteUnprovenAfter),
+		scope.Node, domain.RemoteUnprovenAfter, scope.Skip)
 	if err != nil {
 		return ended, err
 	}

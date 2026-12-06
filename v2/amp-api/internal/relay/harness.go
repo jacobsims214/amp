@@ -200,12 +200,12 @@ func (rl *Relay) register(w http.ResponseWriter, r *http.Request) {
 		"connect_token_expires_at_ms": ms(exp),
 		"started_at_ms":               ms(sess.StartedAt),
 		// null: no lifetime / no idle limit, the default (#2424).
-		"expires_at_ms":               msOrNull(sess.ExpiresAt),
-		"idle_timeout_s":              idleSeconds(pol),
-		"device_pin_max_days":         pol.DevicePinDays,
-		"heartbeat_interval_s":        20,
-		"keepalive_interval_s":        int(rl.cfg.Keepalive / time.Second),
-		"session_url":                 rl.cfg.AppURL + "/sessions/" + sess.ID,
+		"expires_at_ms":        msOrNull(sess.ExpiresAt),
+		"idle_timeout_s":       idleSeconds(pol),
+		"device_pin_max_days":  pol.DevicePinDays,
+		"heartbeat_interval_s": 20,
+		"keepalive_interval_s": int(rl.cfg.Keepalive / time.Second),
+		"session_url":          rl.cfg.AppURL + "/sessions/" + sess.ID,
 		"limits": map[string]int{
 			"command_bytes": MaxCommandBytes, "event_bytes": MaxEventBytes, "batch_bytes": MaxBatchBytes,
 			"batch_events": MaxBatchEvents, "prompts_per_min": 20, "ops_per_min": 120, "viewers": MaxViewers,
@@ -402,6 +402,9 @@ func (rl *Relay) commandStream(w http.ResponseWriter, r *http.Request, sess *dom
 	var err error
 	if rl.cfg.Node != "" {
 		held, err = rl.repo.ClaimRemoteSession(ctx, sess.ID, rl.cfg.Node)
+		if held && sess.HolderNode != nil && *sess.HolderNode != "" && *sess.HolderNode != rl.cfg.Node {
+			rl.tookOver(sess.ID)
+		}
 	} else {
 		held, err = rl.repo.TouchRemoteHeartbeat(ctx, sess.ID)
 	}

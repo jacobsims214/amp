@@ -403,8 +403,26 @@ func (r *Repo) ProveRemoteSession(ctx context.Context, id string) (proved bool, 
 
 // EndUnprovenRemoteSessions ends (reason unproven) the live sessions that
 // started at or before cutoff and still have no accepted envelope (#6305).
-func (r *Repo) EndUnprovenRemoteSessions(ctx context.Context, cutoff time.Time) ([]domain.RemoteSession, error) {
-	return r.endRemoteSessions(ctx, `proven_at IS NULL AND started_at <= $2`, domain.RemoteEndUnproven, cutoff)
+//
+// With node set (a relay replica's api_nodes id, CLUSTER_MODE on) it ends
+// only the sessions that replica could have proven (#6321): those it holds,
+// those with no holder, and those whose holder hasn't heartbeated for
+// deadFor (the replica is gone and nobody took the session over). A session
+// another live replica holds is skipped: during a rolling update that may be
+// a replica from before #6251, which never sets proven_at. skip lists
+// sessions the caller took over from another replica within the last 120 s;
+// their 120 s to prove themselves start at the takeover. An empty node (one
+// replica) ends every unproven session past cutoff, as before.
+func (r *Repo) EndUnprovenRemoteSessions(ctx context.Context, cutoff time.Time, node string, deadFor time.Duration, skip []string) ([]domain.RemoteSession, error) {
+	if skip == nil {
+		skip = []string{} // id = ANY(NULL) would skip every row
+	}
+	return r.endRemoteSessions(ctx, `proven_at IS NULL AND started_at <= $2
+		AND ($3 = '' OR remote_sessions.holder_node IS NULL OR remote_sessions.holder_node = $3 OR NOT EXISTS (
+			SELECT 1 FROM api_nodes n WHERE n.id = remote_sessions.holder_node
+			  AND n.heartbeat_at > NOW() - $4::float8 * interval '1 second'))
+		AND NOT (id = ANY($5::text[]))`,
+		domain.RemoteEndUnproven, cutoff, node, deadFor.Seconds(), skip)
 }
 
 // LatestProvenRemoteSession is the id of ownerUserID's newest live, proven

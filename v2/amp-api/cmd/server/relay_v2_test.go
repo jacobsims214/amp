@@ -10,10 +10,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simstech/amp-api/internal/domain"
 )
 
@@ -392,4 +394,73 @@ func TestRelayV2_UnprovenSessionsExpire(t *testing.T) {
 	if st != 410 || body["reason"] != domain.RemoteEndUnproven {
 		t.Fatalf("the unproven session's token: %d %v", st, body)
 	}
+}
+
+// The unproven sweep is per replica (#6321): during a rolling update a relay
+// from before #6251 never proves its sessions, so a new replica ends only the
+// unproven sessions it holds, those of a replica gone for 120 s, and those it
+// took over once they've had 120 s here to prove themselves.
+func TestRelayV2_UnprovenSweepIsPerHolder(t *testing.T) {
+	ctx := context.Background()
+	a, b := twoRelays(t)
+	active := func(id string) bool {
+		t.Helper()
+		got, err := a.w.s.repo.GetRemoteSession(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Active()
+	}
+	endedUnproven := func(what, id string) {
+		t.Helper()
+		got, err := a.w.s.repo.GetRemoteSession(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Active() || got.EndReason == nil || *got.EndReason != domain.RemoteEndUnproven {
+			t.Fatalf("%s: %+v", what, got)
+		}
+	}
+
+	// A stands in for an old replica: its session never gets proven_at.
+	onA := a.register(t, "alice")
+	onB := b.register(t, "alice")
+	a.clock.Add(domain.RemoteUnprovenAfter + time.Second)
+	b.rl.ExpireNow(ctx)
+	if !active(onA.id) {
+		t.Fatal("B's sweep ended an unproven session A holds")
+	}
+	endedUnproven("B's own unproven session", onB.id)
+	// A running this code still ends its own.
+	a.rl.ExpireNow(ctx)
+	endedUnproven("A's own unproven session, swept by A", onA.id)
+
+	// A dies. One of its sessions is taken over by B (the harness reconnects
+	// there), the other is orphaned.
+	taken := a.register(t, "alice")
+	orphan := a.register(t, "alice")
+	a.crash()
+	db, err := pgx.Connect(ctx, os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(ctx)
+	if _, err := db.Exec(ctx, `UPDATE api_nodes SET heartbeat_at = NOW() - interval '1 hour' WHERE id = $1`,
+		a.node.ID()); err != nil {
+		t.Fatal(err)
+	}
+	// Both are past 120 s when the harness reaches B.
+	b.clock.Add(domain.RemoteUnprovenAfter + time.Second)
+	taken.via(b.relayEnv).connect(t)
+	if h := holderOf(t, b.relayEnv, taken.id); h != b.node.ID() {
+		t.Fatalf("holder after the takeover: %q", h)
+	}
+	b.rl.ExpireNow(ctx)
+	endedUnproven("a session held by a replica gone for 120 s", orphan.id)
+	if !active(taken.id) {
+		t.Fatal("a session B just took over ended before it had 120 s to prove itself there")
+	}
+	b.clock.Add(domain.RemoteUnprovenAfter + time.Second)
+	b.rl.ExpireNow(ctx)
+	endedUnproven("a taken-over session 120 s after the takeover", taken.id)
 }
