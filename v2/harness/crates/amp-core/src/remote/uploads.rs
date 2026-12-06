@@ -41,6 +41,16 @@ pub const DISK_MAX: u64 = 100 * 1024 * 1024;
 pub const KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 /// The safe name is cut to this many bytes.
 pub const SAFE_NAME_MAX: usize = 100;
+/// The uploads root's name in the state dir: `<state>/uploads`.
+pub const UPLOADS_DIR: &str = "uploads";
+
+/// The directory the remote link fills for the chat that writes `session_file`:
+/// `<state>/uploads/<session_dir_name(file stem)>`. The tool policy lets that chat read it
+/// (#6317). `None` when the file has no stem.
+pub fn session_uploads_dir(state: &Path, session_file: &Path) -> Option<PathBuf> {
+    let stem = session_file.file_stem()?.to_string_lossy();
+    Some(state.join(UPLOADS_DIR).join(session_dir_name(&stem)))
+}
 
 /// The name on disk for a device's `name`: its last path component, every character outside
 /// `[A-Za-z0-9._-]` replaced by `_`, no leading `.`, cut to 100 bytes; `file` when nothing is

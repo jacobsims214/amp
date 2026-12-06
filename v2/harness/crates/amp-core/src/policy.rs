@@ -88,6 +88,24 @@
 //! link inside the worktree that points outside it all count as outside, and the globs see the
 //! path of the file that would really be written.
 //!
+//! # Remote uploads (#6317)
+//!
+//! Files a paired device attaches to a prompt land in `<state>/uploads/<chat session>/` and the
+//! model gets their absolute paths (`architecture/remote-control-attachments-harness.md`). That
+//! area is fenced off by the harness, whatever the role's rules say
+//! ([`ToolPolicy::set_uploads`]):
+//! - `read`, `grep`, `find` and `ls` of a path in the session's own uploads directory are
+//!   allowed without consulting any rule, so a role whose file tools are confined to its worktree
+//!   can still open what was attached to its own prompts;
+//! - a path anywhere else under `<state>/uploads` (another chat session's directory, or the
+//!   uploads root itself) is refused for those tools ([`DenialReason::OtherUploads`]);
+//! - `edit` and `write` anywhere under `<state>/uploads`, the session's own directory included,
+//!   are refused ([`DenialReason::UploadsReadOnly`]), even with `edit` and `external_directory`
+//!   allowed. The upload store alone writes and deletes there.
+//!
+//! Only the chat (a primary role) gets an own directory; workers run in their own sessions and
+//! get the fence without one. The shell is not fenced: `bash` rules decide what it may touch.
+//!
 //! rpi-tools has no `webfetch`, `websearch`, `todowrite` or `question` tool, so those rules only
 //! matter if a later ticket adds such a tool.
 
@@ -776,6 +794,10 @@ pub enum DenialReason {
     Unparseable,
     /// The call is missing the argument the policy checks (e.g. no `command`).
     BadArguments,
+    /// `edit`/`write` under the remote uploads root (#6317): uploads are read-only to tools.
+    UploadsReadOnly,
+    /// A read tool on remote uploads that aren't this chat session's (#6317).
+    OtherUploads,
 }
 
 impl fmt::Display for Denial {
@@ -835,6 +857,19 @@ impl fmt::Display for Denial {
                  plainly, one per line or joined with && or ;. {tail}",
                 self.subject
             ),
+            DenialReason::UploadsReadOnly => write!(
+                f,
+                "{who}: `{}` is in the harness's remote uploads directory, which file tools may \
+                 read but never change. Copy the file into your working directory first if you \
+                 need to edit it. {tail}",
+                self.subject
+            ),
+            DenialReason::OtherUploads => write!(
+                f,
+                "{who}: `{}` holds files uploaded to another chat session; only this session's \
+                 own uploads can be read. {tail}",
+                self.subject
+            ),
             DenialReason::BadArguments => write!(
                 f,
                 "{who}: `{}` was called without the argument its `{}` rule checks. {tail}",
@@ -892,6 +927,23 @@ pub struct ToolPolicy {
     /// Model-facing `mcp__…` name -> `<server>/<tool>` (the server's own tool name), as the hub
     /// named the tools this session was given. Shared by clones.
     mcp_subjects: Arc<RwLock<std::collections::HashMap<String, String>>>,
+    /// The remote uploads fence ([`Self::set_uploads`], #6317). Shared by clones.
+    uploads: Arc<RwLock<Option<UploadsFence>>>,
+}
+
+/// `<state>/uploads` and, for the chat, its own directory in it.
+#[derive(Debug, Clone)]
+struct UploadsFence {
+    root: PathBuf,
+    own: Option<PathBuf>,
+}
+
+/// Where a path falls relative to the [`UploadsFence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadsArea {
+    Outside,
+    Own,
+    Other,
 }
 
 impl Clone for ToolPolicy {
@@ -902,6 +954,7 @@ impl Clone for ToolPolicy {
             policy: std::sync::RwLock::new(self.policy()),
             root: self.root.clone(),
             mcp_subjects: Arc::clone(&self.mcp_subjects),
+            uploads: Arc::clone(&self.uploads),
         }
     }
 }
@@ -923,6 +976,38 @@ impl ToolPolicy {
             policy: std::sync::RwLock::new(policy),
             root: lexical_normalize(&root.into()),
             mcp_subjects: Arc::default(),
+            uploads: Arc::default(),
+        }
+    }
+
+    /// Fences off the remote uploads root `root` (`<state>/uploads`, #6317): file tools never
+    /// write under it and read only inside `own` (the chat session's own directory in it, `None`
+    /// for none). Replaces any earlier fence, for every clone of this policy.
+    pub fn set_uploads(&self, root: impl Into<PathBuf>, own: Option<PathBuf>) {
+        let fence = UploadsFence {
+            root: lexical_normalize(&root.into()),
+            own: own.map(|p| lexical_normalize(&p)),
+        };
+        *self.uploads.write().unwrap_or_else(|e| e.into_inner()) = Some(fence);
+    }
+
+    /// Where the resolved path `abs` falls relative to the uploads fence.
+    fn uploads_area(&self, abs: &Path) -> UploadsArea {
+        let guard = self.uploads.read().unwrap_or_else(|e| e.into_inner());
+        let Some(fence) = guard.as_ref() else {
+            return UploadsArea::Outside;
+        };
+        let real = resolve_symlinks(abs);
+        // Resolved per call, like the root: the directories appear with the first upload.
+        if let Some(own) = &fence.own
+            && real.starts_with(resolve_symlinks(own))
+        {
+            return UploadsArea::Own;
+        }
+        if real.starts_with(resolve_symlinks(&fence.root)) {
+            UploadsArea::Other
+        } else {
+            UploadsArea::Outside
         }
     }
 
@@ -1077,7 +1162,12 @@ impl ToolPolicy {
             }
             "edit" | "write" => {
                 let raw = str_arg(args, &["path", "file_path", "filePath"]).ok_or_else(missing)?;
-                let (inside, rel) = self.classify(&resolve_tool_path(&self.root, raw));
+                let abs = resolve_tool_path(&self.root, raw);
+                if self.uploads_area(&abs) != UploadsArea::Outside {
+                    let subject = resolve_symlinks(&abs).to_string_lossy().replace('\\', "/");
+                    return Err(deny(subject, DenialReason::UploadsReadOnly));
+                }
+                let (inside, rel) = self.classify(&abs);
                 let mut checks = Vec::new();
                 if !inside {
                     checks.push(Check::new("external_directory", rel.clone()));
@@ -1098,12 +1188,24 @@ impl ToolPolicy {
                 "websearch",
                 str_arg(args, &["query"]).unwrap_or("*"),
             )],
-            "read" | "grep" | "find" | "ls" => {
-                let subject = str_arg(args, &["path", "file_path"])
-                    .map(|p| self.classify(&resolve_read_tool_path(&self.root, p)).1)
-                    .unwrap_or_else(|| "*".into());
-                vec![Check::new(permission, subject)]
-            }
+            "read" | "grep" | "find" | "ls" => match str_arg(args, &["path", "file_path"]) {
+                Some(raw) => {
+                    let abs = resolve_read_tool_path(&self.root, raw);
+                    match self.uploads_area(&abs) {
+                        // This chat's own uploads: readable whatever the read rules say.
+                        UploadsArea::Own => Vec::new(),
+                        UploadsArea::Other => {
+                            let subject =
+                                resolve_symlinks(&abs).to_string_lossy().replace('\\', "/");
+                            return Err(deny(subject, DenialReason::OtherUploads));
+                        }
+                        UploadsArea::Outside => {
+                            vec![Check::new(permission, self.classify(&abs).1)]
+                        }
+                    }
+                }
+                None => vec![Check::new(permission, "*")],
+            },
             _ => match self.mcp_subject(tool) {
                 Some(subject) => vec![
                     Check::new(MCP_PERMISSION, subject),

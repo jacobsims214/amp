@@ -1954,3 +1954,112 @@ fn dispatch_effect_reports_agents_the_manager_can_dispatch_at_once() {
     assert_eq!(dispatch_effect(manager, reg.get("helper").unwrap()), None);
     assert_eq!(dispatch_effect(manager, manager), None);
 }
+
+/// #6317: a chat whose read tools are confined to its worktree still reads its own remote uploads
+/// (`<state>/uploads/<session>/`), never another session's, and never writes or edits there,
+/// even with `edit` and `external_directory` allowed.
+#[test]
+fn own_remote_uploads_are_readable_but_never_writable() {
+    use amp_core::remote::uploads::{UPLOADS_DIR, session_uploads_dir};
+
+    let base = path_scratch("remote-uploads");
+    let root = base.join("wt");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    let state = base.join("state");
+    let own = session_uploads_dir(&state, &base.join("sessions/chat-1.jsonl")).unwrap();
+    assert_eq!(own, state.join(UPLOADS_DIR).join("chat-1"));
+    let other = state.join(UPLOADS_DIR).join("chat-2");
+    for dir in [&own, &other] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("u1-photo.png"), b"png").unwrap();
+    }
+    let own_file = own.join("u1-photo.png").display().to_string();
+    let other_file = other.join("u1-photo.png").display().to_string();
+    let read = |p: &ToolPolicy, tool: &str, path: &str| {
+        p.check(tool, &json!({"path": path, "pattern": "x"}))
+            .map_err(|d| d.reason)
+    };
+
+    // `read: {"*": deny, "docs/**": allow}`: confined to the worktree's docs.
+    let p = edit_policy(&root);
+    // Before the fence: the upload is just a path outside the worktree, denied by the rules.
+    assert_eq!(read(&p, "read", &own_file), Err(DenialReason::Deny));
+    p.set_uploads(state.join(UPLOADS_DIR), Some(own.clone()));
+    // A clone (what the MCP hub holds) shares the fence.
+    let clone = p.clone();
+    for p in [&p, &clone] {
+        for tool in ["read", "grep", "find", "ls"] {
+            assert_eq!(read(p, tool, &own_file), Ok(()), "{tool} own file");
+            assert_eq!(
+                read(p, tool, &own.display().to_string()),
+                Ok(()),
+                "{tool} own dir"
+            );
+            assert_eq!(
+                read(p, tool, &other_file),
+                Err(DenialReason::OtherUploads),
+                "{tool} other session"
+            );
+        }
+        // The uploads root lists every session: refused too.
+        assert_eq!(
+            read(p, "ls", &state.join(UPLOADS_DIR).display().to_string()),
+            Err(DenialReason::OtherUploads)
+        );
+        // `..` out of the own directory into another session's is resolved first.
+        let climb = format!("{}/../chat-2/u1-photo.png", own.display());
+        assert_eq!(read(p, "read", &climb), Err(DenialReason::OtherUploads));
+        // Rules still apply outside the fence.
+        assert_eq!(read(p, "read", "docs/a.md"), Ok(()));
+        assert_eq!(read(p, "read", "src/a.rs"), Err(DenialReason::Deny));
+    }
+
+    // Writes and edits: refused in the own directory, a new file there, and other sessions'.
+    let allow_all = Policy::parse(Some(&json!({
+        "edit": "allow",
+        "external_directory": "allow",
+    })))
+    .unwrap();
+    let chat = ToolPolicy::new("amp-manager", false, allow_all, &root);
+    chat.set_uploads(state.join(UPLOADS_DIR), Some(own.clone()));
+    let new_file = own.join("new.txt").display().to_string();
+    for path in [&own_file, &new_file, &other_file] {
+        for (tool, args) in [
+            ("write", json!({"path": path, "content": "x"})),
+            (
+                "edit",
+                json!({"path": path, "oldText": "png", "newText": "x"}),
+            ),
+        ] {
+            let d = chat.check(tool, &args).unwrap_err();
+            assert_eq!(d.reason, DenialReason::UploadsReadOnly, "{tool} {path}");
+            assert!(d.to_string().contains("read but never change"), "{d}");
+        }
+    }
+    // A link in the worktree that points into the uploads is followed.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&own, root.join("up")).unwrap();
+        let d = chat
+            .check("write", &json!({"path": "up/u1-photo.png", "content": ""}))
+            .unwrap_err();
+        assert_eq!(d.reason, DenialReason::UploadsReadOnly);
+    }
+    // Outside the fence the rules decide as before.
+    assert!(
+        chat.check("write", &json!({"path": "src/a.rs", "content": ""}))
+            .is_ok()
+    );
+
+    // A worker: the fence with no own directory reads no uploads at all.
+    let worker = registry()
+        .get("amp-worker-backend")
+        .unwrap()
+        .tool_policy(&root);
+    assert_eq!(read(&worker, "read", &own_file), Ok(()));
+    worker.set_uploads(state.join(UPLOADS_DIR), None);
+    assert_eq!(
+        read(&worker, "read", &own_file),
+        Err(DenialReason::OtherUploads)
+    );
+}

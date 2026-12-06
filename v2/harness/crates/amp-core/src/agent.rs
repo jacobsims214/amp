@@ -1035,6 +1035,19 @@ impl Runtime {
             SessionKind::Existing { replay, .. } => Some(*replay),
             _ => None,
         };
+        // #6317: remote uploads are read-only to file tools, and only the chat reads its own
+        // (`<state>/uploads/<session file stem>`, the directory the remote link fills for it).
+        policy.set_uploads(
+            self.state_dir.join(crate::remote::uploads::UPLOADS_DIR),
+            role.primary
+                .then(|| {
+                    crate::remote::uploads::session_uploads_dir(
+                        &self.state_dir,
+                        session_file.as_deref()?,
+                    )
+                })
+                .flatten(),
+        );
 
         let repeat = crate::repeat::RepeatGuard::default();
         let options = AgentHarnessOptions {
