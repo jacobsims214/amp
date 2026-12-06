@@ -569,7 +569,7 @@ fn confirm_channel() -> (
 
 /// Puts each MCP hub change in the transcript until the hub goes away. A server's failure is
 /// shown once, and again only when it changes (#2334): every reload retries a stopped server.
-async fn forward_mcp_events(
+pub(crate) async fn forward_mcp_events(
     mut rx: tokio::sync::broadcast::Receiver<amp_core::mcp_hub::HubEvent>,
     notes: amp_tui::Notifier,
 ) {
@@ -591,7 +591,11 @@ async fn forward_mcp_events(
 /// The offline session's background retry (#2178): connect with backoff until it works, or until
 /// `/server` connected the session first. Each failure is quiet unless it changed kind (refused,
 /// then host not found…); the header's dot stays red meanwhile.
-async fn retry_offline(switcher: Arc<Switcher>, notes: Notifier, connected: Arc<AtomicBool>) {
+pub(crate) async fn retry_offline(
+    switcher: Arc<Switcher>,
+    notes: Notifier,
+    connected: Arc<AtomicBool>,
+) {
     let mut wait = RETRY_FIRST;
     let mut last_kind = None;
     loop {
@@ -773,7 +777,7 @@ fn load_wake_limit(args: &ChatArgs) -> Result<(usize, Duration), CliError> {
 }
 
 /// [`load_wake_limit`]'s resolution, as the arguments [`amp_tui::Shell::set_wake_limit`] takes.
-fn wake_limit_from(
+pub(crate) fn wake_limit_from(
     env: &dyn Fn(&str) -> Option<String>,
     config: Option<&str>,
 ) -> Result<(usize, Duration), String> {
@@ -944,7 +948,7 @@ const MARKER_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// The banner's warning when `.amp.json` was made for another server or names another project
 /// than this server's (#2206). Asks AMP for the project's name only when the marker could
 /// disagree with it (it has an `amp_api` or a name), within [`MARKER_CHECK_TIMEOUT`].
-async fn marker_warning(s: &session::Session) -> Option<String> {
+pub(crate) async fn marker_warning(s: &session::Session) -> Option<String> {
     let marker = s.project.as_ref()?;
     let url = s.rt.mcp.session().url.clone();
     let server_name =
@@ -972,7 +976,7 @@ async fn marker_warning(s: &session::Session) -> Option<String> {
     })
 }
 
-fn shell_info(s: &session::Session, marker_warning: Option<&str>) -> ShellInfo {
+pub(crate) fn shell_info(s: &session::Session, marker_warning: Option<&str>) -> ShellInfo {
     let resolved = &s.agent.resolved;
     let mcp = s.rt.mcp.session();
     let project = banner_project(s.project.as_ref(), &s.cwd);

@@ -5,6 +5,7 @@
 //! - M2-3: `config show` (providers and the provider/model each role resolves to).
 //! - M2-4: `run -p "..." [--json]`: a headless agent run (the manager by default).
 //! - M2-7: no subcommand opens the chat TUI with the manager (`amp_tui`).
+//! - AMP #6259: `serve`: the same chat headless, as a daemon driven by remote control.
 //! - M3-3: hidden `debug render-chrome` prints the chat's AMP header and status line.
 //!
 //! - M4-1: `init` and the first run of the chat (server, login, project, provider key).
@@ -44,6 +45,7 @@ mod reload;
 mod remote;
 mod roster;
 mod run;
+mod serve;
 mod server_cmd;
 mod session;
 mod setup;
@@ -136,6 +138,9 @@ enum Command {
     Tickets(tickets::TicketsCommand),
     /// Run an agent headless on one prompt (the manager by default).
     Run(run::RunArgs),
+    /// Run the manager chat as a headless daemon: no terminal, input only from remote control
+    /// (turned on at start), JSON-line logs on stdout. SIGTERM stops it.
+    Serve(serve::ServeArgs),
     /// Providers, models and the model each role runs on.
     #[command(subcommand)]
     Config(config_cmd::ConfigCommand),
@@ -244,6 +249,7 @@ async fn main() -> ExitCode {
         Some(Command::Whoami(args)) => whoami::run(args.conn, args.json).await,
         Some(Command::Tickets(command)) => tickets::run(command).await,
         Some(Command::Run(args)) => run::run(args).await,
+        Some(Command::Serve(args)) => serve::run(args).await,
         Some(Command::Config(command)) => config_cmd::run(command).await,
         Some(Command::Models(command)) => {
             // #2310: what the person writes into the repo layer is trusted as written.
