@@ -285,6 +285,10 @@ type RemoteRegistration struct {
 	ProtocolVersion int
 	// Node is the replica taking the session (api_nodes id), if known.
 	Node string
+	// Mode is domain.RemoteModeInteractive (default) or RemoteModeDaemon;
+	// Label is the display label (0..64 chars), "" for none (12.6).
+	Mode  string
+	Label string
 }
 
 // RemoteFingerprint is a public key's fingerprint: b64u (no padding) of the
@@ -375,6 +379,8 @@ func (s *Service) EnableRemoteSession(ctx context.Context, p authz.Principal, re
 		HarnessID: reg.HarnessID, HarnessPub: reg.HarnessPub, ProtocolVersion: reg.ProtocolVersion,
 		// No lifetime unless the org set one (#2424).
 		ExpiresAt: pol.SessionExpiry(time.Now()),
+		Mode:      reg.Mode,
+		Label:     clip(reg.Label, 256),
 	}
 	if reg.Node != "" {
 		sess.HolderNode = &reg.Node
@@ -512,6 +518,20 @@ func (s *Service) endRemoteAfterAccessChange(ctx context.Context, p authz.Princi
 	}
 }
 
+// ProveRemoteSession records that the relay accepted sess's first envelope,
+// verified with the registered harness key (#6305), and ends the older
+// daemon sessions it supersedes (reason superseded, audited as
+// remote.disable with no actor) so their streams close. It reports whether
+// this call proved the session (false when it already was).
+func (s *Service) ProveRemoteSession(ctx context.Context, sess *domain.RemoteSession) (bool, error) {
+	proved, superseded, err := s.Repo.ProveRemoteSession(ctx, sess.ID)
+	if err != nil {
+		return false, err
+	}
+	s.remoteEnded(ctx, authz.Principal{}, superseded, domain.AuditRemoteDisable)
+	return proved, nil
+}
+
 // RemoteIdleGrace is how long past the idle timeout the relay waits before
 // ending a session itself (the harness is authoritative; this is the backstop).
 const RemoteIdleGrace = 60 * time.Second
@@ -526,6 +546,14 @@ func (s *Service) ExpireRemoteSessions(ctx context.Context, now time.Time) ([]do
 		return nil, err
 	}
 	s.remoteEnded(ctx, authz.Principal{}, ended, domain.AuditRemoteExpire)
+	// Registrations that never signed an envelope (#6305): they can't pile up
+	// against the live-session limit.
+	unproven, err := s.Repo.EndUnprovenRemoteSessions(ctx, now.Add(-domain.RemoteUnprovenAfter))
+	if err != nil {
+		return ended, err
+	}
+	s.remoteEnded(ctx, authz.Principal{}, unproven, domain.AuditRemoteDisable)
+	ended = append(ended, unproven...)
 	// The backstop for access lost by any route (a team or org change made
 	// while amp-api couldn't end the session, or a direct database edit).
 	lost, err := s.EndRemoteWithoutAccess(ctx, authz.Principal{})

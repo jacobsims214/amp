@@ -30,6 +30,13 @@ const (
 	RemoteEndIdle        = "idle"
 	RemoteEndExpired     = "expired"
 	RemoteEndKilled      = "killed"
+	// RemoteEndSuperseded: a newer daemon session of the same harness and
+	// project proved the harness key (its first envelope was accepted,
+	// protocol 12.6, #6305).
+	RemoteEndSuperseded = "superseded"
+	// RemoteEndUnproven: no envelope was accepted within RemoteUnprovenAfter
+	// of registration (protocol 8.2, #6305).
+	RemoteEndUnproven = "unproven"
 )
 
 // A session has no time limit by default (#2424, user decision 2026-10-26:
@@ -55,6 +62,17 @@ type RemoteStatusMeta struct {
 
 // RemoteMaxLiveSessions is how many live sessions one user may have.
 const RemoteMaxLiveSessions = 5
+
+// RemoteUnprovenAfter is how long a registered session may go without an
+// accepted envelope before it ends with reason unproven (protocol 8.2, #6305).
+const RemoteUnprovenAfter = 120 * time.Second
+
+// Registration modes (protocol 8.2, 12.6): a TUI's /remote, or the headless
+// daemon that keeps its session across restarts.
+const (
+	RemoteModeInteractive = "interactive"
+	RemoteModeDaemon      = "daemon"
+)
 
 // RemoteSession is one `/remote` on a laptop: a row in remote_sessions.
 type RemoteSession struct {
@@ -87,6 +105,13 @@ type RemoteSession struct {
 	// ConnectTokenExpiresAt is when the current connect token stops working.
 	// The token's hash is never read back out of the store.
 	ConnectTokenExpiresAt *time.Time `json:"-"`
+	// Mode is RemoteModeInteractive or RemoteModeDaemon, Label the display
+	// label sent at registration (protocol 12.6, #6251).
+	Mode  string `json:"mode"`
+	Label string `json:"label"` // "" when unset
+	// ProvenAt is when the relay accepted the session's first envelope,
+	// verified with the registered harness key (#6305); nil until then.
+	ProvenAt *time.Time `json:"proven_at,omitempty"`
 }
 
 // Active reports whether the session hasn't ended.
@@ -183,6 +208,11 @@ const (
 	AuditRemoteRefused      = "remote.refused"
 	AuditRemotePolicySet    = "remote.policy.set"
 	AuditRemoteKill         = "remote.kill"
+	// #6249 (protocol 5.9, 6.6.6, 12.4): forwarded slash, answer and history
+	// commands. A forwarded attach start is AuditRemoteAttach with {size}.
+	AuditRemoteSlash   = "remote.slash"
+	AuditRemoteAnswer  = "remote.answer"
+	AuditRemoteHistory = "remote.history"
 )
 
 // Error codes of the remote control API (protocol 9.1), sent as the "code"

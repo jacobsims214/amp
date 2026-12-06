@@ -14,9 +14,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simstech/amp-api/internal/authz"
 	"github.com/simstech/amp-api/internal/domain"
@@ -85,7 +87,14 @@ type registerRequest struct {
 	OS               string `json:"os"`
 	HarnessVersion   string `json:"harness_version"`
 	ProjectID        int    `json:"project_id"`
+	// #6251 (12.6), optional: "interactive" (default) or "daemon", and a
+	// display label of 0..64 chars.
+	Mode  string `json:"mode"`
+	Label string `json:"label"`
 }
+
+// maxLabelChars is the longest registration label (12.6).
+const maxLabelChars = 64
 
 // register is POST /relay/v1/sessions: remote control on (`/remote`).
 func (rl *Relay) register(w http.ResponseWriter, r *http.Request) {
@@ -107,6 +116,17 @@ func (rl *Relay) register(w http.ResponseWriter, r *http.Request) {
 	var req registerRequest
 	if json.Unmarshal(body, &req) != nil || req.HarnessID == "" || req.HarnessPub == "" || req.ProjectID <= 0 {
 		writeErr(w, errf(400, CodeMalformed, "send protocol_versions, harness_id, harness_pub, host, os, harness_version and project_id"))
+		return
+	}
+	if req.Mode == "" {
+		req.Mode = domain.RemoteModeInteractive
+	}
+	if req.Mode != domain.RemoteModeInteractive && req.Mode != domain.RemoteModeDaemon {
+		writeErr(w, errf(400, CodeMalformed, `mode must be "interactive" or "daemon"`))
+		return
+	}
+	if utf8.RuneCountInString(req.Label) > maxLabelChars || !utf8.ValidString(req.Label) {
+		writeErr(w, errf(400, CodeMalformed, "label must be at most %d characters", maxLabelChars))
 		return
 	}
 	if !slices.Contains(req.ProtocolVersions, ProtocolVersion) {
@@ -139,12 +159,18 @@ func (rl *Relay) register(w http.ResponseWriter, r *http.Request) {
 		ProjectID: req.ProjectID, HarnessID: req.HarnessID, HarnessPub: req.HarnessPub,
 		Host: req.Host, OS: req.OS, HarnessVersion: req.HarnessVersion,
 		ProtocolVersion: ProtocolVersion, Node: rl.cfg.Node,
+		Mode: req.Mode, Label: req.Label,
 	})
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	rl.reg.Ensure(sess)
+	// The session starts here, so this replica knows its accepted_through
+	// (0) from the start (#6304).
+	live := rl.reg.Ensure(sess)
+	live.mu.Lock()
+	live.seqKnown = true
+	live.mu.Unlock()
 	tok, exp, err := rl.mintToken(ctx, sess)
 	if err != nil {
 		writeErr(w, err)
@@ -266,7 +292,45 @@ func (rl *Relay) refresh(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, serviceErr(sess, err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"connect_token": tok, "connect_token_expires_at_ms": ms(exp)})
+	// accepted_through (#6251, #6304): a number only when the session's
+	// holder has known it since the session started on it or since it took a
+	// batch as the new start; null otherwise (after a relay restart, a
+	// rollout or a failover), never 0 for "unknown".
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connect_token": tok, "connect_token_expires_at_ms": ms(exp),
+		"accepted_through": rl.acceptedThrough(ctx, sess),
+	})
+}
+
+// acceptedThrough is the session's accepted_through as its holder knows it,
+// or nil (JSON null) when the holder doesn't (#6304). A token refresh isn't
+// served on the holder, so on another replica this asks the holder.
+func (rl *Relay) acceptedThrough(ctx context.Context, sess *domain.RemoteSession) any {
+	if rl.cfg.Cluster != nil && !forwarded(ctx) {
+		addr, err := rl.holder(ctx, sess.ID)
+		if err != nil {
+			return nil
+		}
+		if addr != "" {
+			var out struct {
+				AcceptedThrough *int64 `json:"accepted_through"`
+			}
+			if err := rl.ctl(ctx, addr, http.MethodGet, "presence?id="+url.QueryEscape(sess.ID), nil, &out); err != nil ||
+				out.AcceptedThrough == nil {
+				return nil
+			}
+			return *out.AcceptedThrough
+		}
+	}
+	return rl.acceptedThroughHere(sess.ID)
+}
+
+func (rl *Relay) acceptedThroughHere(id string) any {
+	live := rl.reg.Get(id)
+	if live == nil {
+		return nil
+	}
+	return live.knownAcceptedThrough()
 }
 
 // ---- connect-token calls ----
@@ -362,8 +426,37 @@ func (rl *Relay) commandStream(w http.ResponseWriter, r *http.Request, sess *dom
 	slog.Info("remote harness disconnected", "session", sess.ID)
 }
 
-// eventOpsWithDevice are the event ops whose device_id may be set.
-var eventOpsWithDevice = []string{"ack", "refused", "pair_result"}
+// eventOpsWithDevice are the event ops whose device_id may be set: the
+// results for one device. Since #6245 a history_page too; `commands` (#6249)
+// is broadcast with a null device_id, like status.
+var eventOpsWithDevice = []string{"ack", "refused", "pair_result", "history_page"}
+
+// maxCommandsEntries bounds each list of a `commands` event (5.9.1).
+const maxCommandsEntries = 64
+
+// eventBodyOK applies the relay's own per-op limits on an accepted event:
+// a history_page's 512 KiB (6.6.6) and a commands event's 64 entries per list
+// (5.9.1). It returns the refusal code, or CodeOK.
+func eventBodyOK(env *Envelope, size int) string {
+	switch env.Op {
+	case "history_page":
+		if size > MaxHistoryPageBytes {
+			return CodeTooLarge
+		}
+	case "commands":
+		cmds, ok := env.Body["commands"].([]any)
+		if !ok || len(cmds) > maxCommandsEntries {
+			return CodeMalformed
+		}
+		if lo, present := env.Body["local_only"]; present {
+			list, ok := lo.([]any)
+			if !ok || len(list) > maxCommandsEntries {
+				return CodeMalformed
+			}
+		}
+	}
+	return CodeOK
+}
 
 // publish is POST /relay/v1/sessions/:id/events: a batch of signed events,
 // checked (5.7 steps 1-7 with the registered key), sequenced, buffered and
@@ -401,6 +494,7 @@ func (rl *Relay) publish(w http.ResponseWriter, r *http.Request, sess *domain.Re
 		return
 	}
 	rx := EventReceiver{SessionID: sess.ID, HarnessID: sess.HarnessID, Harness: live.harnessKey}
+	proved := false
 	acceptedThrough := func() int64 {
 		live.mu.Lock()
 		defer live.mu.Unlock()
@@ -433,6 +527,20 @@ func (rl *Relay) publish(w http.ResponseWriter, r *http.Request, sess *domain.Re
 			return
 		}
 		data := compact.Bytes()
+		if code := eventBodyOK(env, len(data)); code != CodeOK {
+			refuse(i, code)
+			return
+		}
+		// The first envelope verified with the registered harness key proves
+		// the session (#6305): only then does it supersede the daemon's older
+		// sessions, and only then is it the by-harness answer.
+		if sess.ProvenAt == nil && !proved {
+			proved = true
+			if _, err := rl.svc.ProveRemoteSession(ctx, sess); err != nil {
+				slog.Warn("recording a remote session as proven failed", "session", sess.ID, "err", err)
+				proved = false // the next envelope tries again
+			}
+		}
 		now := rl.cfg.Now()
 
 		live.mu.Lock()
@@ -442,27 +550,39 @@ func (rl *Relay) publish(w http.ResponseWriter, r *http.Request, sess *domain.Re
 			return
 		}
 		acc := live.acceptedThrough
-		if acc > 0 && env.Seq <= acc {
+		// A replica that doesn't know the session's accepted_through (a
+		// relay restart, a rollout, a failover: seqKnown false) takes this
+		// batch as the session's new start, whatever its first seq (#6304),
+		// as does a fresh session before its first event.
+		start := !live.seqKnown || acc == 0
+		if !start && env.Seq <= acc {
 			live.mu.Unlock()
 			continue // a retry: already accepted
 		}
-		if acc > 0 && env.Seq != acc+1 {
+		if !start && env.Seq != acc+1 {
 			live.mu.Unlock()
 			writeErr(w, errf(409, "seq_gap", "events must be contiguous").
 				with("expected_seq", acc+1).with("accepted_through", acc))
 			return
 		}
-		// A replica with no state for the session (a fresh session, or one
-		// taken over after a failover) accepts the first seq it sees; a
-		// viewer waiting to resume from an earlier seq is told of the gap.
-		if acc == 0 {
+		// A viewer waiting to resume from an earlier seq is told of the gap.
+		if start {
 			for v := range live.viewers {
 				if v.want > 0 && v.want < env.Seq {
 					v.send(relayFrame(map[string]any{"type": "gap", "requested_seq": v.want, "oldest_seq": env.Seq}))
 				}
 			}
 		}
+		live.seqKnown = true
 		live.acceptedThrough = env.Seq
+		if env.Op == "history_page" {
+			// Never in the ring or the snapshot slot, never stored: only the
+			// viewers attached now get it (6.6.6). A viewer that resumes later
+			// sees a hole in seq, which browsers accept.
+			live.broadcast(frame{id: env.Seq, event: "envelope", data: data})
+			live.mu.Unlock()
+			continue
+		}
 		live.ring = append(live.ring, bufferedEvent{seq: env.Seq, data: data, at: now})
 		live.ringBytes += len(data)
 		live.evict(now)
@@ -477,6 +597,8 @@ func (rl *Relay) publish(w http.ResponseWriter, r *http.Request, sess *domain.Re
 		case "status":
 			live.status = data
 			live.setWorkers(env.Body)
+		case "commands":
+			live.commands = data // #6249: kept in the snapshot slot (5.9.1)
 		}
 		live.broadcast(frame{id: env.Seq, event: "envelope", data: data})
 		live.mu.Unlock()

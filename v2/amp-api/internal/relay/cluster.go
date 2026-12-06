@@ -364,8 +364,12 @@ func (rl *Relay) ctlDeviceRevoked(w http.ResponseWriter, r *http.Request) {
 
 // ctlPresence reports a held session's presence, viewer count and worker count.
 func (rl *Relay) ctlPresence(w http.ResponseWriter, r *http.Request) {
-	online, viewers, workers := rl.presenceHere(r.URL.Query().Get("id"))
-	writeJSON(w, http.StatusOK, map[string]any{"online": online, "viewers": viewers, "workers_running": workers})
+	id := r.URL.Query().Get("id")
+	online, viewers, workers := rl.presenceHere(id)
+	// accepted_through (#6304) for a token refresh served on another replica:
+	// null when this holder doesn't know it.
+	writeJSON(w, http.StatusOK, map[string]any{"online": online, "viewers": viewers, "workers_running": workers,
+		"accepted_through": rl.acceptedThroughHere(id)})
 }
 
 // ctl makes a control call to the replica at addr; out, if set, receives the

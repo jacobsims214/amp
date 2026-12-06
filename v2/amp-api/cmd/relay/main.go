@@ -56,8 +56,10 @@ import (
 	"github.com/simstech/amp-api/internal/service"
 )
 
-// schemaVersion is the amp-api migration the relay needs.
-const schemaVersion = "031_remote_no_default_limits"
+// schemaVersion is the amp-api migration the relay needs: 067 (after 066, which adds the
+// remote_sessions columns it reads and writes: mode, label, proven_at) adds
+// the #6249 audit actions (AMP #6256).
+const schemaVersion = "067_remote_relay_v2"
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})).With("service", "amp-relay"))

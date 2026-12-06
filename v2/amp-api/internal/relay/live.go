@@ -46,6 +46,14 @@ const (
 	// session's harness posts (#2390): 2 MiB/s, burst 8 MiB, else 429.
 	EventBytesPerSec = 2 << 20
 	EventBytesBurst  = 8 << 20
+
+	// ChunksPerMin and ChunkBurst are the attach chunk bucket (#6249, 5.9.5,
+	// section 10): its own, per session; attach start and cancel count as
+	// other ops.
+	ChunksPerMin = 300
+	ChunkBurst   = 20
+	// MaxHistoryPageBytes is a history_page envelope's limit (6.6.6).
+	MaxHistoryPageBytes = 512 << 10
 )
 
 // frame is one SSE frame: an optional id, an event name and one data line.
@@ -295,7 +303,15 @@ type Live struct {
 	ring            []bufferedEvent
 	ringBytes       int
 	acceptedThrough int64 // the last event seq accepted; 0 before the first
-	hello, status   []byte
+	// seqKnown: this replica has known acceptedThrough since the session
+	// started on it (registration here) or since it accepted a batch as the
+	// session's new start. Otherwise (a relay restart, a rollout, a failover)
+	// a token refresh answers accepted_through null and the next batch is
+	// taken as the new start, whatever its first seq (8.2, 11, #6304).
+	seqKnown bool
+	// The snapshot slot (section 11): the latest hello, status and, since
+	// #6249, commands (5.9.1).
+	hello, status, commands []byte
 
 	pairing  *pairingWindow
 	pending  map[string]pendingPair // device_id -> the forwarded request
@@ -305,8 +321,10 @@ type Live struct {
 	prompts  *bucket                // 20/min, burst 5
 	ops      *bucket                // 120/min
 	attaches *bucket                // 20/min
+	chunks   *bucket                // attach chunks: 300/min, burst 20 (#6249, 5.9.5)
 	events   *bucket                // event bytes: 2 MiB/s, burst 8 MiB
 	refused  map[string]time.Time   // the last remote.refused audit per code
+	history  time.Time              // the last remote.history audit (sampled, 6.6.6)
 
 	ended bool
 }
@@ -321,6 +339,7 @@ func newLive(sess *domain.RemoteSession) *Live {
 		prompts:  newBucket(20, 5),
 		ops:      newBucket(120, 20),
 		attaches: newBucket(20, 10),
+		chunks:   newBucket(ChunksPerMin, ChunkBurst),
 		events:   newBucket(EventBytesPerSec*60, EventBytesBurst),
 		refused:  map[string]time.Time{},
 	}
@@ -455,7 +474,7 @@ func (l *Live) end(reason string) {
 		v.close()
 	}
 	l.viewers = map[*stream]struct{}{}
-	l.ring, l.ringBytes, l.hello, l.status = nil, 0, nil, nil
+	l.ring, l.ringBytes, l.hello, l.status, l.commands = nil, 0, nil, nil, nil
 	l.pending = map[string]pendingPair{}
 }
 
@@ -477,8 +496,19 @@ func (l *Live) release() {
 		v.close()
 	}
 	l.viewers = map[*stream]struct{}{}
-	l.ring, l.ringBytes, l.hello, l.status = nil, 0, nil, nil
+	l.ring, l.ringBytes, l.hello, l.status, l.commands = nil, 0, nil, nil, nil
 	l.pending = map[string]pendingPair{}
+}
+
+// knownAcceptedThrough is the last event seq accepted, or nil when this
+// replica doesn't know it (seqKnown, #6304).
+func (l *Live) knownAcceptedThrough() any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.seqKnown {
+		return nil
+	}
+	return l.acceptedThrough
 }
 
 // Ended reports whether the session ended while this replica held it.
