@@ -2250,11 +2250,27 @@ registering a new one:
   token expired as long as the session is live. The refresh answer carries the additive member
   **`accepted_through`** (the relay's last accepted seq for the session; 0 before any event). The daemon continues
   the event seq at `accepted_through + 1`, opens the command stream and sends `hello`, `status`, `commands` (5.9.1)
-  and a `chat_event` `notice {level: "info", code: "harness_restarted", text: "The agent restarted."}`. It keeps
-  no command state from before: the nonce cache and `last_seq` per device start empty. So that no command signed
-  before the restart can be replayed into the new process, the harness refuses (`stale_ts`) every command whose
-  `ts` is earlier than the moment this process started, on top of the ±60 s window of 5.5. A device's next
-  command is signed after it sees the new `hello`, so it always passes.
+  and a `chat_event` `notice {level: "info", code: "harness_restarted", text: "The agent restarted."}`. Before it
+  opens the command stream it reloads the per-device `last_seq` of the session (next bullet); the nonce cache
+  starts empty.
+- **Command state survives the restart.** The daemon keeps `<state>/remote-daemon-seq.json` (0600):
+  `{session_id, last_seq: {<device_id>: <seq>}}`. At the commit of 5.6 step 11 it writes the new `last_seq`
+  durably and atomically (write a temp file, fsync, rename, fsync the directory) and only then continues with
+  step 12; so the value is on disk before any command is acted on, refused for `unknown_op` / `invalid_body` /
+  later steps, or acknowledged. If the write fails, the command is not acted on and is refused with
+  `internal_error` (9.2). On start, with a `remote-daemon.json` record it resumes, the daemon loads this file;
+  a file for another `session_id`, or none, means every device starts at 0 (a new session's commands carry the
+  new `session_id` and fail step 5 in any other session). When the daemon drops its session record it deletes
+  this file too. Every command the old process accepted at step 11 has `seq <= last_seq[device_id]`, so a relay
+  that replays it into the new process gets `seq_not_increasing`, whatever the browser's or the daemon's clock
+  says. The nonce cache needs no persistence: within one session, a reused nonce on an accepted command is
+  already caught by `seq`. A command signed before the restart that the old process never received (the relay
+  held it) can still be accepted once, if it arrives within the ±60 s window of 5.5; that is the same delay the
+  relay can impose without a restart, not a replay. There is no rule comparing a command's `ts` with the moment
+  the process started: the only `ts` check is 5.5's ±60 s window, so a browser whose clock is within that window
+  is never refused after a restart. A device's next command is signed with `seq = max(last_sent + 1,
+  Date.now())` (5.3), which is above anything it sent before, so it passes; a tab whose `last_sent` was lost and
+  whose clock is behind gets `seq_not_increasing` with `last_seq` and re-signs once (5.3).
 - Events it had signed but the relay hadn't accepted before the restart are lost; the `harness_restarted` notice
   marks the place. A browser treats it like `events_dropped` (section 11): it clears the open run and asks for a
   fresh latest history page (6.6.4), which the daemon builds from the same chat session file.
@@ -2570,6 +2586,7 @@ sequenceDiagram
   H->>A: PUT /harness/v1/harnesses/:hid
   H->>R: POST …/token {proof} (Bearer aat_)
   R-->>H: 200 {connect_token, accepted_through: 812}
+  H->>H: reload remote-daemon-seq.json (per-device last_seq, 12.6)
   H->>R: GET …/commands, POST events [hello seq 813, status, commands, notice harness_restarted]
   R-->>B: relay online, envelopes
   B->>R: POST commands {op: history, before: null}
@@ -2624,8 +2641,8 @@ sequenceDiagram
 - Sanitize `device_name`, `email` and `user_agent` before printing them in the y/N prompt (section 7.5), and in
   the AMP device-request prompt (7.8.4).
 - #6251: `AMP_AGENT_TOKEN` replaces the OAuth login for MCP and the relay (8.4.3); the precondition that refuses
-  `AMP_TOKEN` stays. The daemon keeps `remote-daemon.json` (12.6) and runs 7.8.5 on every fetched request; it never
-  acts on a `device_request` frame's content.
+  `AMP_TOKEN` stays. The daemon keeps `remote-daemon.json` and `remote-daemon-seq.json` (12.6) and runs 7.8.5 on
+  every fetched request; it never acts on a `device_request` frame's content.
 - `cost_usd_micros = (cost_usd * 1e6).round() as i64`.
 
 **TypeScript (amp-ui)**
