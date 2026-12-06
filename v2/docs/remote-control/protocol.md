@@ -1312,8 +1312,13 @@ Request (≤ 8 KiB):
 ```
 
 Optional request members (#6251, 12.6): `mode` (`"interactive"`, the default, or `"daemon"`) and `label` (0..64
-chars, display). A `daemon` registration ends the owner's other live sessions of the same `harness_id` and project
-(reason `superseded`).
+chars, display). Registration proves nothing about the harness key: `harness_id` and `harness_pub` are public, and
+the credential may be any of the owner's OAuth or agent tokens (#6305). So registering a `daemon` session ends
+nothing by itself. The relay supersedes **lazily**: when it accepts the session's first envelope (section 5.7
+steps 1-7 with the registered `harness_pub`, normally the `hello`), the session is **proven**, and only then are
+the owner's other live sessions of the same `harness_id` and project that started before it ended (reason
+`superseded`, 12.6). A session with no accepted envelope 120 s after registration ends with reason `unproven`
+(12.2), so registrations that can't sign never pile up against the 5-session limit.
 
 `expires_at_ms` is when the session's lifetime ends and `idle_timeout_s` its idle limit. Both are `null` unless the
 project's org set them (section 12.5, #2424): by default a session has no time limit. A harness MUST treat `null`
@@ -1534,8 +1539,10 @@ sessions show.
 
 #### `GET /api/sessions/by-harness/:harness_id?project_id=N` (#6251)
 
-`200 {"session_id"}`: the caller's newest live session of that harness (and project, when given); `404 not_found`
-when there is none. The UI route `/sessions/h/:harness_id` uses it (12.6).
+`200 {"session_id"}`: the caller's newest live **proven** session of that harness (and project, when given): one
+whose first envelope the relay has accepted (`remote_sessions.proven_at` set, 8.2, 12.6, #6305). `404 not_found`
+when there is none. An unproven session is never the answer, so a registration that can't sign a `hello` can't
+capture the address. The UI route `/sessions/h/:harness_id` uses it (12.6).
 
 #### `GET /api/sessions/:id`
 
@@ -1903,7 +1910,9 @@ already final.
   created_at timestamptz NOT NULL, expires_at timestamptz NOT NULL)`, with an index on `(harness_id, state)`. A
   sweep moves overdue rows to `expired` and deletes final rows after 7 days.
 - `remote_sessions` gains `agent_token_id int NULL`, `mode text NOT NULL DEFAULT 'interactive'` and `label text`
-  (12.6), written by the relay at register and refresh.
+  (12.6), written by the relay at register and refresh, and `proven_at timestamptz NULL` (#6305), set by the relay
+  when it accepts the session's first envelope (12.6). The migration sets `proven_at = started_at` on existing rows,
+  so sessions live at the upgrade are neither ended as `unproven` nor hidden from `by-harness`.
 - `api_tokens.scope`'s CHECK gains `'agent'`.
 
 ## 9. Error and refusal codes
@@ -2139,7 +2148,8 @@ laptop registers a new session, and the device pins still apply.
 | `expired` | The org's lifetime since registration (only when the org set one, #2424) |
 | `replaced` | Command stream only: a newer stream of the same session took over (not a session end) |
 | `token_revoked` | #6251: the agent token the session was registered or last refreshed with was revoked (8.4.4) |
-| `superseded` | #6251: the same daemon registered a new session (12.6) |
+| `superseded` | #6251: the same daemon registered a new session and that session proved the harness key (its first envelope accepted, 12.6, #6305) |
+| `unproven` | #6305: no envelope was accepted within 120 s of registration (8.2) |
 | `killed` | Reserved for the M2 admin kill |
 
 Every path ends in under 5 s. The relay closes all of the session's streams (R-M7).
@@ -2315,9 +2325,16 @@ registering a new one:
   fresh latest history page (6.6.4), which the daemon builds from the same chat session file.
 - **When the session is gone** (`410`, the relay's `404`, `403 remote_disabled` that later clears): the daemon drops
   the record and registers a new session (`POST /relay/v1/sessions` with `mode: "daemon"`, 8.2), and writes the new
-  record. The relay, when it registers a `daemon` session, ends every other live session of the same owner, the
-  same `harness_id` and the same project with the reason **`superseded`** (12.2), so a daemon shows as one live
-  session.
+  record. **Supersede needs the harness key (#6305).** Registration carries only public values (`harness_id`,
+  `harness_pub`) and a credential many programs hold (the owner's OAuth token, any of their agent tokens), so it
+  ends nothing. The relay supersedes when the new session is **proven**: when it accepts the session's first
+  envelope, which it verifies with the registered `harness_pub` (5.7 steps 1-7; registration already checked
+  `fp(harness_pub) == harness_id`). In one transaction it sets `remote_sessions.proven_at` (compare-and-set from
+  null, so it happens once, on whichever replica holds the session) and ends every other live session of the same
+  owner, the same `harness_id` and the same project that started before this one, with the reason
+  **`superseded`** (12.2). A daemon therefore shows as one live session, and a registration that can't sign never
+  ends the real one; it ends itself with reason `unproven` after 120 s (8.2). A daemon posts its `hello` right
+  after registering, so the old session ends within seconds of the new one coming up.
 - **Chat continuity.** The daemon reopens the same local chat session (`chat_session`) after a restart, so history
   (6.6) continues across restarts and across new remote sessions. A new chat session is started only when the file
   is missing or unreadable (the daemon says so in a notice).
@@ -2329,8 +2346,9 @@ registering a new one:
 - **Same session:** after a restart the session id is unchanged. The page shows "Agent offline" while the daemon is
   down and goes back online on its `hello`; the pins on both sides still apply. Nothing to re-find.
 - **New session:** `GET /api/sessions/by-harness/:harness_id?project_id=N` (relay, browser leg, owner only) answers
-  `200 {"session_id": "rs_…"}` with the owner's newest live session of that harness (and project, when given), or
-  `404 not_found`. The UI route **`/sessions/h/:harness_id`** calls it and then loads `/sessions/<session_id>` with a
+  `200 {"session_id": "rs_…"}` with the owner's newest live **proven** session of that harness (and project, when
+  given), or `404 not_found`. Unproven sessions are skipped (#6305), so a fake registration never becomes the
+  address. The UI route **`/sessions/h/:harness_id`** calls it and then loads `/sessions/<session_id>` with a
   full page load (the key gate of section 15). The Sessions page and the agent-token list (8.4.5) link to this
   address for daemon harnesses, and a session page that gets `relay {type: "ended", reason: "superseded"}` offers
   "Open the agent's new session" through it. Device pins belong to the harness install (7.7), so a device paired
@@ -2342,7 +2360,8 @@ registering a new one:
   and `auth`: `"oauth"` or `"agent_token"`).
 - `POST …/token` answers `accepted_through` (`null` when the holder doesn't know it, #6304).
 - `hello.harness` gains `mode` and `label`.
-- The end reasons `superseded` and `token_revoked` (12.2), the notice code `harness_restarted`.
+- The end reasons `superseded`, `token_revoked` and `unproven` (12.2), the notice code `harness_restarted`.
+- `superseded` and `by-harness` act only on proven sessions (`remote_sessions.proven_at`, #6305).
 
 An interactive TUI keeps the behaviour of 12.5 (a new remote session per `/remote`, `mode: "interactive"`); it
 publishes its identity too (8.5.1), so AMP approval works for it.
@@ -2604,9 +2623,10 @@ sequenceDiagram
   A-->>O: 201 {token, secret: aat_…} (shown once, set as AMP_AGENT_TOKEN)
   H->>A: PUT /harness/v1/harnesses/:hid {proof signed by the harness key} (Bearer aat_)
   H->>R: POST /relay/v1/sessions {…, mode: daemon} (Bearer aat_)
-  R->>R: relay_agent_token_principal(hash) → owner, policy, limits, end older daemon sessions (superseded)
+  R->>R: relay_agent_token_principal(hash) → owner, policy, limits (no supersede yet: not proven)
   R-->>H: 201 {session_id, connect_token}
   H->>R: GET …/commands, POST events [hello, status, commands]
+  R->>R: hello verifies with the registered harness_pub → proven_at, end older sessions of hid (superseded)
   B->>R: GET /api/sessions/:id (or /sessions/h/:hid)
   B->>A: GET /api/remote/harnesses (harness_pub, fp == hid)
   B->>R: GET /api/sessions/:id/events (SSE)
