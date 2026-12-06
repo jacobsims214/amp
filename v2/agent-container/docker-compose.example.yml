@@ -1,0 +1,121 @@
+# Example: run the AMP agent container (#6287/#6288) as an always-online `amp-harness serve`
+# daemon, with persistent state and workspace volumes (AMP #6290, epic 258).
+#
+# Defaults point at the shared local remote-control env (KB how-to/remote-control-local-env.md,
+# `v2/deploy/local-rc/rc.sh up && rc.sh seed`), whose only entry point is http://localhost:18480.
+#
+#   cd v2/agent-container
+#   cp .env.example .env                        # then edit .env (no secrets in it)
+#   printf %s 'aat_...' > secrets/amp_agent_token    # see secrets/README.md
+#   printf %s 'sk-or-...' > secrets/openrouter_api_key
+#   docker compose -f docker-compose.example.yml build   # or set AMP_AGENT_IMAGE to a pulled image
+#   docker compose -f docker-compose.example.yml up -d
+#   docker compose -f docker-compose.example.yml logs -f agent
+#   docker compose -f docker-compose.example.yml down    # volumes are kept; add -v to drop them
+#
+# Every variable the entrypoint reads is in the header table of v2/agent-container/entrypoint.sh.
+#
+# Why a forwarder in front of the agent: amp-harness only speaks plain http to a *loopback* host
+# (localhost, 127.0.0.0/8, ::1), and only with AMP_HARNESS_REMOTE_INSECURE_LOOPBACK=1 (amp-core
+# remote/policy.rs; the MCP OAuth code has the same rule). `http://host.docker.internal:18480` is
+# not loopback, so remote control refuses it. The local env's Dex issuer and redirect URIs are also
+# keyed to http://localhost:18480. So `amp-fwd` listens on 18480 and relays to the Mac's port, and
+# the agent shares amp-fwd's network namespace (`network_mode: service:amp-fwd`): inside the agent,
+# http://localhost:18480 is the local env, exactly as on the Mac.
+#
+# Against a real AMP over https you need none of that: delete the `amp-fwd` service and the
+# agent's `network_mode`/`depends_on`, set AMP_URL=https://amp.example.com in .env, and drop
+# AMP_HARNESS_REMOTE_INSECURE_LOOPBACK.
+#
+# Secrets: the agent token and model keys go in as compose `secrets:` (files mounted at
+# /run/secrets/<name>) and reach the entrypoint as *_FILE paths. Never put them under
+# `environment:` or in .env: an env var stays in PID 1's (tini's) environment, and
+# /proc/1/environ is readable by every process of the agent user, the agent's own bash calls
+# included (#6288 finding). Compose secrets outside swarm are plain read-only bind mounts, so the
+# files must be readable by uid 1000 (the image's `agent` user) — see secrets/README.md.
+
+name: amp-agent
+
+services:
+  amp-fwd:
+    # Gives the agent a loopback localhost:18480 that reaches the local env (see header).
+    image: alpine/socat:1.8.1.3
+    command:
+      - tcp-listen:18480,fork,reuseaddr
+      - tcp-connect:${AMP_FORWARD_TARGET:-host.docker.internal:18480}
+    extra_hosts:
+      # Docker Desktop resolves host.docker.internal itself; on Linux this maps it to the host.
+      # (On Linux the local env publishes 18480 on 127.0.0.1 only, which the bridge can't reach:
+      # there, join the env's network instead — see AMP_FORWARD_TARGET in .env.example.)
+      - host.docker.internal:host-gateway
+    restart: unless-stopped
+    labels:
+      amp.role: agent-forwarder
+
+  agent:
+    image: ${AMP_AGENT_IMAGE:-amp-agent:local}
+    build:
+      # The Dockerfile's context is v2/ (its ignore file is agent-container/Dockerfile.dockerignore).
+      context: ..
+      dockerfile: agent-container/Dockerfile
+      args:
+        AMP_HARNESS_BUILD_COMMIT: ${AMP_HARNESS_BUILD_COMMIT:-unknown}
+    network_mode: service:amp-fwd
+    depends_on:
+      - amp-fwd
+    # tini is already PID 1 (the image's ENTRYPOINT is `tini -- amp-agent-entrypoint`): don't add
+    # Docker's own init on top of it.
+    init: false
+    restart: unless-stopped
+    # Wind-down takes up to AMP_HARNESS_STOP_TIMEOUT + ~2 s; 25 s fits a 30 s grace.
+    # (Without these two lines the image defaults are 7 s inside Docker's default 10 s.)
+    stop_grace_period: 30s
+    environment:
+      AMP_HARNESS_STOP_TIMEOUT: "25"
+      # --- where AMP is, and which project -----------------------------------------------------
+      AMP_URL: ${AMP_URL:-http://localhost:18480}
+      AMP_PROJECT_ID: ${AMP_PROJECT_ID:-1}
+      # Plain http to a loopback host is only for the local env. Set to 0 for a real https AMP.
+      AMP_HARNESS_REMOTE_INSECURE_LOOPBACK: ${AMP_HARNESS_REMOTE_INSECURE_LOOPBACK:-1}
+      AMP_HARNESS_LABEL: ${AMP_HARNESS_LABEL:-agent-container}
+      AMP_HARNESS_ROLE: ${AMP_HARNESS_ROLE:-}
+      AMP_HARNESS_MODEL: ${AMP_HARNESS_MODEL:-}
+      # --- secrets, as files only (see header) -------------------------------------------------
+      AMP_AGENT_TOKEN_FILE: /run/secrets/amp_agent_token
+      OPENROUTER_API_KEY_FILE: /run/secrets/openrouter_api_key
+      # For Anthropic instead: swap the line above for the one below, and the secret further down.
+      # ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+      # --- optional: a repo cloned into the empty workspace on first start ----------------------
+      GIT_REPO_URL: ${GIT_REPO_URL:-}
+      GIT_REF: ${GIT_REF:-}
+      GIT_USER_NAME: ${GIT_USER_NAME:-}
+      GIT_USER_EMAIL: ${GIT_USER_EMAIL:-}
+      # GH_TOKEN / GIT_TOKEN are deliberately left out: the entrypoint reads them only from the
+      # environment (the agent's git and gh calls need them there), so adding them here puts a
+      # live credential in /proc/1/environ. Add `GH_TOKEN: ${GH_TOKEN}` yourself, with a
+      # narrowly-scoped token, if the agent must push.
+    secrets:
+      - amp_agent_token
+      - openrouter_api_key
+      # - anthropic_api_key
+    volumes:
+      # Sessions and the remote session record: a restart resumes them.
+      - agent-state:/data/state
+      # The agent's working copy (serve's --cwd); .amp.json is written here from AMP_PROJECT_ID.
+      - agent-workspace:/workspace
+    labels:
+      amp.role: agent
+    # The image's HEALTHCHECK (`amp-harness serve --health`) applies: healthy once linked to the
+    # relay. It goes unhealthy during an AMP outage, so don't wire it to anything that kills.
+
+secrets:
+  amp_agent_token:
+    file: ./secrets/amp_agent_token
+  openrouter_api_key:
+    file: ./secrets/openrouter_api_key
+  # anthropic_api_key:
+  #   file: ./secrets/anthropic_api_key
+
+volumes:
+  agent-state:
+  agent-workspace:

@@ -1,0 +1,2 @@
+# Local compose settings for docker-compose.example.yml (copy of .env.example)
+.env
