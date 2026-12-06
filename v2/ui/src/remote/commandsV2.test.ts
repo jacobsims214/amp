@@ -269,9 +269,9 @@ describe('attach chunking (5.9.5)', () => {
   })
 
   it('a failed chunk POST cancels the upload and rejects', async () => {
-    const { s, posted } = await sender(env => (env.body as { index?: number }).index === 1 ? new RelayError(429, 'rate_limited', 'slow down') : null)
+    const { s, posted } = await sender(env => (env.body as { index?: number }).index === 1 ? new RelayError(409, 'harness_offline', 'offline') : null)
     await expect(uploadAttachment(s, { name: 'a.bin', mime: 'application/octet-stream', bytes: file(ATTACH_CHUNK_BYTES * 3) }, { upload_id: 'u-2' }))
-      .rejects.toMatchObject({ code: 'rate_limited' })
+      .rejects.toMatchObject({ code: 'harness_offline' })
     expect(posted.map(e => e.body)).toEqual([
       expect.objectContaining({ phase: 'start' }), expect.objectContaining({ phase: 'chunk', index: 0 }), { phase: 'cancel', upload_id: 'u-2' },
     ])

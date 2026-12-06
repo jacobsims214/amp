@@ -10,7 +10,13 @@ import type { PairMessage } from '../protocol'
 import type { MockRelay } from './mockRelay'
 
 const err = (e: unknown) => {
-  if (e instanceof RelayError) return HttpResponse.json({ error: e.message, code: e.code }, { status: e.status })
+  if (e instanceof RelayError) {
+    // A 429 carries Retry-After and retry_after_s, as the relay's writeErr does.
+    if (e.retryAfterS != null) {
+      return HttpResponse.json({ error: e.message, code: e.code, retry_after_s: e.retryAfterS }, { status: e.status, headers: { 'Retry-After': String(e.retryAfterS) } })
+    }
+    return HttpResponse.json({ error: e.message, code: e.code }, { status: e.status })
+  }
   throw e
 }
 

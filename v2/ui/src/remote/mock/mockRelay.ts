@@ -77,6 +77,12 @@ export interface MockRelayOptions {
    */
   attach?: boolean | { refuse_start?: string }
   /**
+   * Rate-limit `attach` chunks as the relay does (section 10, 5.9.5: a token bucket per session, refilled
+   * continuously): `true` is the real 300/min with a burst of 20. A chunk over the limit is refused
+   * `429 rate_limited` with `retry_after_s`, and is not delivered (not in `received`).
+   */
+  chunkLimit?: boolean | { perMin: number; burst: number }
+  /**
    * Advertise `answer` and send a `questions` snapshot after the hello (5.9.4); `true`: MOCK_QUESTIONS.
    * An answer to an answerable question is acked `done` and the question closes (a fresh snapshot);
    * `fail`: refuse every answer with this code instead (for example `answer_failed`).
@@ -206,6 +212,10 @@ export class MockRelay {
   private liveChat: ChatEvent[] = []
   /** The open questions (5.9.4); null: `answer` not advertised. */
   questions: QuestionItem[] | null
+  /** The chunk bucket (`chunkLimit`); null: chunks are never limited. */
+  private chunkBucket: { perMs: number; burst: number; tokens: number; at: number } | null = null
+  /** How many chunks the chunk limit refused. */
+  rateLimited = 0
   private answerFail: string | null = null
 
   constructor(opts: MockRelayOptions = {}) {
@@ -216,6 +226,10 @@ export class MockRelay {
     this.history = opts.history ?? null
     this.commands = opts.slash === true ? MOCK_COMMANDS : opts.slash || null
     this.attach = opts.attach === true ? {} : opts.attach || null
+    if (opts.chunkLimit) {
+      const { perMin, burst } = opts.chunkLimit === true ? { perMin: 300, burst: 20 } : opts.chunkLimit
+      this.chunkBucket = { perMs: perMin / 60_000, burst, tokens: burst, at: Date.now() }
+    }
     const q = opts.questions
     this.questions = q === true ? MOCK_QUESTIONS.map(x => ({ ...x })) : q ? (q.items ?? MOCK_QUESTIONS).map(x => ({ ...x })) : null
     if (q && q !== true) this.answerFail = q.fail ?? null
@@ -321,6 +335,18 @@ export class MockRelay {
     if (this.ended) throw new RelayError(410, 'session_ended', 'The session has ended.')
     if (!this.online) throw new RelayError(409, 'harness_offline', 'The laptop is offline.')
     if (env.sig !== MOCK_SIG || env.device_id !== MOCK_DEVICE_ID) throw new RelayError(403, 'bad_signature', 'Bad signature.')
+    const b = this.chunkBucket
+    if (b && env.op === 'attach' && (env.body as AttachBody).phase === 'chunk') {
+      const now = Date.now()
+      b.tokens = Math.min(b.burst, b.tokens + Math.max(0, now - b.at) * b.perMs)
+      b.at = now
+      if (b.tokens < 1) {
+        this.rateLimited++
+        // As the relay's retryAfter(): whole seconds, at least 1.
+        throw new RelayError(429, 'rate_limited', 'too many attach commands; wait a moment', Math.max(1, Math.ceil((1 - b.tokens) / b.perMs / 1000)))
+      }
+      b.tokens -= 1
+    }
     this.received.push(env)
     const ref = { device_id: env.device_id, seq: env.seq }
     const ack = (result: 'started' | 'queued' | 'done', prompt_id: string | null, queue_position: number | null) =>
