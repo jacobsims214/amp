@@ -341,9 +341,15 @@ one per second per device.
 5. `session_id` isn't the session being viewed → `wrong_session`
 6. `harness_id` isn't the pinned harness's id → `wrong_harness`
 7. The signature fails with the pinned harness key → `bad_signature`
-8. `seq <= last_applied_seq` → `duplicate`: drop it **silently** (this is normal after a reconnect)
-9. Unknown `op` → `ignored_unknown_op`: advance `last_applied_seq` but don't render
-10. Apply the event, and set `last_applied_seq = seq`
+8. `seq <= last_applied_seq` → `duplicate`: drop it **silently** (this is normal after a reconnect). One exception,
+   the **seq reset** (#6304): a `hello` with `seq <= last_applied_seq` whose envelope `ts` is later than
+   `last_applied_ts` (the `ts` of the newest event this page applied). This means the harness's counter went back
+   (a daemon that lost its state, 12.6), and without the reset the page would drop everything from then on. The
+   browser sets `last_applied_seq = seq - 1` and goes on to step 9. After applying the `hello`, it resyncs as on
+   `events_dropped` (section 11): it clears the open run and, when the harness advertises `history`, asks for a
+   fresh latest page (6.6.4). The `ts` test keeps a relay from forcing a reset by replaying an old `hello`.
+9. Unknown `op` → `ignored_unknown_op`: advance `last_applied_seq` (and `last_applied_ts`) but don't render
+10. Apply the event, and set `last_applied_seq = seq` and `last_applied_ts = ts`
 
 **Events have no `ts` window and no nonce check.** A reconnect can legitimately replay buffered events up to
 10 minutes old. Replay is prevented by the `session_id` binding and `seq`. Snapshot frames (section 8.4,
@@ -616,7 +622,8 @@ harness that doesn't advertise it SHOULD.
 ### 6.1 `seq` for events
 
 - The scope is per session. The first event is `seq = 1`, and each event is exactly the previous seq + 1. The
-  harness keeps the counter in memory across reconnects for the session's whole life.
+  harness keeps the counter in memory across reconnects for the session's whole life. A daemon that resumes its
+  session after a restart never reuses a seq: it reserves seqs on disk (`seq_ceiling`, 12.6, #6304).
 - The relay requires contiguity (section 8.3): a gap gets `409 seq_gap`. A batch that starts at or below the
   relay's `accepted_through` is a retry: the relay skips those envelopes and takes the rest.
 - Deltas are **not** snapshots. Unlike `WorkerFeed`, events on the wire are never replaced or renumbered: the
@@ -1365,7 +1372,13 @@ runs out (#2399).
 Ownership comes first (someone else's session `404`, an ended one `410`), then the proof, then the org policy
 (`403 remote_disabled`). Response `200 {"connect_token", "connect_token_expires_at_ms", "accepted_through"}`;
 `accepted_through` (#6251, additive) is the last event seq the relay accepted for the session (0 before any), which
-a restarted daemon continues from (12.6). The token lasts
+a restarted daemon continues from (12.6). It is a number only when the holder has known the session's
+`accepted_through` since the session started on it, either at registration or when the holder accepted a batch
+as the session's new start (section 11). Otherwise it is **`null`** (#6304): after a relay restart, a rollout or a
+failover, before the holder accepts its first batch. The relay never answers 0 for "unknown", because a
+restarted daemon would then reuse seqs that browsers have already applied. With `null`, the holder accepts the
+next batch as the new start, whatever its first seq, and the daemon continues above its stored `seq_ceiling`
+(12.6). The token lasts
 **15 minutes**; the harness refreshes it when two thirds of that has passed. Every other harness call needs the
 connect token, so a client without the harness key can't open the command stream, post events, open a pairing
 window or end the session. The vectors are in `token.json`.
@@ -2070,8 +2083,9 @@ streams, so a deployment that puts Traefik in front of AMP sets it to 0 (KB how-
 - **Failover.** A replica takes a session over only when the holder's cluster heartbeat is older than the
   cluster TTL (10 s; at once after a graceful shutdown). Until the harness reconnects, the session is offline
   there: viewers attach with `online: false` and commands get `409 harness_offline`. The harness reconnects to
-  whichever replica it reaches, which passes it to the new holder. That replica has an empty buffer: it
-  accepts the harness's next batch as the new start, and a viewer that asked to resume from an earlier seq
+  whichever replica it reaches, which passes it to the new holder. That replica has an empty buffer and doesn't know the
+  session's `accepted_through`: until it accepts a batch it answers a token refresh with `accepted_through: null`
+  (8.2, #6304), and it accepts the harness's next batch as the new start, whatever its first seq, and a viewer that asked to resume from an earlier seq
   gets a `gap` frame. A replica that was judged gone and comes back releases such sessions: their streams
   close without an `end`, and the harness and viewers reconnect to the new holder.
 - **Browser reconnect.** It reconnects with `Last-Event-ID` (`EventSource` does that itself), or with `from_seq`
@@ -2242,14 +2256,39 @@ publishes its identity to amp-api on every start (8.5.1, `mode: "daemon"`).
 registering a new one:
 
 - It keeps `<state>/remote-daemon.json` (0600): `{origin, project_id, session_id, harness_id, chat_session,
-  accepted_through}`, where `chat_session` names its local chat session file and `accepted_through` is the last
-  event seq the relay accepted. Never a token. It rewrites the file (atomically) when these change; it may lag
-  `accepted_through` by a few seconds.
+  accepted_through, seq_ceiling}`, where `chat_session` names its local chat session file, `accepted_through` is
+  the last event seq the relay accepted and `seq_ceiling` is the highest event seq the daemon may sign (next
+  bullet). Never a token. It rewrites the file (atomically) when these change; it may lag `accepted_through` by a
+  few seconds, but never `seq_ceiling`.
+- **The event seq never goes back (#6304).** The relay keeps `accepted_through` only in the holder's memory
+  (section 11), so after a relay restart, a rollout or a failover it no longer knows it. A restarted daemon must
+  not then start again at 1: every attached browser has applied seqs up to its `last_applied_seq` and would drop
+  everything at or below it as `duplicate` (5.7 step 8), the `harness_restarted` notice included. So the daemon
+  reserves its event seqs in blocks:
+  - It never signs an event whose `seq` is above `seq_ceiling`. Before it signs one, it first raises
+    `seq_ceiling` to that `seq + 999` (a block of 1000) and writes the record durably and atomically (temp file,
+    fsync, rename, fsync the directory). A new session starts with `seq_ceiling = 0`, so its first event raises
+    it to 1000. If the write fails, the daemon signs nothing past the old ceiling: the events wait unsigned
+    (they count toward section 11's outage cap) and it retries the write.
+  - Every seq any browser has applied was signed by some process of this daemon, so it is `<= seq_ceiling` as
+    stored on disk.
+  - A record without `seq_ceiling` (written before #6304) is not resumed: the daemon registers a new session
+    (as when the session is gone, below).
 - **On start**, with a record for the same origin, project and `harness_id`: it refreshes the session's connect
   token with the signed proof (`POST /relay/v1/sessions/:id/token`, 8.2), which works however long ago the last
   token expired as long as the session is live. The refresh answer carries the additive member
-  **`accepted_through`** (the relay's last accepted seq for the session; 0 before any event). The daemon continues
-  the event seq at `accepted_through + 1`, opens the command stream and sends `hello`, `status`, `commands` (5.9.1)
+  **`accepted_through`**: the relay's last accepted seq for the session (0 before any event), or **`null`** when
+  the holder doesn't know it (8.2). The daemon picks its next event seq like this:
+  - a number `N`: it continues at `N + 1`. Seqs above `N` that the old process signed were never accepted, so no
+    browser saw them, and the relay's contiguity check (6.1) holds. `N` above the stored `seq_ceiling` can't
+    happen with a conforming daemon; if it does, the daemon continues at `N + 1` anyway and raises the ceiling
+    before signing.
+  - `null`: it continues at **`seq_ceiling + 1`** (the stored value; it raises the ceiling before signing, as
+    above). That is above every seq a browser can have applied. The holder accepts that batch as the session's new
+    start, as after a failover (section 11). Browsers don't need contiguity (5.7), and a viewer resuming from an
+    earlier seq gets a `gap` frame.
+
+  It then opens the command stream and sends `hello`, `status`, `commands` (5.9.1)
   and a `chat_event` `notice {level: "info", code: "harness_restarted", text: "The agent restarted."}`. Before it
   opens the command stream it reloads the per-device `last_seq` of the session (next bullet); the nonce cache
   starts empty.
@@ -2301,7 +2340,7 @@ registering a new one:
 - `POST /relay/v1/sessions` takes optional `mode` (`"interactive"`, the default, or `"daemon"`) and `label` (0..64
   chars); the relay stores them on the session row (8.5.4) and lists them (8.3 `GET /api/sessions`: `mode`, `label`,
   and `auth`: `"oauth"` or `"agent_token"`).
-- `POST …/token` answers `accepted_through`.
+- `POST …/token` answers `accepted_through` (`null` when the holder doesn't know it, #6304).
 - `hello.harness` gains `mode` and `label`.
 - The end reasons `superseded` and `token_revoked` (12.2), the notice code `harness_restarted`.
 
@@ -2324,7 +2363,7 @@ publishes its identity too (8.5.1), so AMP approval works for it.
     `attachments` exists only when `attach` is in `hello.ops` (#6249, 5.9.5), so a harness that predates it
     never receives it
 - #6251's additions are all of these kinds: the `pair_result.via`, `hello.harness.mode`/`label` and token-refresh
-  `accepted_through` members, the register members `mode`/`label` (a relay that predates them ignores them), the
+  `accepted_through` members (a number, or `null` when the holder doesn't know it, #6304), the register members `mode`/`label` (a relay that predates them ignores them), the
   `device_request` stream frame (a harness ignores an unknown frame), new end reasons (12.2: unknown reasons are
   shown, never retried), new signing domains for new messages, and new amp-api routes. An older relay refuses an
   `aat_` token (`401`), so a daemon needs a relay with #6251.
@@ -2587,6 +2626,7 @@ sequenceDiagram
   H->>R: POST …/token {proof} (Bearer aat_)
   R-->>H: 200 {connect_token, accepted_through: 812}
   H->>H: reload remote-daemon-seq.json (per-device last_seq, 12.6)
+  Note over H,R: had the relay restarted too, it answers accepted_through: null and the daemon starts at seq_ceiling + 1 (12.6)
   H->>R: GET …/commands, POST events [hello seq 813, status, commands, notice harness_restarted]
   R-->>B: relay online, envelopes
   B->>R: POST commands {op: history, before: null}
