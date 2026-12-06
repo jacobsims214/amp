@@ -2240,7 +2240,7 @@ impl Actor {
                     let code = e.code.clone().unwrap_or_default();
                     if self.told_refresh.as_deref() != Some(code.as_str()) {
                         self.told_refresh = Some(code);
-                        self.link.notice(NoticeLevel::Warn, text.clone());
+                        self.local_copy(NoticeLevel::Warn, &text);
                         let body = serde_json::to_value(ChatEvent::notice(
                             NoticeLevel::Warn,
                             Some("token_refresh_refused"),
@@ -3570,7 +3570,7 @@ impl Actor {
         if !by_keyboard {
             let body = envelope::device_added_notice(&req.device_name, &device_pub);
             if let Some(text) = body.get("text").and_then(Value::as_str) {
-                self.link.notice(NoticeLevel::Warn, text.to_owned());
+                self.local_copy(NoticeLevel::Warn, text);
             }
             self.send("chat_event", None, body);
         }
@@ -3578,6 +3578,16 @@ impl Actor {
         self.last_activity_ms = now;
         self.maybe_status(true);
         self.publish_state();
+    }
+
+    /// The local transcript's copy of a notice this actor also sends to the viewers as a coded
+    /// `chat_event`. A daemon (`amp-harness serve`) has no transcript of its own: its shell puts
+    /// every link notice in the manager feed, which reaches the viewers a second time, without
+    /// the code (#6346). So a daemon's viewers get only the coded one.
+    fn local_copy(&self, level: NoticeLevel, text: &str) {
+        if self.link.mode() != HarnessMode::Daemon {
+            self.link.notice(level, text.to_owned());
+        }
     }
 
     /// A pending request that passed steps 1-7: in an interactive chat, ask at the keyboard once

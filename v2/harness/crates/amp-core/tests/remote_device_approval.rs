@@ -10,7 +10,7 @@
 use std::{sync::Arc, time::Duration};
 
 use amp_core::{
-    chat_event::{NoticeLevel, PromptOrigin},
+    chat_event::{ChatEvent, NoticeLevel, PromptOrigin},
     manager_feed::ManagerFeed,
     remote::{
         FixedToken, HostStatus, LinkTuning, LocalEvent, PairingPrompt, RemoteDeps, RemoteHost,
@@ -63,6 +63,8 @@ struct Rig {
     mock: MockRelay,
     link: RemoteLink,
     local: UnboundedReceiver<LocalEvent>,
+    /// The manager feed the link forwards to the viewers.
+    feed: Arc<ManagerFeed>,
     dir: std::path::PathBuf,
     sid: String,
     hid: String,
@@ -108,7 +110,7 @@ async fn rig_with(
         },
         tokens: Arc::new(FixedToken(MockOptions::default().oauth_token, USER)),
         host: Arc::new(Host),
-        feed,
+        feed: Arc::clone(&feed),
         keys: KeyStore::memory(),
         pins: Some(dir.join("remote-devices.json")),
         action_log: None,
@@ -146,6 +148,7 @@ async fn rig_with(
         mock,
         link,
         local,
+        feed,
         dir,
         sid,
         hid,
@@ -441,6 +444,58 @@ async fn a_daemon_never_asks_and_never_decides() {
             .await
             .is_some()
     );
+    r.link.disable().await;
+}
+
+/// #6346: `amp-harness serve`'s shell puts every link notice in the manager feed (as the view's
+/// `feed_notice` does, with no code), and the link forwards the feed to the viewers. An AMP
+/// approval reaches a daemon's viewers once, as the coded device_added notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemons_viewers_get_device_added_once() {
+    let mut r = rig("daemon-once", HarnessMode::Daemon, true).await;
+    let device = KeyPair::generate();
+    let rid = r.request(&device, "Chrome on macOS");
+    r.mock.decide_device_request(&rid, true).unwrap();
+    r.state(&rid, "pinned").await;
+    let added = r
+        .mock
+        .wait_event(WAIT, |e| {
+            is_chat(e, "notice") && e["body"]["code"] == "device_added"
+        })
+        .await
+        .expect("device_added");
+    let text = added["body"]["text"].as_str().unwrap().to_owned();
+    assert!(text.contains("\"Chrome on macOS\""), "{text}");
+    // Play the serve shell: whatever the link told its transcript goes to the feed.
+    for (level, line) in r.notices() {
+        r.feed.push(ChatEvent::notice(level, None, &line));
+    }
+    // A marker after them: once it is out, everything pushed before it is too.
+    r.feed.push(ChatEvent::notice(
+        NoticeLevel::Info,
+        Some("marker"),
+        "marker",
+    ));
+    assert!(
+        r.mock
+            .wait_event(WAIT, |e| is_chat(e, "notice")
+                && e["body"]["code"] == "marker")
+            .await
+            .is_some(),
+        "the feed reaches the viewers"
+    );
+    let copies: Vec<Value> = r
+        .mock
+        .events()
+        .into_iter()
+        .filter(|e| is_chat(e, "notice") && e["body"]["text"] == text.as_str())
+        .collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "one device_added for the viewers: {copies:?}"
+    );
+    assert_eq!(copies[0]["body"]["code"], "device_added");
     r.link.disable().await;
 }
 
