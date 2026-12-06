@@ -82,6 +82,7 @@ use std::{
 use amp_core::events::{RunEvent, Totals};
 use amp_core::meta::{MetaHandle, Topics};
 use amp_core::models::thinking_name;
+use amp_core::remote::{SlashOutcome, envelope::Code};
 use amp_core::supervisor::{DispatchMode, Supervisor};
 use amp_core::tickets::Status;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -1318,6 +1319,31 @@ struct BranchCompactions {
 /// restart, and counts only compactions that completed. The reason (manual vs automatic) is on
 /// the `step_attempt` record rpi writes after each entry; an entry without one counts as
 /// automatic.
+/// A remote `slash` command waiting for [`Shell::run_remote_commands`] (#6266).
+struct RemoteSlash {
+    name: String,
+    args: Option<String>,
+    device_name: String,
+    reply: tokio::sync::oneshot::Sender<SlashOutcome>,
+}
+
+/// A remote configuration command (`/model roles`, `/mcp`, `/agents`, `/skills`) whose reply is
+/// still to come: what it printed so far, and where its output goes.
+struct RemoteConfigWait {
+    command: String,
+    lines: Vec<String>,
+    reply: tokio::sync::oneshot::Sender<SlashOutcome>,
+}
+
+/// The width a panel is laid out at for a remote command's output.
+const REMOTE_PANEL_WIDTH: usize = 100;
+
+/// A remote command's captured lines as `ack.output`: `None` when it printed nothing.
+fn slash_output(lines: Vec<String>) -> Option<String> {
+    let text = lines.join("\n").trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
 async fn branch_compactions(harness: &AgentHarness) -> BranchCompactions {
     use rpi_harness::session::types::{
         BranchBounds, CompactionReason, EntryOrder, EntryQuery, LaneRecord, RecordQuery,
@@ -1524,6 +1550,14 @@ pub struct Shell {
     /// A slash command chosen in a configuration panel (Enter or a letter key), run by
     /// [`Shell::key`] / [`Shell::press`] (commands are async; the panel keys are not).
     pending_command: Option<String>,
+    /// Remote `slash` commands waiting for [`Shell::run_remote_commands`] (#6266): the link's
+    /// calls arrive in the synchronous [`Shell::poll`], and commands are async.
+    remote_slashes: std::collections::VecDeque<RemoteSlash>,
+    /// A remote `slash` command whose output is a configuration command's reply, still running.
+    remote_config: Option<RemoteConfigWait>,
+    /// The `/…` text of the configuration command [`Shell::config_command`] last started, so a
+    /// remote command knows its output comes later.
+    config_launched: Option<String>,
     /// Until when the spinner line shows [`ESC_HINT`].
     esc_hint_until: Option<Instant>,
     /// Until when a second Ctrl+C on the empty editor quits ([`QUIT_HINT`]).
@@ -1704,6 +1738,9 @@ impl Shell {
                 config: None,
                 session_control: None,
                 pending_command: None,
+                remote_slashes: std::collections::VecDeque::new(),
+                remote_config: None,
+                config_launched: None,
                 esc_hint_until: None,
                 quit_hint_until: None,
                 ctrl_d_settle_until: None,
@@ -1892,8 +1929,137 @@ impl Shell {
                 }
                 let _ = reply.send(());
             }
+            crate::remote::RemoteCall::Slash {
+                name,
+                args,
+                device_name,
+                reply,
+            } => {
+                // Run by the next `run_remote_commands` (commands are async; `poll` is not).
+                self.remote_slashes.push_back(RemoteSlash {
+                    name,
+                    args,
+                    device_name,
+                    reply,
+                });
+            }
         }
         self.refresh_remote_status();
+    }
+
+    /// Runs the remote `slash` commands the link handed over (5.9.2, #6266), in order. The
+    /// terminal loop (and the headless one) call it after every [`Shell::poll`]. Returns true when
+    /// one ran.
+    pub async fn run_remote_commands(&mut self) -> bool {
+        let mut ran = false;
+        while let Some(call) = self.remote_slashes.pop_front() {
+            Box::pin(self.remote_slash(call)).await;
+            ran = true;
+        }
+        if ran {
+            self.refresh_remote_status();
+        }
+        ran
+    }
+
+    /// One remote `slash` command, through the same [`Shell::command`] as typed: idle-only ones
+    /// are `busy` while a reply or a compaction runs; the TUI and every viewer get the
+    /// `remote_slash` notice; what it prints (notices, errors, the panel it opens) is captured
+    /// for the device's `ack.output` instead of drawn, and the panel the person had open stays.
+    async fn remote_slash(&mut self, call: RemoteSlash) {
+        let RemoteSlash {
+            name,
+            args,
+            device_name,
+            reply,
+        } = call;
+        let idle_only = amp_core::remote::envelope::slash_idle_only(&name, args.as_deref());
+        if (idle_only && (self.running || self.compacting)) || self.remote_config.is_some() {
+            let _ = reply.send(SlashOutcome::Refused(Code::Busy));
+            return;
+        }
+        let notice =
+            amp_core::remote::envelope::remote_slash_notice(&name, args.as_deref(), &device_name);
+        if let Some(text) = notice["text"].as_str() {
+            self.view.add_local_line(text, false);
+            self.view.feed_notice(
+                amp_core::chat_event::NoticeLevel::Info,
+                Some("remote_slash"),
+                text,
+            );
+        }
+        let arg = args.as_deref().map_or("", str::trim).to_owned();
+        let was_compacting = self.compacting;
+        self.config_launched = None;
+        let before = self.begin_capture();
+        let _ = self.command(&name, &arg).await;
+        let lines = self.end_capture(before);
+        if let Some(command) = self.config_launched.take() {
+            // Its reply lands in a later `poll` (`ShellMsg::Config`): the output waits for it.
+            self.remote_config = Some(RemoteConfigWait {
+                command,
+                lines,
+                reply,
+            });
+            return;
+        }
+        let outcome = if self.compacting && !was_compacting {
+            SlashOutcome::Started
+        } else {
+            SlashOutcome::Done(slash_output(lines))
+        };
+        let _ = reply.send(outcome);
+    }
+
+    /// Starts capturing a remote command's output: the view keeps its notices, and the panel
+    /// slot is emptied so a panel the command opens can be taken as text. Returns the panel that
+    /// was open, for [`Self::end_capture`].
+    fn begin_capture(&mut self) -> Option<PanelState> {
+        let before = self.view.panel().state();
+        self.view.panel().close();
+        self.view.begin_capture();
+        before
+    }
+
+    /// The captured lines, the text of a panel the command opened last; the panel that was open
+    /// before (`before`) is put back.
+    fn end_capture(&mut self, before: Option<PanelState>) -> Vec<String> {
+        let mut lines = self.view.end_capture();
+        if let Some(text) = self.view.panel().text(REMOTE_PANEL_WIDTH) {
+            lines.push(text);
+        }
+        match before {
+            Some(state) => self.view.panel().open(state),
+            None => self.view.panel().close(),
+        }
+        lines
+    }
+
+    /// A configuration command's reply: the waiting remote command's output when it is the one
+    /// a device ran, else shown as usual.
+    fn config_reply(&mut self, result: Result<ConfigReply, String>, command: String) {
+        let waiting = self
+            .remote_config
+            .as_ref()
+            .is_some_and(|w| w.command == command);
+        if !waiting {
+            self.apply_config(result, &command);
+            return;
+        }
+        let Some(wait) = self.remote_config.take() else {
+            return;
+        };
+        if wait.reply.is_closed() {
+            // The link stopped waiting (or the session ended): it shows here, as typed.
+            self.apply_config(result, &command);
+            return;
+        }
+        let before = self.begin_capture();
+        self.apply_config(result, &command);
+        let more = self.end_capture(before);
+        let mut lines = wait.lines;
+        lines.extend(more);
+        let _ = wait.reply.send(SlashOutcome::Done(slash_output(lines)));
     }
 
     /// Gives the chat its remote link for `/remote` (#2376), or why remote control can't be used
@@ -3388,6 +3554,7 @@ impl Shell {
             format!("/{name} {arg}")
         };
         self.in_flight += 1;
+        self.config_launched = Some(command.clone());
         let tx = self.msgs_tx.clone();
         let job = control.run(name, arg);
         tokio::spawn(async move {
@@ -5910,7 +6077,7 @@ impl Shell {
                         self.refresh_remote_status();
                     }
                 }
-                ShellMsg::Config { result, command } => self.apply_config(result, &command),
+                ShellMsg::Config { result, command } => self.config_reply(result, command),
                 ShellMsg::RemoteDone(reply) => self.remote_done(reply),
                 ShellMsg::Sessions(listed) => self.apply_sessions(listed),
                 ShellMsg::Resumed(request, result) => {

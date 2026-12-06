@@ -35,6 +35,7 @@ pub mod token;
 pub use link::{
     AmpConnection, BoardCounts, Enabled, FixedToken, HostStatus, LinkTuning, LocalEvent,
     PairingPrompt, RemoteDeps, RemoteError, RemoteHost, RemoteLink, RemoteOn, RemoteSetup,
-    RemoteState, SessionTokens, TokenSource, cwd_basename,
+    RemoteState, SessionTokens, SlashOutcome, TokenSource, cwd_basename, no_remote_commands,
+    remote_commands,
 };
 pub use outbox::{OutboxLimits, OutboxStats};

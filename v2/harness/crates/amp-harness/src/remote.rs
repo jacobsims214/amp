@@ -149,6 +149,19 @@ impl RemoteHost for WithSessionFile {
     fn session_file(&self) -> Option<PathBuf> {
         self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    fn commands(&self) -> amp_core::remote::envelope::CommandsBody {
+        self.host.commands()
+    }
+
+    fn run_slash(
+        &self,
+        name: String,
+        args: Option<String>,
+        device_name: String,
+    ) -> BoxFuture<'static, amp_core::remote::SlashOutcome> {
+        self.host.run_slash(name, args, device_name)
+    }
 }
 
 /// Keychain accounts of MCP servers' secrets (`mcp:[repo:<id>:]<server>:…`).

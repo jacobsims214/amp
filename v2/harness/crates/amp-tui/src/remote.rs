@@ -6,12 +6,15 @@
 use std::sync::{Arc, Mutex};
 
 use amp_core::chat_event::PromptOrigin;
-use amp_core::remote::{HostStatus, RemoteHost};
+use amp_core::remote::{HostStatus, RemoteHost, SlashOutcome, envelope::CommandsBody};
 use tokio::sync::oneshot;
 
 use crate::shell::RemoteSender;
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// How long the link waits for a remote `slash` command's output (#6266).
+const SLASH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One call from the remote link.
 #[derive(Debug)]
@@ -26,6 +29,14 @@ pub enum RemoteCall {
     /// Stop the running reply, as Esc / `/abort` do: it drops the queued prompts, here and in the
     /// link; what it does to workers depends on the dispatch mode (AMP #2858).
     Stop { reply: oneshot::Sender<()> },
+    /// Run a remote `slash` command as if typed (5.9.2, #6266), its output captured. The link
+    /// has already checked the name and the argument form against the allowlist.
+    Slash {
+        name: String,
+        args: Option<String>,
+        device_name: String,
+        reply: oneshot::Sender<SlashOutcome>,
+    },
 }
 
 /// The shell as the remote link sees it.
@@ -63,6 +74,43 @@ impl RemoteHost for ShellRemote {
         Box::pin(async move {
             if sent {
                 let _ = rx.await;
+            }
+        })
+    }
+
+    fn commands(&self) -> CommandsBody {
+        amp_core::remote::remote_commands()
+    }
+
+    fn run_slash(
+        &self,
+        name: String,
+        args: Option<String>,
+        device_name: String,
+    ) -> BoxFuture<'static, SlashOutcome> {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.tx.send(RemoteCall::Slash {
+            name,
+            args,
+            device_name,
+            reply,
+        });
+        Box::pin(async move {
+            if !sent {
+                return SlashOutcome::Refused(amp_core::remote::envelope::Code::UnknownCommand);
+            }
+            match tokio::time::timeout(SLASH_WAIT, rx).await {
+                Ok(Ok(outcome)) => outcome,
+                // A shell that drops the call (it is closing) ran nothing.
+                Ok(Err(_)) => {
+                    SlashOutcome::Refused(amp_core::remote::envelope::Code::UnknownCommand)
+                }
+                // The link isn't held up by a slow command (an MCP health check): it ran, and
+                // what it prints later shows at the laptop.
+                Err(_) => SlashOutcome::Done(Some(format!(
+                    "no answer within {} s; it may still finish at the laptop",
+                    SLASH_WAIT.as_secs()
+                ))),
             }
         })
     }

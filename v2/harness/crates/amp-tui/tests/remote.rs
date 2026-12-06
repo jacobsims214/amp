@@ -208,6 +208,7 @@ impl Rig {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             self.shell.poll();
+            self.shell.run_remote_commands().await;
             if cond(&self.mock) {
                 return true;
             }
@@ -1113,7 +1114,7 @@ async fn local_only_ops_are_refused_and_slash_text_is_literal() {
         "set_model",
         "stop_worker",
         "cancel_queued",
-        "slash",
+        // `slash` is an op now (#6266, `remote_slash_commands_*` below); `command` never was.
         "command",
     ];
     for op in local_only {
@@ -1976,4 +1977,173 @@ async fn a_long_outage_is_capped_and_the_page_resyncs() {
     );
     r.link.disable().await;
     assert_eq!(r.mock.ended().as_deref(), Some("harness_ended"));
+}
+
+/// #6266 (protocol 5.9.1-5.9.3): the harness advertises `slash` and sends `commands` right after
+/// `hello`; an allowlisted command runs through the shell's own handler with its output in
+/// `ack.output` and a `remote_slash` notice for everyone; local-only commands and forms, names off
+/// the allowlist and forms the table doesn't allow are refused with their codes, and nothing of
+/// them runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_slash_commands_run_or_are_refused() {
+    let opts = MockOptions::default();
+    let mut r = rig(opts.clone(), "slash", &opts.oauth_token).await;
+    let device = r.enable_and_pair().await;
+
+    // `hello.ops` has `slash`, and `commands` follows the hello.
+    let hello = r.hello();
+    assert!(
+        hello["body"]["ops"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("slash"))
+    );
+    let evs = r.mock.events();
+    let hello_at = evs.iter().position(|e| e["op"] == "hello").unwrap();
+    let commands_at = evs
+        .iter()
+        .position(|e| e["op"] == "commands")
+        .expect("a commands event");
+    assert!(commands_at > hello_at, "commands comes after hello");
+    let commands = &evs[commands_at]["body"];
+    let names: Vec<&str> = commands["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        envelope::REMOTE_SLASH_COMMANDS.to_vec(),
+        "the whole 5.9.3 allowlist"
+    );
+    assert!(
+        commands["local_only"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("connect"))
+    );
+    assert!(
+        commands["local_only"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("remote"))
+    );
+
+    let ack = |m: &MockRelay, seq: i64| {
+        m.events()
+            .into_iter()
+            .find(|e| e["op"] == "ack" && e["body"]["ref"]["seq"] == seq)
+    };
+    let refused = |m: &MockRelay, seq: i64| {
+        m.events()
+            .into_iter()
+            .find(|e| e["op"] == "refused" && e["body"]["ref"]["seq"] == seq)
+            .map(|e| e["body"]["code"].as_str().unwrap_or_default().to_owned())
+    };
+
+    // An allowed command runs: `/usage` prints, as typed, into `ack.output` only.
+    let mut seq = now_ms();
+    seq += 1;
+    let usage_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        seq,
+        "slash",
+        json!({"name": "usage", "args": null}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, usage_seq).is_some()).await,
+        "the /usage ack"
+    );
+    let a = ack(&r.mock, usage_seq).unwrap();
+    assert_eq!(a["device_id"], device.id());
+    assert_eq!(a["body"]["op"], "slash");
+    assert_eq!(a["body"]["result"], "done");
+    let output = a["body"]["output"].as_str().expect("usage prints");
+    assert!(output.contains("usage this session"), "{output}");
+    assert!(output.contains("tokens: input"), "{output}");
+    assert!(!output.contains('\u{1b}'), "no ANSI codes: {output:?}");
+    // Every viewer (and the TUI) learns what ran; the output itself is not a chat notice.
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| is_chat(e, "notice")
+            && e["body"]["code"] == "remote_slash"
+            && e["body"]["text"] == "/usage (from Safari on iPhone)"))
+            .await
+    );
+    assert_eq!(
+        r.count(|e| is_chat(e, "notice")
+            && e["body"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("usage this session"))),
+        0,
+        "the output goes to the device's ack only"
+    );
+
+    // A panel command answers with the panel as text, and the person's panel slot stays empty.
+    seq += 1;
+    let model_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        seq,
+        "slash",
+        json!({"name": "model", "args": null}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, model_seq).is_some()).await,
+        "/model ack"
+    );
+    let a = ack(&r.mock, model_seq).unwrap();
+    assert_eq!(a["body"]["result"], "done");
+    assert!(a["body"]["output"].as_str().is_some_and(|o| !o.is_empty()));
+    assert!(
+        !r.shell.view().panel().is_open(),
+        "no panel opened at the laptop"
+    );
+
+    // Refused, each with its code, and nothing ran.
+    let cases = [
+        (json!({"name": "connect", "args": null}), "local_only"),
+        (json!({"name": "remote", "args": "off"}), "local_only"),
+        (json!({"name": "quit", "args": null}), "local_only"),
+        (
+            json!({"name": "model", "args": "planner faux/x"}),
+            "local_only",
+        ),
+        (json!({"name": "mcp", "args": "restart amp"}), "local_only"),
+        (
+            json!({"name": "frobnicate", "args": null}),
+            "unknown_command",
+        ),
+        (json!({"name": "ticket", "args": "abc"}), "invalid_args"),
+        (json!({"name": "usage", "args": "now"}), "invalid_args"),
+    ];
+    let mut seqs = Vec::new();
+    for (body, _) in &cases {
+        seq += 1;
+        seqs.push(seq);
+        assert!(
+            r.mock
+                .send_command(&r.command(&device, seq, "slash", body.clone()))
+        );
+        let s = seq;
+        assert!(
+            r.drive(WAIT, |m| refused(m, s).is_some()).await,
+            "refused {body}"
+        );
+    }
+    for ((body, code), s) in cases.iter().zip(&seqs) {
+        assert_eq!(refused(&r.mock, *s).as_deref(), Some(*code), "{body}");
+        assert!(ack(&r.mock, *s).is_none(), "{body} has no ack");
+    }
+    assert_eq!(
+        r.count(|e| is_chat(e, "notice") && e["body"]["code"] == "remote_slash"),
+        2,
+        "only /usage and /model ran"
+    );
+    assert!(
+        r.link.is_on(),
+        "\"/remote off\" from a device changes nothing"
+    );
+    assert!(r.mock.ended().is_none());
 }

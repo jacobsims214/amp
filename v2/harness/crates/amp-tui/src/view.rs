@@ -206,6 +206,9 @@ pub struct ChatView {
     event_time: Option<Option<Instant>>,
     /// The manager's chat feed (#2370): every notice, warning and error line goes there too.
     feed: Mutex<Option<Arc<ManagerFeed>>>,
+    /// While a remote `slash` command runs (#6266): its notices, warnings and errors, kept for the
+    /// device's `ack.output` instead of drawn and fed to every viewer.
+    capture: Mutex<Option<Vec<String>>>,
     /// The hit-test rects of the last layout pass (AMP #6108): mouse events at the same screen
     /// size reuse them instead of laying the whole screen out again.
     hits: Mutex<Option<HitRects>>,
@@ -497,6 +500,7 @@ impl ChatView {
             strip,
             event_time: None,
             feed: Mutex::new(None),
+            capture: Mutex::new(None),
             hits: Mutex::new(None),
             dock,
             above_transcript,
@@ -1235,14 +1239,52 @@ impl ChatView {
         ));
     }
 
+    /// Starts keeping notices, warnings and errors for a remote command's output (#6266) instead
+    /// of showing them; [`Self::end_capture`] returns them.
+    pub fn begin_capture(&self) {
+        *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    }
+
+    /// The lines kept since [`Self::begin_capture`], ANSI codes removed; the view shows lines
+    /// again from now on.
+    pub fn end_capture(&self) -> Vec<String> {
+        self.capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default()
+    }
+
+    /// Keeps `text` when a capture is on.
+    fn captured(&self, text: &str) -> bool {
+        match self
+            .capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            Some(lines) => {
+                lines.push(rpi_tui::strip_ansi(text));
+                true
+            }
+            None => false,
+        }
+    }
+
     /// A dim one-off line in the transcript (command output, run outcome).
     pub fn add_notice(&self, text: &str) {
+        if self.captured(text) {
+            return;
+        }
         self.add_line(text, theme().colors.dim);
         self.feed_notice(NoticeLevel::Info, None, text);
     }
 
     /// A warning line in the transcript (something the person should decide on).
     pub fn add_warning(&self, text: &str) {
+        if self.captured(text) {
+            return;
+        }
         self.add_line(text, theme().colors.warning);
         self.feed_notice(NoticeLevel::Warn, None, text);
     }
@@ -1257,6 +1299,9 @@ impl ChatView {
 
     /// An error line in the transcript.
     pub fn add_error(&self, text: &str) {
+        if self.captured(text) {
+            return;
+        }
         self.add_line(text, theme().colors.error);
         self.feed_notice(NoticeLevel::Error, None, text);
     }

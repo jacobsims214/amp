@@ -440,6 +440,8 @@ async fn drive(
             _ = ticker.tick() => {
                 shell.view().tick();
                 shell.poll();
+                // Remote `slash` commands the poll handed over (#6266).
+                shell.run_remote_commands().await;
                 if let Some(link) = link {
                     let now = tokio::time::Instant::now();
                     if retry.due(off(link), now) {

@@ -49,9 +49,120 @@ use crate::manager_feed::{FeedEntry, ManagerFeed};
 
 /// At most this many prompts wait in the follow-up queue (section 5.4).
 pub const QUEUE_MAX: usize = 5;
-/// The ops this harness advertises in `hello.ops` and accepts (section 5.6 step 12): M1's, and
-/// `history` (6.6: the latest page, #6258; older pages, #6262).
-pub const OPS: [&str; 4] = ["prompt", "stop", "detach", "history"];
+/// The ops this harness advertises in `hello.ops` and accepts (section 5.6 step 12): M1's,
+/// `history` (6.6: the latest page, #6258; older pages, #6262) and `slash` (5.9.2, #6266).
+pub const OPS: [&str; 5] = ["prompt", "stop", "detach", "history", "slash"];
+
+/// What the host did with a remote `slash` command (5.9.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashOutcome {
+    /// It ran (or ran and failed, as typed): `ack {result: "done", output}`, with the text it
+    /// printed, if any (not yet redacted or cut: the link does both).
+    Done(Option<String>),
+    /// It started something that reports through events (`compact`): `ack {result: "started"}`.
+    Started,
+    /// It didn't run: `refused` with this code (`busy`, `unknown_command`, …).
+    Refused(Code),
+}
+
+/// The `commands` event of a host that runs no slash command: nothing runnable, and the
+/// local-only names so the browser can say so (5.9.1).
+pub fn no_remote_commands() -> envelope::CommandsBody {
+    envelope::CommandsBody {
+        commands: Vec::new(),
+        local_only: local_only_names(),
+    }
+}
+
+fn local_only_names() -> Vec<String> {
+    envelope::LOCAL_ONLY_SLASH_COMMANDS
+        .iter()
+        .map(|n| (*n).to_owned())
+        .collect()
+}
+
+/// The `commands` event of a chat that runs the whole remote-safe allowlist of 5.9.3 through
+/// its own command handler (the TUI's shell).
+pub fn remote_commands() -> envelope::CommandsBody {
+    use envelope::SlashArgs::{None as No, Optional};
+    let rows: [(&str, &str, &str, envelope::SlashArgs); 13] = [
+        (
+            "compact",
+            "/compact [instructions]",
+            "Summarize older turns to free context",
+            Optional,
+        ),
+        ("usage", "/usage", "Tokens, cost and compaction info", No),
+        (
+            "model",
+            "/model [roles | provider/model]",
+            "List models, show role models, or switch this chat's model",
+            Optional,
+        ),
+        (
+            "ticket",
+            "/ticket [id | none]",
+            "Show, switch or clear the current ticket",
+            Optional,
+        ),
+        (
+            "project",
+            "/project [id]",
+            "Show the project, or switch this chat to another",
+            Optional,
+        ),
+        (
+            "workers",
+            "/workers",
+            "The workers and what they are doing",
+            No,
+        ),
+        ("questions", "/questions", "Open ticket questions", No),
+        (
+            "plan",
+            "/plan",
+            "Plan approval state, epics and stories",
+            No,
+        ),
+        (
+            "amp",
+            "/amp",
+            "The AMP connection: server, user, MCP health",
+            No,
+        ),
+        ("mcp", "/mcp", "MCP server health", No),
+        (
+            "agents",
+            "/agents [name]",
+            "Agents, or one agent's details",
+            Optional,
+        ),
+        (
+            "skills",
+            "/skills [name]",
+            "Skills, or one skill's details",
+            Optional,
+        ),
+        (
+            "reload",
+            "/reload",
+            "Reload agents, skills, models and MCP config from disk",
+            No,
+        ),
+    ];
+    envelope::CommandsBody {
+        commands: rows
+            .into_iter()
+            .map(|(name, usage, summary, args)| envelope::SlashCommandInfo {
+                name: name.into(),
+                usage: usage.into(),
+                summary: summary.into(),
+                args,
+            })
+            .collect(),
+        local_only: local_only_names(),
+    }
+}
 
 /// Where the session's chat comes from and where remote input goes: the chat's shell.
 pub trait RemoteHost: Send + Sync {
@@ -72,6 +183,23 @@ pub trait RemoteHost: Send + Sync {
     /// live tail only.
     fn session_file(&self) -> Option<PathBuf> {
         None
+    }
+    /// The slash commands this chat runs for a remote device, for the `commands` event (5.9.1).
+    /// Default: none ([`no_remote_commands`]); a host that runs them returns [`remote_commands`].
+    fn commands(&self) -> envelope::CommandsBody {
+        no_remote_commands()
+    }
+    /// Runs a remote `slash` command that passed the link's checks (allowlist, argument form,
+    /// listed in [`Self::commands`]) as if typed, its output captured (5.9.2). `device_name` is
+    /// for the `remote_slash` notice the host shows. Default: `unknown_command`.
+    fn run_slash(
+        &self,
+        name: String,
+        args: Option<String>,
+        device_name: String,
+    ) -> BoxFuture<'static, SlashOutcome> {
+        let _ = (name, args, device_name);
+        Box::pin(async { SlashOutcome::Refused(Code::UnknownCommand) })
     }
 }
 
@@ -1032,6 +1160,8 @@ struct Actor {
     heartbeat_every: Duration,
     last_status: Option<Value>,
     last_status_ms: i64,
+    /// The last `commands` body sent (5.9.1): sent again when the host's list changes.
+    last_commands: Option<Value>,
     stream_gen: u64,
     backoff: Duration,
     reconnect_at: Option<tokio::time::Instant>,
@@ -1101,6 +1231,7 @@ impl Actor {
             heartbeat_every: Duration::from_secs(reg.heartbeat_interval_s.clamp(1, 60) as u64),
             last_status: None,
             last_status_ms: 0,
+            last_commands: None,
             stream_gen: 0,
             backoff: link.shared.deps.tuning.backoff_base,
             reconnect_at: None,
@@ -1245,6 +1376,24 @@ impl Actor {
         self.send("hello", None, body);
         self.last_status = Some(self.status_body());
         self.last_status_ms = now_ms();
+        // 5.9.1: right after every hello, since `slash` is advertised.
+        self.send_commands();
+    }
+
+    /// The `commands` event (5.9.1): what a device may run with `slash`.
+    fn send_commands(&mut self) {
+        let body = self.deps().host.commands().body();
+        self.send("commands", None, body.clone());
+        self.last_commands = Some(body);
+    }
+
+    /// Sends `commands` again when the host's list changed (5.9.1: "whenever the list changes").
+    fn maybe_commands(&mut self) {
+        let body = self.deps().host.commands().body();
+        if self.last_commands.as_ref() != Some(&body) {
+            self.send("commands", None, body.clone());
+            self.last_commands = Some(body);
+        }
     }
 
     fn maybe_status(&mut self, force: bool) {
@@ -1538,6 +1687,9 @@ impl Actor {
             self.start_next().await;
         }
         self.maybe_status(false);
+        if self.last_commands.is_some() {
+            self.maybe_commands();
+        }
         None
     }
 
@@ -1912,6 +2064,9 @@ impl Actor {
             Command::History { before, limit } => {
                 self.history(device_id, seq, before, limit).await;
             }
+            Command::Slash { name, args } => {
+                self.slash(device_id, device_name, seq, name, args).await;
+            }
             // Not advertised in `hello.ops` yet, so the command check refuses them first.
             other => {
                 self.refuse(&Refusal {
@@ -1924,6 +2079,75 @@ impl Actor {
             }
         }
         None
+    }
+
+    /// `slash` (5.9.2): step 15's checks in order (the 5.9.3 argument forms, the host's own
+    /// `commands` list, idle-only while busy), then the host runs it as typed and the ack carries
+    /// its printed text, redacted and then cut to 16 KiB. Never queued.
+    async fn slash(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        seq: i64,
+        name: String,
+        args: Option<String>,
+    ) {
+        let refusal = |code| Refusal {
+            code,
+            device_id: Some(device_id.clone()),
+            seq: Some(seq),
+            op: Some("slash".into()),
+            last_seq: None,
+        };
+        let listed = || {
+            self.deps()
+                .host
+                .commands()
+                .commands
+                .iter()
+                .any(|c| c.name == name)
+        };
+        let checked = envelope::slash_check(&name, args.as_deref()).and_then(|()| {
+            if !listed() {
+                Err(Code::UnknownCommand)
+            } else if envelope::slash_idle_only(&name, args.as_deref())
+                && reply_busy(&self.deps().host.status(), self.busy)
+            {
+                // The host also refuses one while a compaction runs, which only it knows.
+                Err(Code::Busy)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(code) = checked {
+            self.refuse(&refusal(code));
+            return;
+        }
+        let outcome = self
+            .deps()
+            .host
+            .run_slash(name.clone(), args, device_name)
+            .await;
+        let body = match outcome {
+            SlashOutcome::Done(output) => {
+                // R-M11: redacted before it is cut (the cut could split a secret).
+                let output = output.map(|o| self.deps().redactor.redact(&o));
+                envelope::slash_ack_body(&device_id, seq, "done", output.as_deref())
+            }
+            SlashOutcome::Started => envelope::slash_ack_body(&device_id, seq, "started", None),
+            SlashOutcome::Refused(code) => {
+                self.refuse(&refusal(code));
+                return;
+            }
+        };
+        let result = body["result"].as_str().unwrap_or_default().to_owned();
+        self.send("ack", Some(&device_id), body);
+        self.log_action("slash", Some(&device_id), &result);
+        if name == "reload" {
+            // 5.9.3: a reload is followed by a new `commands` event.
+            self.send_commands();
+        }
+        self.maybe_status(true);
     }
 
     /// `history` (6.6.3): the latest page for `before: null`, built here between two events so
