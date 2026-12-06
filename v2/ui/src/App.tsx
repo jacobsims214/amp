@@ -20,7 +20,7 @@ import { Trace } from './pages/Trace'
 import { Portfolio } from './pages/Portfolio'
 import { Artifacts } from './pages/Artifacts'
 import { ArtifactView } from './pages/ArtifactView'
-import { Session } from './pages/Session'
+import { Session, SessionByHarness } from './pages/Session'
 import { Sessions } from './pages/Sessions'
 import { AgentTokens } from './pages/AgentTokens'
 import { TicketPage } from './pages/TicketPage'
@@ -64,6 +64,8 @@ export default function App() {
         <Routes>
           {/* Standalone (no sidebar) so it works on a phone; served with a strict CSP. */}
           <Route path="/sessions/:sessionId" element={<Session />} />
+          {/* A daemon's stable address (protocol 12.6): finds its newest live session, then loads it in full. */}
+          <Route path="/sessions/h/:harnessId" element={<SessionByHarness />} />
           {/* The requester surfaces, deliberately OUTSIDE the app shell (AMP #3988).
               A requester is a customer — possibly in no org at all — and the shell is
               the team's frame: project tree, org admin, trace, agents, every internal

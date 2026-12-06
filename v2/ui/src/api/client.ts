@@ -162,6 +162,31 @@ export interface DeviceRequest {
   expires_at_ms: number
 }
 
+/**
+ * One device request as the requesting browser reads it back (GET /api/remote/device-requests/:id,
+ * protocol 8.5.2): the list object plus how and when it was decided, and the harness's `failed` code.
+ */
+export interface DeviceRequestDetail extends DeviceRequest {
+  decided_via: 'ui' | 'keyboard' | null
+  decided_at_ms: number | null
+  result_code: string | null
+}
+
+/** One of the caller's harnesses as amp-api records it (GET /api/remote/harnesses, protocol 8.5.1). */
+export interface RemoteHarness {
+  harness_id: string
+  /** b64u raw P-256 key; trust it only after checking fp(harness_pub) == harness_id. */
+  harness_pub: string
+  harness_fp_display: string
+  host: string
+  os: string
+  label: string
+  mode: 'interactive' | 'daemon' | string
+  first_seen_at_ms: number
+  last_seen_at_ms: number
+  live_session: { session_id: string; project: { id: number; name: string } | null; online: boolean } | null
+}
+
 /** A cancellable read's option: the signal that aborts it. */
 export interface ReadOpts { signal?: AbortSignal }
 
@@ -589,6 +614,14 @@ export const api = {
     post<{ request_id: string; state: string }>(`/remote/device-requests/${encodeURIComponent(id)}/approve`),
   denyDeviceRequest: (id: string) =>
     post<{ request_id: string; state: string }>(`/remote/device-requests/${encodeURIComponent(id)}/deny`),
+  // The requesting browser's side of AMP device approval (protocol 7.8.2, 8.5.2).
+  listRemoteHarnesses: () =>
+    get<{ harnesses: RemoteHarness[] | null }>('/remote/harnesses').then(r => r.harnesses ?? []),
+  createDeviceRequest: (msg: { request: object; sig: string }) =>
+    post<{ request_id: string; state: string; expires_at_ms: number }>('/remote/device-requests', msg),
+  getDeviceRequest: (id: string) =>
+    get<DeviceRequestDetail>(`/remote/device-requests/${encodeURIComponent(id)}`),
+  cancelDeviceRequest: (id: string) => del(`/remote/device-requests/${encodeURIComponent(id)}`),
 
   // Audit log: global admins any; org admins pass orgId; project owners projectId.
   // `q.limit` caps the rows; `opts.signal` cancels the load.

@@ -17,6 +17,7 @@ describe('device key gate (#2381 M6)', () => {
     const c = sessionPageOnly(webRemoteCrypto(memoryStore()), () => allowed)
     await expect(c.ensureDevice()).rejects.toBeInstanceOf(KeyGateError)
     await expect(c.signPairRequest({} as never)).rejects.toBeInstanceOf(KeyGateError)
+    await expect(c.signDeviceRequest({} as never)).rejects.toBeInstanceOf(KeyGateError)
     await expect(c.pinHarness({ harness_id: 'h', harness_pub: 'p', host: 'x', pinned_until_ms: 1 })).rejects.toBeInstanceOf(KeyGateError)
     expect(await c.deviceId()).toBeNull() // reads stay open
     expect(await c.harnessPin('h')).toBeNull()

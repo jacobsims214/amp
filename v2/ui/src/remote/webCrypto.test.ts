@@ -4,7 +4,7 @@ import { idbStore, memoryStore } from './deviceStore'
 import { MAX_PIN_MS, webRemoteCrypto } from './webCrypto'
 import { buildCommand, checkEvent } from './envelope'
 import { NotPairedError } from './crypto'
-import { envelopeSigningInput, pairRequestSigningInput } from './protocol'
+import { envelopeSigningInput, deviceRequestSigningInput, pairRequestSigningInput } from './protocol'
 import { nodeVerifyES256, SignedHarness, testKey } from '../test/signedHarness'
 import { loadVectors } from '../test/vectors'
 
@@ -61,6 +61,19 @@ describe('device key (protocol 3.1)', () => {
       pairing_id: '8D2MNaiyK5zBsUK22WHj_A', device_id: dev.device_id, device_pub: dev.device_pub, device_name: 'Chrome on macOS', ts: 1, nonce: 'n' }
     const sig = await c.signPairRequest(req)
     expect(nodeVerifyES256(dev.device_pub, pairRequestSigningInput(req), sig)).toBe(true)
+  })
+
+  it('signs a device request (protocol 7.8.2) over its own prefix, and only for this device', async () => {
+    const c = webRemoteCrypto(memoryStore())
+    const dev = await c.ensureDevice()
+    const req = { type: 'device_request' as const, v: 1 as const, request_id: '33pW2_IFlS1aBqRWSJ8B2g', session_id: 'rs_YIL0d-r7J-AHLPpZ00o2bA',
+      harness_id: harness.fingerprint, device_id: dev.device_id, device_pub: dev.device_pub, device_name: 'Safari on iPhone', ts: 1, nonce: 'n' }
+    const sig = await c.signDeviceRequest(req)
+    expect(nodeVerifyES256(dev.device_pub, deviceRequestSigningInput(req), sig)).toBe(true)
+    // Not interchangeable with a pair request's signature (different prefix, 3.2).
+    expect(nodeVerifyES256(dev.device_pub, pairRequestSigningInput(req), sig)).toBe(false)
+    expect(new TextDecoder().decode(deviceRequestSigningInput(req)).startsWith('amp-rc/1 device-request\n{"device_id":')).toBe(true)
+    await expect(c.signDeviceRequest({ ...req, device_id: 'someone-else' })).rejects.toThrow(/another device/)
   })
 
   it('refuses to sign before a device key exists', async () => {

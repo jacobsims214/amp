@@ -43,7 +43,7 @@ export class KeyGateError extends Error {
 
 /**
  * Wraps a RemoteCrypto so the operations that use or create the private key, or write
- * trust (signCommand, signPairRequest, ensureDevice, pinHarness), refuse unless
+ * trust (signCommand, signPairRequest, signDeviceRequest, ensureDevice, pinHarness), refuse unless
  * `allowed()`. Reading pins, the device id and verifying events stay open.
  */
 export function sessionPageOnly(inner: RemoteCrypto, allowed: () => boolean = () => onSessionPage()): RemoteCrypto {
@@ -58,6 +58,7 @@ export function sessionPageOnly(inner: RemoteCrypto, allowed: () => boolean = ()
     signCommand: gate(cmd => inner.signCommand(cmd)),
     ensureDevice: gate(() => inner.ensureDevice()),
     signPairRequest: gate(req => inner.signPairRequest(req)),
+    signDeviceRequest: gate(req => inner.signDeviceRequest(req)),
     pinHarness: gate(pin => inner.pinHarness(pin)),
   }
 }

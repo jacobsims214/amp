@@ -9,6 +9,7 @@
  */
 import type { RemoteCrypto } from '../crypto'
 import { pairingLinkFor } from '../pairingLink'
+import { mockDeviceApproval, type MockDeviceScenario } from './mockDeviceApproval'
 import type { RemoteDeps } from '../remote-context'
 import { RelayError, type EventStreamHandlers, type RelayTransport } from '../transport'
 import type {
@@ -41,6 +42,7 @@ export function mockCrypto(opts: { paired?: boolean } = {}): RemoteCrypto {
     verifyEvent: async (env, pin: HarnessPin) => env.sig === MOCK_SIG && pin.harness_id === env.harness_id,
     ensureDevice: async () => ({ device_id: MOCK_DEVICE_ID, device_pub: MOCK_DEVICE_PUB }),
     signPairRequest: async () => MOCK_SIG,
+    signDeviceRequest: async () => MOCK_SIG,
     pinHarness: async pin => { paired = true; return pin },
   }
 }
@@ -565,6 +567,10 @@ export function mockTransport(relay: MockRelay): RelayTransport {
       if (other >= 0) { relay.others[other] = endedCopy(relay.others[other], 'disconnected'); return }
       check(id); relay.end('disconnected')
     },
+    sessionByHarness: async harnessId => {
+      if (harnessId !== MOCK_HARNESS_ID || relay.ended) throw new RelayError(404, 'not_found', 'No live session for that agent.')
+      return relay.sessionId
+    },
     pair: async (id, msg) => {
       check(id)
       // The mock laptop says yes after a few seconds, long enough to see the code.
@@ -635,7 +641,13 @@ export function devMockDeps(kind: string = '1', stream?: { at_ms: number; event:
   // Stopped inside a run (a cut replay, the worker scene): the fake harness is busy.
   const open = replay?.reduce<string | null>((run, e) => e.event.type === 'run_start' ? e.event.run_id : e.event.type === 'run_end' ? null : run, null)
   if (open) relay.markRunning(open)
-  return { transport: mockTransport(relay), crypto: mockCrypto({ paired: !pairingLinkFor(MOCK_SESSION_ID) }), mock: true }
+  // `VITE_MOCK_DEVICE=<scenario>` (dev only): an unpaired browser asking for approval in AMP (#6318,
+  // mockDeviceApproval.ts). Not a query parameter: the session page drops its URL's query at load.
+  const device = (import.meta.env.VITE_MOCK_DEVICE || null) as MockDeviceScenario | null
+  return {
+    transport: mockTransport(relay), crypto: mockCrypto({ paired: !pairingLinkFor(MOCK_SESSION_ID) && !device }), mock: true,
+    approval: mockDeviceApproval(relay, device ?? 'approve'),
+  }
 }
 
 /**

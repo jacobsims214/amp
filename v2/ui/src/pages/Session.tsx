@@ -13,11 +13,13 @@ import { useAuth } from '../hooks/useAuth'
 import { remoteAvailable, useRemote } from '../remote/remote-context'
 import { acceptPairingLink } from '../remote/pairingLink'
 import { useRemoteSession } from '../remote/useRemoteSession'
+import { RelayError } from '../remote/transport'
 import { endReasonText, isBusy, type HistoryState, type TranscriptItem } from '../remote/session'
 import type { SessionDetail, SessionStatus } from '../remote/types'
 import { BandLoader } from '../components/brand/BandLoader'
 import { PairingPanel } from '../components/remote/PairingPanel'
 import { DeviceApprovalCards } from '../components/remote/DeviceApproval'
+import { DeviceWaiting } from '../components/remote/DeviceWaiting'
 import { AnswerCard, NeedsYouStrip, PlanApprovalCard } from '../components/remote/AnswerCard'
 import { needsYou } from '../remote/needsYou'
 import { ConfirmButton } from '../components/ui/ConfirmButton'
@@ -183,6 +185,54 @@ export function Session() {
   return <SessionView sessionId={sessionId} />
 }
 
+/** A harness id is fp(harness_pub): 32 bytes, b64u (protocol 2). */
+const HARNESS_ID = /^[A-Za-z0-9_-]{43}$/
+
+/**
+ * /sessions/h/:harnessId — a daemon's stable address (protocol 8.3 `by-harness`, 12.6). A daemon
+ * that restarts in a new remote session keeps this address: the page asks the relay for the
+ * owner's newest live proven session of that harness and loads it with a full page load (the key
+ * gate and the strict CSP, keyGate.ts). A browser that isn't paired with the harness then asks for
+ * approval in AMP there (DeviceWaiting, protocol 7.8.2).
+ */
+export function SessionByHarness() {
+  const { harnessId = '' } = useParams()
+  const { me, loading } = useAuth()
+  const deps = useRemote()
+  const [missing, setMissing] = useState<string | null>(null)
+  const valid = HARNESS_ID.test(harnessId)
+  const available = !loading && remoteAvailable(me, deps)
+  useEffect(() => {
+    if (!available || !valid) return
+    let cancelled = false
+    const t = deps.transport
+    const lookup = t.sessionByHarness
+      ? t.sessionByHarness(harnessId)
+      : Promise.reject(new Error('This AMP can\'t look up an agent\'s session yet.'))
+    lookup.then(id => {
+      if (cancelled) return
+      if (!SESSION_ID.test(id)) { setMissing('AMP answered with something that isn\'t a session.'); return }
+      window.location.replace(`/sessions/${id}`)
+    }, e => {
+      if (cancelled) return
+      setMissing(e instanceof RelayError && e.status === 404
+        ? 'This agent has no live session right now. It may be stopped or still starting; this address works again once it is running.'
+        : e instanceof Error ? e.message : 'Couldn\'t look up the agent\'s session.')
+    })
+    return () => { cancelled = true }
+  }, [available, valid, harnessId, deps.transport])
+
+  if (loading) return <div className="flex justify-center py-16"><BandLoader label="Loading" /></div>
+  if (!remoteAvailable(me, deps)) {
+    return <Message title="Remote control isn't available">
+      <p className="m-0">Remote control of harness sessions is off on this AMP server or for your organization. An org admin can turn it on in the org's settings.</p>
+    </Message>
+  }
+  if (!valid) return <Message title="No such agent"><p className="m-0">That isn't an agent's session link.</p></Message>
+  if (missing) return <Message title="No live session"><p className="m-0">{missing}</p><p className="m-0"><a className="underline" href="/sessions">All sessions</a></p></Message>
+  return <Frame title="Remote session"><div className="flex justify-center py-16"><BandLoader label="Finding the agent's session" /></div></Frame>
+}
+
 function SessionView({ sessionId }: { sessionId: string }) {
   const { phase, state, sendPrompt, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
   const scroller = useRef<HTMLDivElement>(null)
@@ -273,13 +323,16 @@ function SessionView({ sessionId }: { sessionId: string }) {
     return <Frame title="Remote session"><PairingPanel detail={phase.detail} link={phase.link} onPaired={paired} /></Frame>
   }
   if (phase.kind === 'unpaired') {
-    // `relink` re-reads the session with the link now held in memory: the same `pairing` phase a
-    // page load from the laptop's link reaches (`useRemoteSession`), so both entries pair identically.
-    return <Message title="Pair this device from the laptop">
-      <p className="m-0">This browser isn't paired with <b className="text-ink">{phase.detail.host}</b> yet, so it can't show or send anything for this session.</p>
-      <LinkEntry detail={phase.detail} onAccepted={retryLoad} />
-      <p className="m-0 amp-num text-[12px] text-ink-3">Laptop key {phase.detail.harness_fp_display}</p>
-    </Message>
+    // No pin and no link: ask AMP to approve this device (protocol 7.8.2, #6318). Where AMP approval
+    // isn't available, link pairing is offered instead. `LinkEntry` re-reads the session with the
+    // link now held in memory: the same `pairing` phase a page load from the laptop's link reaches
+    // (`useRemoteSession`), so both entries pair identically.
+    return <Frame title={phase.detail.host}>
+      <DeviceWaiting detail={phase.detail} onPaired={paired} keyboardPairing={<>
+        <LinkEntry detail={phase.detail} onAccepted={retryLoad} />
+        <p className="m-0 amp-num text-[12px] text-ink-3">Laptop key {phase.detail.harness_fp_display}</p>
+      </>} />
+    </Frame>
   }
 
   const { detail } = phase

@@ -16,7 +16,7 @@
  * WebCrypto get: the page shows "Pair this device from the laptop" and renders
  * nothing from the relay.
  */
-import type { PairRequest } from './protocol'
+import type { DeviceRequestBody, PairRequest } from './protocol'
 import type { CommandEnvelope, Envelope, HarnessPin, UnsignedCommand } from './types'
 
 /** This browser's public identity for remote control. */
@@ -35,6 +35,8 @@ export interface RemoteCrypto {
   ensureDevice(): Promise<DeviceIdentity>
   /** Signs a pair request (protocol 7.2) with the device key; returns the b64u P1363 signature. */
   signPairRequest(request: PairRequest): Promise<string>
+  /** Signs a device request (protocol 7.8.2) with the device key; returns the b64u P1363 signature. */
+  signDeviceRequest(request: DeviceRequestBody): Promise<string>
   /**
    * Pins a harness after the laptop accepted this device (protocol 7.5). Refuses a key whose
    * fingerprint isn't `harness_id`, and caps the pin at 30 days.
@@ -57,5 +59,6 @@ export const unpairedCrypto: RemoteCrypto = {
   verifyEvent: async () => false,
   ensureDevice: async () => { throw new NotPairedError() },
   signPairRequest: async () => { throw new NotPairedError() },
+  signDeviceRequest: async () => { throw new NotPairedError() },
   pinHarness: async () => { throw new NotPairedError() },
 }

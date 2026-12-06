@@ -54,6 +54,11 @@ export interface RelayTransport {
   revokeAll(): Promise<{ ended: number; devices_revoked: number }>
   /** POSTs a pair request (protocol 7.3). Resolves on 202 with the pairing window's expiry. */
   pair(id: string, msg: PairMessage): Promise<{ expires_at_ms: number | null }>
+  /**
+   * The caller's newest live proven session of a harness (8.3 `GET /api/sessions/by-harness/:harness_id`,
+   * #6251): a daemon's stable address `/sessions/h/<harness_id>`. Rejects with RelayError 404 when there is none.
+   */
+  sessionByHarness?(harnessId: string, projectId?: number): Promise<string>
 }
 
 /** Shown when the relay service isn't running (amp-relay scaled to 0 or not deployed). */
@@ -132,6 +137,14 @@ export const httpTransport: RelayTransport = {
     if (!res.ok) throw await errorFrom(res)
     const body = await res.json() as { sessions?: SessionSummary[] }
     return body.sessions ?? []
+  },
+
+  async sessionByHarness(harnessId, projectId) {
+    refuseIfEnded()
+    const q = projectId != null ? `?project_id=${projectId}` : ''
+    const res = await fetch(`/api/sessions/by-harness/${enc(harnessId)}${q}`, { headers: { Accept: 'application/json' } })
+    if (!res.ok) throw await errorFrom(res)
+    return ((await res.json()) as { session_id: string }).session_id
   },
 
   async getSession(id) {
