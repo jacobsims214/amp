@@ -1765,7 +1765,8 @@ impl Actor {
         let now = now_ms();
         let allowed = match cmd.command {
             Command::Prompt { .. } => self.prompts.take(now),
-            Command::Stop | Command::Detach => self.ops.take(now),
+            // The v1 additions (#6249, #6245) never pass `check_command`'s M1 allowlist yet.
+            _ => self.ops.take(now),
         };
         if !allowed {
             self.refuse(&Refusal {
@@ -1875,6 +1876,16 @@ impl Actor {
                 );
                 self.log_action("detach", Some(&device_id), "done");
                 return Some(("detached".into(), true));
+            }
+            // Not advertised in `hello.ops` yet, so `check_command` refuses them first.
+            other => {
+                self.refuse(&Refusal {
+                    code: Code::UnknownOp,
+                    device_id: Some(device_id),
+                    seq: Some(seq),
+                    op: Some(other.op().into()),
+                    last_seq: None,
+                });
             }
         }
         None
