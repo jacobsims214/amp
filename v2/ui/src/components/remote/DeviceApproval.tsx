@@ -2,8 +2,9 @@
  * Device approval for the harness owner (protocol 7.8 / 8.5.2, AMP #6275; approved mockup 238 v1,
  * state "Device approval"). A new browser that paired with one of your laptops can't control it
  * until you approve it from a device you already use. Each pending request is a card: which laptop
- * it wants, the new device's name and when it asked, and its key, which the new device shows on its
- * waiting screen — approve only if the two match.
+ * it wants, the new device's name, raw user agent and when it asked, and its key, which the new
+ * device shows on its waiting screen — approve only if the two match, and only for a device you
+ * are holding right now (protocol 7.8.1, AMP #6329).
  *
  * Shown on the Sessions list (every harness of yours) and under the header of an open session
  * (that session's harness only). It polls GET /api/remote/device-requests while the tab is visible;
@@ -59,6 +60,7 @@ function RequestCard({ r, now, bar, onDecided }: {
   const [outcome, setOutcome] = useState<Outcome | null>(null)
   const host = r.harness.label?.trim() || r.harness.host
   const name = deviceLabel(r)
+  const ua = r.user_agent?.trim() ?? ''
   const headingId = `devreq-${r.request_id}`
 
   const decide = async (approve: boolean) => {
@@ -91,10 +93,18 @@ function RequestCard({ r, now, bar, onDecided }: {
           {r.project && <> · {r.project.name}</>}
           {' · '}asked <span className="amp-num" title={new Date(r.created_at_ms).toLocaleString()}>{clock(r.created_at_ms)}</span> ({ago(r.created_at_ms, now)})
         </p>
+        {ua && (
+          // The raw user agent, as protocol 7.8.1 asks: the name above is the requester's own claim.
+          <p className="m-0 -mt-1 font-mono text-[11.5px] leading-snug text-ink-3 break-all line-clamp-2" title={ua} data-testid="device-user-agent">
+            <span className="sr-only">User agent: </span>{ua}
+          </p>
+        )}
         <div className="grid gap-1 justify-items-start">
           <span className="amp-num inline-flex items-center text-[13px] tracking-[.06em] bg-surface-3 text-ink px-2 py-1 rounded-[var(--radius)]"
             data-testid="device-key" aria-label={`Device key ${r.device_fp_display}`}>{r.device_fp_display}</span>
-          <span className="text-[12px] text-ink-3">Approve only if the new device shows this same key.</span>
+          <span className="text-[12px] text-ink-3">
+            Approve only if the new device shows this same key. <b className="font-semibold text-ink-2">Only approve a device you are holding right now.</b>
+          </span>
         </div>
         {open && (
           <div className="flex flex-wrap items-center gap-2 [&_.amp-btn]:min-h-[40px] sm:[&_.amp-btn]:min-h-0">

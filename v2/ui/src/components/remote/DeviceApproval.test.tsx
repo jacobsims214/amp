@@ -42,9 +42,21 @@ describe('DeviceApprovalCards', () => {
     expect(card).toHaveTextContent('Chrome on Android · AMP · asked')
     expect(card).toHaveTextContent('1m ago')
     expect(within(card).getByTestId('device-key')).toHaveTextContent('7F3A 91C2 04BE D5E8')
-    expect(within(card).getByText('Approve only if the new device shows this same key.')).toBeInTheDocument()
+    expect(card).toHaveTextContent('Approve only if the new device shows this same key.')
+    expect(within(card).getByText('Only approve a device you are holding right now.')).toBeInTheDocument()
+    const ua = within(card).getByTestId('device-user-agent')
+    expect(ua).toHaveTextContent('Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0')
+    expect(ua).toHaveAttribute('title', 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0')
     expect(within(card).getByRole('button', { name: /Approve device/ })).toBeEnabled()
     expect(within(card).getByRole('button', { name: 'Deny' })).toBeEnabled()
+  })
+
+  it('leaves the user agent line out when the request has none', async () => {
+    list = [pending({ user_agent: '' })]
+    render(<DeviceApprovalCards />)
+    const card = await screen.findByTestId('device-request')
+    expect(within(card).queryByTestId('device-user-agent')).toBeNull()
+    expect(within(card).getByText('Only approve a device you are holding right now.')).toBeInTheDocument()
   })
 
   it('renders nothing with no pending requests, and leaves out expired or other harnesses', async () => {

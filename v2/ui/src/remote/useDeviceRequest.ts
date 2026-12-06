@@ -6,7 +6,8 @@
  *    otherwise AMP approval isn't available and the page offers link pairing instead.
  * 2. Creates or reuses the device key and opens the session's event stream (so the result can't
  *    be missed), then POSTs the device request signed by the device key.
- * 3. Shows the device's display fingerprint while it waits; polls the request every 3 s for
+ * 3. Shows the device's display fingerprint while it waits, and the laptop's from the record key it
+ *    will pin (`laptopFp`; never the relay's `harness_fp_display`); polls the request every 3 s for
  *    `denied`, `expired`, `cancelled` or `failed`, and waits on the stream for the harness's signed
  *    `pair_result` (`pairing_id` = `request_id`).
  * 4. On `accepted`, verified with the key from AMP's record, pins that key (7.8.5: a key is pinned
@@ -41,6 +42,8 @@ interface Prepared {
   pin: HarnessPin
   request: DeviceRequestBody
   fp: string
+  /** The display fingerprint of `pin`'s key: the laptop key this page checks events with and pins. */
+  laptopFp: string
   /** Signs and POSTs the request, once: later calls return the same answer. */
   send(): Promise<{ expires_at_ms: number }>
 }
@@ -49,6 +52,8 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
   const { transport, crypto, approval = httpDeviceApproval } = useRemote()
   const [state, setState] = useState<DeviceRequestState>({ kind: 'checking' })
   const [untrusted, setUntrusted] = useState(0)
+  /** The laptop key from amp-api's record (checked against the harness id), for people to compare. */
+  const [laptopFp, setLaptopFp] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   /** False after Cancel: nothing is asked until the person asks again. */
   const [active, setActive] = useState(true)
@@ -97,9 +102,10 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
           const device = await crypto.ensureDevice()
           const request = buildDeviceRequest({ session_id: detail.session_id, harness_id: rec.harness_id, device, device_name: deviceNameFromUA(navigator.userAgent) })
           const fp = await displayFingerprint(b64uDecode(device.device_pub))
+          const laptopFp = await displayFingerprint(b64uDecode(rec.harness_pub))
           let created: Promise<{ expires_at_ms: number }> | null = null
           const send = () => created ??= crypto.signDeviceRequest(request).then(sig => approval.createRequest({ request, sig }))
-          return { pin, request, fp, send }
+          return { pin, request, fp, laptopFp, send }
         })()
         prepared.current.set(attempt, p)
       }
@@ -110,6 +116,7 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
       if (stopped) return
       if ('none' in prep) return finish({ kind: 'no_approval', why: prep.none })
       const { pin, request } = prep
+      setLaptopFp(prep.laptopFp)
       setState(s => s.kind === 'waiting' ? s : { kind: 'waiting', fp: prep.fp, device_name: request.device_name, asked_at_ms: null, approved: false })
 
       const onResult = async (b: PairResultBody) => {
@@ -230,5 +237,5 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
     setAttempt(a => a + 1)
   }, [])
 
-  return { state, untrusted, cancel, askAgain }
+  return { state, untrusted, laptopFp, cancel, askAgain }
 }

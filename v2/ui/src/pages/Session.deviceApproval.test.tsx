@@ -177,6 +177,13 @@ describe('a new device asks for approval in AMP (protocol 7.8.2)', () => {
     expect((await crypto.harnessPin(harnessKey.fingerprint))!.harness_pub).toBe(harnessKey.public_raw_b64u)
   })
 
+  it('shows the laptop key it pins from AMP\'s record, not the relay\'s display key (AMP #6329)', async () => {
+    const amp = fakeAmp({ detail: { harness_pub: otherKey.public_raw_b64u, harness_fp_display: otherKey.fingerprint_display } })
+    renderPage(amp)
+    expect(await screen.findByTestId('laptop-key')).toHaveTextContent(`Laptop key ${harnessKey.fingerprint_display}`)
+    expect(screen.queryByText(new RegExp(otherKey.fingerprint_display))).toBeNull()
+  })
+
   it('drops a forged pair_result and keeps waiting', async () => {
     const amp = fakeAmp()
     const crypto = renderPage(amp)

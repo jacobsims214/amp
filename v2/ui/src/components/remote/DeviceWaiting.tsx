@@ -6,7 +6,8 @@
  *
  * The page asks by itself (useDeviceRequest) and shows this device's key, the same key the owner's
  * approval card shows ("Approve only if the new device shows this same key"). It opens the session
- * by itself once the laptop has pinned the device. When AMP approval can't be used for this laptop
+ * by itself once the laptop has pinned the device. Its "Laptop key" is the key from AMP's record that
+ * it pins, not the one the relay reports. When AMP approval can't be used for this laptop
  * (not registered with AMP, or the org or laptop approves at the keyboard only), it says why and
  * shows `keyboardPairing`, the link-pairing entry.
  */
@@ -24,7 +25,7 @@ export function DeviceWaiting({ detail, onPaired, keyboardPairing }: {
   /** Link pairing (paste or scan the laptop's link), offered when AMP approval isn't available. */
   keyboardPairing: ReactNode
 }) {
-  const { state, untrusted, cancel, askAgain } = useDeviceRequest(detail, onPaired)
+  const { state, untrusted, laptopFp, cancel, askAgain } = useDeviceRequest(detail, onPaired)
   const now = useNow(state.kind === 'waiting', 15_000)
   const host = detail.label || detail.host
   const daemon = detail.mode === 'daemon'
@@ -102,8 +103,10 @@ export function DeviceWaiting({ detail, onPaired, keyboardPairing }: {
         </>
       )}
 
-      {state.kind !== 'no_approval' && (
-        <p className="m-0 mt-4 amp-num text-[12px] text-ink-3">Laptop key {detail.harness_fp_display}</p>
+      {/* The key this page pins, from AMP's record of the laptop (checked against the harness id),
+          never the relay's harness_fp_display (AMP #6329). Unknown until that record is read. */}
+      {state.kind !== 'no_approval' && laptopFp && (
+        <p className="m-0 mt-4 amp-num text-[12px] text-ink-3" data-testid="laptop-key">Laptop key {laptopFp}</p>
       )}
 
       {untrusted > 0 && (
