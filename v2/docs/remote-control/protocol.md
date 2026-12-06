@@ -2,7 +2,8 @@
 
 **Status:** contract for milestone M1 (epic 165, story 402). Ticket #2369. Written 2026-10-25. Session limits
 amended by #2424 (2026-10-26): no idle limit or lifetime by default (section 12.5). The harness's outage cap and
-resync added by #2438 (2026-10-26, section 11).
+resync added by #2438 (2026-10-26, section 11). History from the harness (snapshot on attach, `history` /
+`history_page`) added within v1 by #6245 (2026-12-06, section 6.6).
 **Implemented by:** the Rust harness (`v2/harness`), the Go relay service amp-relay (`v2/amp-api/cmd/relay`,
 its own binary, image and Deployment since #2387; the code is shared in the `v2/amp-api` module) and the
 TypeScript web app (`v2/ui`). All three test suites load the shared vectors in
@@ -207,11 +208,11 @@ top-level member makes it `malformed`.
 | `alg` | string | `"ES256"` | `"ES256"` |
 | `session_id` | string | The target session | The source session |
 | `harness_id` | string | The pinned harness's fingerprint | The signing harness's fingerprint |
-| `device_id` | string or null | The signing device's fingerprint | `null` for broadcast events. For `ack`, `refused` and `pair_result`, the `device_id` the result is for. |
+| `device_id` | string or null | The signing device's fingerprint | `null` for broadcast events. For `ack`, `refused`, `pair_result` and `history_page`, the `device_id` the result is for. |
 | `seq` | integer | Section 5.3 | Section 6.1 |
 | `ts` | integer, ms | The sender's clock when signing | The sender's clock when signing |
 | `nonce` | string | 16 random bytes, b64u | 16 random bytes, b64u |
-| `op` | string | `prompt`, `stop`, `detach` (section 5.1) | `hello`, `status`, `chat_event`, `ack`, `refused`, `pair_result`, `bye` (section 6.2) |
+| `op` | string | `prompt`, `stop`, `detach` (section 5.1); `history` when advertised (6.6) | `hello`, `status`, `chat_event`, `ack`, `refused`, `pair_result`, `bye` (section 6.2); `history_page` (6.6) |
 | `body` | object | Per op, **unknown fields refused** | Per op, **unknown fields ignored** |
 | `sig` | string | Signed by the device key | Signed by the harness key |
 
@@ -247,7 +248,8 @@ local-only action: config, providers and keys, MCP and repo trust, `/server`, `/
 policy and plan approval.
 
 A harness that supports more ops later advertises them in `hello.body.ops` (section 6.3). A browser MUST NOT send
-an op that the session's latest `hello.ops` doesn't list.
+an op that the session's latest `hello.ops` doesn't list. The first such op is `history` (#6245, section 6.6.3):
+read-only, answered by a `history_page` event instead of an `ack`.
 
 ### 5.2 Command results
 
@@ -369,6 +371,7 @@ the op body beyond the size limits and the per-op rate limits.
 | `refused` | The command's device, or null | `{ref: {device_id, seq}\|null, op: string\|null, code, message, last_seq: integer\|null}` | A command was refused (codes in 9.2) |
 | `pair_result` | The requesting device | `{pairing_id, result: "accepted"\|"rejected"\|"failed"\|"expired"\|"locked", code: string\|null, tries_left: integer\|null, pinned_until_ms: integer\|null}` | Section 7.5 |
 | `bye` | null | `{reason}`. The reasons are in section 12.2. | The harness is ending remote control |
+| `history_page` | The requesting device | Section 6.6.6 | The answer to a `history` command (#6245) |
 
 **Field presence in event bodies.** Every member listed is always present. A member typed `X|null` is `null`
 when it doesn't apply (never omitted). This keeps the JCS form identical across serde, Go structs and TS. A
@@ -506,6 +509,175 @@ URL. Approvals and questions are never drawn from this text.
 - An event envelope is ≤ 1 MiB (1 048 576 bytes of compact JSON). With the per-field caps above, an envelope
   stays far below this. A harness that would exceed it MUST truncate further, never split an event.
 - A `text_delta` or `thinking_delta` carries ≤ 16 KiB per event. A `user_message.text` is ≤ 49 152 bytes.
+
+### 6.6 History: snapshot on attach and older pages (#6245)
+
+The relay's ring (section 11) only covers the last 200 events / 2 MiB / 10 minutes, and nothing from before
+`/remote` was turned on. The rest of the chat is on the harness's machine, in its session file. This section lets
+a viewer read it **from the harness**, through the signed relay, so AMP stays storage-free (decision
+`decisions/remote-control-v2-design-2026-12-06.md` section 1): the relay forwards history but never buffers,
+stores or logs it.
+
+It is additive within v1 (section 13): a new command op `history`, advertised in `hello.ops`, and a new event op
+`history_page`. A browser MUST NOT send `history` unless the session's latest `hello.ops` lists it; with a harness
+that doesn't, it keeps today's behaviour (the ring only).
+
+#### 6.6.1 Where history comes from
+
+- The harness rebuilds history from its **session file** (the locked JSONL of `amp-core/src/session_store.rs`) with
+  the replay mapper: `amp_core::chat_event::session_chat_events` / `chat_events_from_session_text`
+  (`ChatMapper::replay`). The file holds the whole chat of the local session: what was said before `/remote`
+  was turned on, before a `/sessions` resume (the resumed session's earlier turns) and before a compaction
+  (the messages that the model's context no longer holds are still in the file). History therefore covers
+  the chat **before `/remote`** like the rest. Nothing is read from the relay or AMP.
+- The unit of history is a **session-file entry**: one saved message (a user turn, an assistant message, a tool
+  result). An entry maps to these ChatEvent types only: `user_message`, `message_start`, `text_delta`,
+  `thinking_delta`, `tool_start`, `tool_end`, `message_end`, plus `notice` (only the `history_truncated` code
+  below). The latest page (6.6.4) may also carry the live-state types listed there.
+- Every rule of section 6.4 applies to history events: every member present, the same field caps (tool
+  arguments 16 KiB, tool output 32 KiB, deltas 16 KiB, user text 49 152 bytes), **redaction before
+  truncation** (R-M11) and untrusted rendering (R-M10). A secret that was in the file is redacted as if it were
+  live.
+- **Origin of user turns.** The file stores a remote turn with its `[remote: <device name>]` tag. The harness
+  SHOULD strip a leading tag and report `origin: "remote"`, `device_name` from the tag and `device_id: null` (the
+  file doesn't keep it); otherwise `origin: "local"`. A browser never derives trust from either.
+- **Ids.** History events reuse the live types, so their ids MUST NOT collide with ids live events use. Every
+  `message_id`, `prompt_id` and `run_id` that only exists in history is derived from the entry's position in the
+  file: `hm_<entry index>` for a message, `hp_<entry index>` for a prompt (decimal index, 0-based, of the entry in
+  the session file). `tool_call_id` is the provider's id, which is the same in the file and live. The only
+  history events that carry live ids are those of the latest page's open run (6.6.4).
+
+#### 6.6.2 The cursor
+
+- A `cursor` is a harness-chosen opaque string, `^[A-Za-z0-9_-]{1,128}$`, naming a **position between two
+  entries** of the session file. The browser never parses it, only sends it back.
+- A cursor stays valid for the life of the remote session (the file is append-only for its life). A harness MAY
+  encode the entry index (`e_412`); it MUST refuse a cursor it didn't issue in this remote session with
+  `bad_cursor`.
+- A page covers the newest **whole entries strictly before** its `before` cursor (or before the end of the file,
+  for the latest page). An entry is never split across two pages.
+
+#### 6.6.3 The `history` command
+
+| `op` | `body` (exactly these members) | Harness action | Result |
+|---|---|---|---|
+| `history` | `before`: cursor (6.6.2) or `null`. `limit`: integer, 1..500, the most ChatEvents the page may hold. | `before: null`: the **latest page**, the snapshot on attach (6.6.4). A cursor: the **older page** that ends there (6.6.5). | One `history_page` event for the requesting device, never an `ack`. A failure is a `refused` with `op: "history"`. |
+
+- It goes through the normal command checks (section 5.6, 5.8): only a device paired at the laptop can read
+  history, the same as driving the session. A viewer whose device isn't pinned (or whose pin expired) sees the
+  ring only.
+- Rate: it counts as an "other op" (120/min per session, section 10), and the harness MAY refuse more than
+  **20 `history` commands a minute per device** with `rate_limited`.
+- Refusal codes (added to 9.2): `bad_cursor` (a cursor this session didn't issue), `history_unavailable` (the
+  session file can't be read; `message` says so without a path). There is no session file yet when the chat has
+  had no turn: that is an empty latest page (`events: []`, `cursor: null`), not a refusal.
+- The 10 s "no answer from the laptop" timer of section 5.2 applies: the `history_page` (or `refused`) is the
+  answer. On a timeout the browser MAY send the command again once (a new command, new seq and nonce).
+
+#### 6.6.4 The latest page: snapshot on attach
+
+**When.** A browser that has attached the event stream (8.3), verified the `hello` from the snapshot frame, and
+finds `history` in `hello.ops` and its own device paired, sends `history {before: null, limit: 200}` at once.
+That is "snapshot on attach": the harness can't see which device attached (the relay's `viewers` count names no
+device, and an unsigned trigger from the relay must not make the harness send anything), so the attaching device
+asks, signed. The browser sends it again after:
+- a page reload or any attach without `Last-Event-ID` / `from_seq` (its state was in memory only);
+- a `relay {type: "gap"}` frame (it missed events the ring no longer holds);
+- a `notice {code: "events_dropped"}` (section 11; this is the "replay from the laptop's own transcript" that
+  section 11 deferred to M2).
+A resume with `Last-Event-ID` that gets no `gap` needs no new snapshot.
+
+**Where it sits in the stream.** The harness builds the latest page **at its place in the event stream**: it
+reflects exactly the chat as of every `chat_event` whose seq is lower than the `history_page`'s own seq, and
+nothing after it. Formally, `body.through_seq` = the page's own `seq − 1`, and applying the page MUST give the
+same transcript as applying every `chat_event` up to `through_seq` from the session's start (including the
+ones before `/remote`, which never had a seq). The link builds it in its signing loop, between two events, so no
+event signed later is in it and no event signed earlier is missing.
+
+What it holds, in chronological order:
+1. The newest whole entries of the session file that are **complete** as of `through_seq` (each message saved
+   at its end), within the limits of 6.6.6.
+2. If a run is in progress at `through_seq`: its `user_message` and `run_start` with their **live**
+   `prompt_id` and `run_id`, and for the assistant message that is still streaming, `message_start` with its
+   **live** `message_id` followed by its text and thinking so far as deltas, and every `tool_start` whose
+   `tool_end` hasn't been sent yet. Live events after the page then continue these ids seamlessly. (The
+   harness has this tail from its chat feed; the file only has the run's finished messages.)
+3. The current live state, each as its latest value: `queue` (when not empty), `worker_status` (when there are
+   chips), `compaction {active: true}` (only while one runs).
+
+**How the browser applies it** (5.7 step 10 for this op): events are applied in seq order anyway, so when the
+page's seq comes up the browser **replaces the transcript** built from `chat_event`s with seq ≤ `through_seq`
+by the page's events, keeps its own optimistic outgoing rows (`client_msg_id`) that have no `ack` yet, and keeps
+going with the next seq as usual. There is no separate dedup step: every live event before the page is
+superseded by it, every live event after it applies on top. A browser MUST ignore a `history_page` whose
+envelope `device_id` isn't its own (another viewer's), apart from advancing `last_applied_seq`.
+
+If `cursor` is not null, the browser shows a "Load earlier" control at the top of the transcript; if it is
+null, the page reached the start of the chat (`start_reached: true`) and the browser shows nothing older.
+
+#### 6.6.5 Older pages: "load earlier"
+
+`history {before: <cursor>, limit}` returns the page of whole entries just before that cursor, with a new
+`cursor` for the next one (or `null` at the start of the file). Older pages are **static**: they hold only
+completed entries (6.6.1 types), their `through_seq` is `null`, and they don't relate to the live seq space. The
+browser **prepends** their events above what it shows, in order, and keeps the scroll position. It requests
+one older page at a time, on the person's action (the control, or scrolling to the top), never in a loop to fetch
+the whole file.
+
+A re-snapshot (a new latest page) replaces everything shown, older pages included: the browser can't compare
+opaque cursors, so it drops the older pages and offers "Load earlier" again from the new page's `cursor`.
+
+#### 6.6.6 The `history_page` event and its limits
+
+| `op` | `device_id` | `body` |
+|---|---|---|
+| `history_page` | The requesting device | `{ref: {device_id, seq}, before: string\|null, through_seq: integer\|null, events: [ChatEvent], cursor: string\|null, start_reached: boolean, entries: integer, truncated: boolean}` |
+
+- `ref`: the `history` command it answers. `before`: that command's `before`, echoed.
+- `through_seq`: the latest page's `seq − 1` (6.6.4); `null` on an older page.
+- `events`: the ChatEvent bodies (section 6.4 shapes, the 6.6.1 types), chronological. Possibly empty.
+- `cursor`: pass it as `before` for the next older page; `null` when the page starts at the first entry of the
+  file. `start_reached` is `cursor == null`, sent explicitly.
+- `entries`: how many session-file entries the page covers (for logs and tests).
+- `truncated`: true when the harness cut something in this page beyond the 6.4 field caps to make it fit
+  (below).
+
+Limits (also in section 10):
+- **≤ 512 KiB** of compact JSON for the whole envelope, a quarter of the relay's 2 MiB batch, well below the
+  1 MiB envelope cap and the 4 MiB viewer queue, so a page never needs its own batch rule and never crowds out
+  live events in a batch (the harness sends it as the only envelope of its batch, or with small live events).
+- **≤ `limit` ChatEvents and ≤ 500**. The harness stops adding whole entries (going backwards) at the first
+  entry that would break either bound.
+- **At least one entry** per page when one is left before `before`: an entry that alone exceeds 512 KiB (a
+  very long reply) is cut further until it fits: its `tool_end.text` shorter (`truncated: true` on the event),
+  its assistant text cut after the last delta that fits and followed by `notice {level: "info", code:
+  "history_truncated", text: "This message is too long to show here; the full text is on the laptop."}`.
+  The page's `truncated` is then true.
+- The latest page counts its live tail (6.6.4 items 2 and 3) against the same bounds; that tail is always
+  included whole, and only completed entries are dropped to make room. (Each of its events obeys the 6.4 caps,
+  and the live tail of one run is far below 512 KiB in practice; if it isn't, the harness cuts the streaming
+  message's earlier deltas first and marks `truncated`.)
+
+The relay's part:
+- It accepts `history_page` like any event (section 8.2: signature, contiguous seq, `device_id` non-null), and
+  counts its bytes against the session's 2 MiB/s event rate.
+- It **never puts a `history_page` in the ring or the snapshot slot**, and never writes it anywhere. It fans
+  it out to the session's viewers that are attached when it arrives, and that's all. A viewer that resumes
+  later sees a hole in seq at the page, which is fine: browsers drop duplicates by seq and don't require
+  contiguity (5.7); a browser that missed its own page asks again. So the ring keeps its role (live resync
+  only), and a history read never evicts live events.
+- It audits a `history` command as `remote.history` (`{before_present: bool, limit}`, no cursor value), sampled
+  like `remote.refused`.
+
+The harness's part: a `history_page` is built only when a `history` command arrives, which means the relay is
+reachable, so it doesn't add to an outage backlog. If the outage cap (section 11) drops it anyway, it is not sent
+again: the browser's 10 s timer asks again.
+
+#### 6.6.7 Headless and 24/7 harnesses
+
+Nothing here needs a terminal: the session file and the chat feed exist in the headless remote daemon mode of
+the agent container (decision doc), so a 24/7 container answers history at any time, including for a phone that
+attaches days after the chat started.
 
 ## 7. Pairing
 
@@ -812,7 +984,7 @@ Auth: the connect token. Body `{"events": [envelope, …]}`: 1-64 envelopes, ≤
 The relay checks each envelope in order:
 
 - section 5.7 steps 1-7, with the registered harness key
-- `device_id` is null except on `ack`, `refused` and `pair_result`
+- `device_id` is null except on `ack`, `refused`, `pair_result` and `history_page`
 - the seq is contiguous
 
 Responses:
@@ -828,7 +1000,8 @@ Responses:
 - `410 session_ended`
 
 The relay appends accepted envelopes to the buffer (section 11) and fans them out to viewers. It keeps the
-latest `hello` and `status` in the snapshot slot.
+latest `hello` and `status` in the snapshot slot. A `history_page` is the exception: it is fanned out to the
+attached viewers only, never buffered (section 6.6.6).
 
 #### `POST /relay/v1/sessions/:id/heartbeat`
 
@@ -1059,7 +1232,8 @@ so the flag is a new member there:
 
 `too_large`, `malformed`, `unsupported_version`, `unsupported_alg`, `wrong_session`, `wrong_harness`,
 `unknown_device`, `device_expired`, `bad_signature`, `stale_ts`, `replayed_nonce`, `seq_not_increasing`,
-`unknown_op`, `invalid_body`, `rate_limited`, `queue_full`, `internal_error`.
+`unknown_op`, `invalid_body`, `rate_limited`, `queue_full`, `internal_error`; for `history` (#6245, 6.6.3):
+`bad_cursor`, `history_unavailable`.
 
 ### 9.3 Pairing (`pair_result.code`)
 
@@ -1103,7 +1277,10 @@ Clients MUST treat an unknown `code` as a generic failure of that HTTP status. N
 | Device pin | 30 days (org: 0-30 days) | harness, browser |
 | Resync buffer | 200 events or 2 MiB, whichever is smaller; 10 min TTL; in memory only | relay |
 | Events held for the relay (outage cap) | 200 events and 2 MiB (signed and unsigned together); the oldest unsigned ones are dropped beyond it; one batch takes at most half | harness (#2438) |
-| Missing ack in the UI | 10 s | browser |
+| Missing ack in the UI | 10 s (also for a `history_page`) | browser |
+| `history` command | `limit` 1..500 ChatEvents; ≤ 20/min per device (harness MAY refuse more); counts as an "other op" | harness, relay |
+| `history_page` event | ≤ 512 KiB envelope; ≤ `limit` and ≤ 500 ChatEvents; at least one whole entry; never buffered by the relay | harness, relay |
+| History cursor | `^[A-Za-z0-9_-]{1,128}$`, opaque, valid for the remote session's life | harness |
 | Envoy `/relay/` | The command stream: `timeout: 0s`, `idle_timeout: 120s` (`relay.streamIdleTimeout`), `max_stream_duration: 12h` (`relay.maxStreamDuration`, per stream: the harness reopens it); the other calls `timeout: 30s` (`relay.requestTimeout`) | Helm |
 | Envoy `/api/sessions/` | `…/events` as the command stream; the other calls `timeout: 30s` | Helm |
 
@@ -1194,8 +1371,10 @@ streams, so a deployment that puts Traefik in front of AMP sets it to 0 (KB how-
     them.
   - The wire is unchanged (a `notice` code within v1). A browser from before #2438 shows the notice and
     resyncs its status bar from the `hello`; only the clearing of the run is new.
-- **Replay from the laptop's own transcript** (when the buffer can't cover a gap) is **M2**; the dropped events are
-  still in the laptop's transcript.
+- **Replay from the laptop's own transcript** (when the buffer can't cover a gap) is section 6.6 (#6245): after a
+  `gap` frame or an `events_dropped` notice, a browser whose harness advertises `history` asks for a fresh
+  latest page, which the harness rebuilds from its session file. The ring's role is unchanged, and a
+  `history_page` never enters it.
 - **Presence.** The harness is online while its command stream is open **and** a heartbeat has arrived within
   60 s. Viewers get `relay {online|offline}`, and offline sessions refuse commands.
 
@@ -1417,6 +1596,30 @@ sequenceDiagram
   H->>R: events [ack queued (position 1), chat_event queue]
   H->>R: events [message_end(usage), run_end completed]
   H->>R: events [user_message (queued prompt), run_start, ...]
+```
+
+### 14.3a Attach with history (#6245)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant R as Relay
+  participant H as Harness
+  B->>R: GET /api/sessions/:id/events (no Last-Event-ID: a reload or a first open)
+  R-->>B: attached, snapshot(hello{ops: [..., history]}, status), ring events 941..990
+  B->>B: render the ring as today
+  B->>R: POST commands {op: history, body: {before: null, limit: 200}}
+  R->>H: event: command
+  H->>H: 5.6 checks; at its place in the stream (after seq 995) rebuild the latest page from the session file + the open run's tail
+  H->>R: events [history_page seq 996 {through_seq: 995, cursor: "e_412", ...}]
+  R-->>B: event: envelope history_page (fanned out, not buffered)
+  B->>B: replace the transcript up to 995 with the page; show "Load earlier"
+  H->>R: events [text_delta seq 997 (live message_id, continues the page's open message)]
+  R-->>B: event: envelope ...
+  B->>R: POST commands {op: history, body: {before: "e_412", limit: 200}} (the person scrolls up)
+  H->>R: events [history_page {through_seq: null, cursor: "e_201", ...}]
+  B->>B: prepend, keep the scroll position
 ```
 
 ### 14.4 Stop
