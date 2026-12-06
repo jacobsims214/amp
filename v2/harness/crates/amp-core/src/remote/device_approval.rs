@@ -42,6 +42,42 @@ pub fn too_old_text(origin: &str) -> String {
     )
 }
 
+/// What to say when the relay answered an agent token's register with `401` (13.1, #6278), from
+/// what amp-api said to the same token on the identity publish. `token` is named by its prefix
+/// only (8.4.3).
+pub fn agent_token_refused_text(origin: &str, token: &str, publish: &ApiOutcome<()>) -> String {
+    let label = amp_mcp::agent_token_label(token);
+    match publish {
+        ApiOutcome::Ok(()) => format!(
+            "The relay at {origin} is too old for agent tokens (it needs AMP #6251); AMP accepted \
+             the agent token {label}. Try again later."
+        ),
+        ApiOutcome::Failed(e) if e.status == 401 => format!(
+            "AMP refused the agent token {label} (revoked, expired or mistyped): set a new \
+             {}",
+            amp_mcp::ENV_AGENT_TOKEN
+        ),
+        ApiOutcome::Missing => format!(
+            "AMP at {origin} is too old for agent tokens, or the token {label} was revoked: \
+             check it under Agent tokens in AMP"
+        ),
+        ApiOutcome::Failed(_) => {
+            format!("Can't reach AMP to check the agent token {label}; try again later.")
+        }
+    }
+}
+
+/// What to say when the relay refused an agent token on a token refresh (8.4.4: revoked or
+/// expired). The token is named by its prefix only.
+pub fn agent_token_refresh_refused_text(token: &str) -> String {
+    format!(
+        "remote control: AMP refused the agent token {} (revoked, expired or mistyped): set a \
+         new {}",
+        amp_mcp::agent_token_label(token),
+        amp_mcp::ENV_AGENT_TOKEN
+    )
+}
+
 /// What a `/harness/v1/` call came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApiOutcome<T> {

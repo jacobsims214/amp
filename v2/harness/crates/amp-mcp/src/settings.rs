@@ -15,6 +15,12 @@
 //!
 //! The static token comes only from the environment (`AMP_TOKEN`, or the variable named by
 //! `--token-env`). It is kept in memory, never written to disk, and its `Debug` is redacted.
+//!
+//! An agent token (`AMP_AGENT_TOKEN`, `aat_…`, protocol.md 8.4.3, #6278) wins over both the
+//! credential store and `AMP_TOKEN`: it is the harness's credential for MCP and remote control,
+//! with no login. `main` reads it once before anything else runs, hands it to
+//! [`install_agent_token`] and removes it from the process environment, so [`Settings::resolve`]
+//! reads it from there, never from the environment again.
 
 use std::{
     fmt,
@@ -32,6 +38,44 @@ pub const ENV_CA_FILE: &str = "AMP_CA_FILE";
 pub const ENV_PROTOCOL: &str = "AMP_MCP_PROTOCOL";
 pub const ENV_TOKEN: &str = "AMP_TOKEN";
 pub const ENV_WEB_URL: &str = "AMP_WEB_URL";
+/// The agent token's variable (protocol.md 8.4.3): read once at start, then removed from the
+/// environment. A secret name like [`ENV_TOKEN`]: never passed to bash or MCP servers.
+pub const ENV_AGENT_TOKEN: &str = "AMP_AGENT_TOKEN";
+/// Every agent token starts with this (`aat_` + b64u(32 bytes), protocol.md 8.4.1).
+pub const AGENT_TOKEN_PREFIX: &str = "aat_";
+
+/// The agent token `main` took from the environment ([`install_agent_token`]).
+static AGENT_TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Keeps the value `main` read from [`ENV_AGENT_TOKEN`] (before removing the variable) for every
+/// later [`Settings::resolve`] in this process. Only the first call counts.
+pub fn install_agent_token(value: Option<String>) {
+    let _ = AGENT_TOKEN.set(value.filter(|v| !v.trim().is_empty()));
+}
+
+/// The agent token of this process: the one `main` installed, else (a library or test that
+/// never installed one) the environment's.
+pub fn agent_token_env() -> Option<String> {
+    match AGENT_TOKEN.get() {
+        Some(v) => v.clone(),
+        None => std::env::var(ENV_AGENT_TOKEN).ok(),
+    }
+}
+
+/// Whether `token` is an agent token (`aat_…`).
+pub fn is_agent_token(token: &str) -> bool {
+    token.trim().starts_with(AGENT_TOKEN_PREFIX)
+}
+
+/// How a log line names an agent token: its prefix only, `aat_` + 6 characters (8.4.3).
+pub fn agent_token_label(token: &str) -> String {
+    let t = token.trim();
+    let end = t
+        .char_indices()
+        .nth(AGENT_TOKEN_PREFIX.len() + 6)
+        .map_or(t.len(), |(i, _)| i);
+    format!("{}…", &t[..end])
+}
 
 /// Values from the command line. `None` = not given.
 #[derive(Debug, Clone, Default)]
@@ -102,7 +146,8 @@ pub enum Auth {
     /// No `Authorization` header (compose: auth off).
     #[default]
     None,
-    /// `Authorization: Bearer <token>`; `env` names the variable it came from.
+    /// `Authorization: Bearer <token>`; `env` names the variable it came from. An agent token
+    /// ([`ENV_AGENT_TOKEN`]) is one too ([`Auth::is_agent_token`]).
     Static { token: StaticToken, env: String },
 }
 
@@ -111,8 +156,18 @@ impl Auth {
     pub fn describe(&self) -> String {
         match self {
             Self::None => "none".to_owned(),
+            Self::Static { token, env } if self.is_agent_token() => format!(
+                "agent token {} (env {env})",
+                agent_token_label(token.expose())
+            ),
             Self::Static { env, .. } => format!("static token (env {env})"),
         }
+    }
+
+    /// Whether this is the agent token from [`ENV_AGENT_TOKEN`] (8.4.3): accepted for remote
+    /// control, unlike an `amp_` API token.
+    pub fn is_agent_token(&self) -> bool {
+        matches!(self, Self::Static { token, env } if env == ENV_AGENT_TOKEN && is_agent_token(token.expose()))
     }
 }
 
@@ -177,7 +232,13 @@ pub struct Settings {
 impl Settings {
     /// Resolves against the real process environment.
     pub fn resolve(overrides: &Overrides) -> Result<Self, McpError> {
-        Self::resolve_with_env(overrides, &|key| std::env::var(key).ok())
+        Self::resolve_with_env(overrides, &|key| {
+            if key == ENV_AGENT_TOKEN {
+                agent_token_env()
+            } else {
+                std::env::var(key).ok()
+            }
+        })
     }
 
     /// Resolves with an explicit environment lookup (tests, embedding).
@@ -274,14 +335,29 @@ impl Settings {
             None
         };
 
-        // Static token: only ever from the environment (D3).
+        // Static token: only ever from the environment (D3). An agent token wins over it and
+        // over the stored login (8.4.3, #6278).
         let token_env = non_empty(overrides.token_env.clone()).unwrap_or(ENV_TOKEN.to_owned());
-        let auth = match env(&token_env).and_then(StaticToken::new) {
-            Some(token) => Auth::Static {
+        let auth = if let Some(token) = env(ENV_AGENT_TOKEN).and_then(StaticToken::new) {
+            if !is_agent_token(token.expose()) {
+                return Err(McpError::Config(format!(
+                    "{ENV_AGENT_TOKEN} is not an AMP agent token (they start with \
+                     {AGENT_TOKEN_PREFIX}); make one in AMP under Settings → Remote control, or \
+                     unset {ENV_AGENT_TOKEN}"
+                )));
+            }
+            Auth::Static {
                 token,
-                env: token_env,
-            },
-            None => Auth::None,
+                env: ENV_AGENT_TOKEN.to_owned(),
+            }
+        } else {
+            match env(&token_env).and_then(StaticToken::new) {
+                Some(token) => Auth::Static {
+                    token,
+                    env: token_env,
+                },
+                None => Auth::None,
+            }
         };
 
         Ok(Self {
@@ -585,6 +661,42 @@ mod tests {
             ..Default::default()
         };
         assert!(Settings::resolve_with_env(&missing, &env_of(&[])).is_err());
+    }
+
+    /// #6278 (8.4.3): AMP_AGENT_TOKEN wins over AMP_TOKEN, is an agent token, and a value that
+    /// isn't `aat_…` is a clear error.
+    #[test]
+    fn agent_token_wins_and_must_be_aat() {
+        let token = "aat_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+        let s = Settings::resolve_with_env(
+            &Overrides::default(),
+            &env_of(&[(ENV_AGENT_TOKEN, token), (ENV_TOKEN, "amp_other")]),
+        )
+        .unwrap();
+        assert!(s.auth.is_agent_token());
+        assert!(
+            matches!(&s.auth, Auth::Static { token: t, env } if t.expose() == token && env == ENV_AGENT_TOKEN)
+        );
+        let described = s.auth.describe();
+        assert!(described.contains("aat_abcdef…"), "{described}");
+        assert!(!described.contains("ghij"), "only the prefix: {described}");
+        // An amp_ token in AMP_TOKEN alone is not an agent token.
+        let s = Settings::resolve_with_env(&Overrides::default(), &env_of(&[(ENV_TOKEN, "amp_x")]))
+            .unwrap();
+        assert!(!s.auth.is_agent_token());
+        // Not aat_: refused, naming the variable, never the value.
+        let err = Settings::resolve_with_env(
+            &Overrides::default(),
+            &env_of(&[(ENV_AGENT_TOKEN, "amp_secret_value_1234")]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(ENV_AGENT_TOKEN) && err.contains("aat_"),
+            "{err}"
+        );
+        assert!(!err.contains("secret_value"), "{err}");
+        assert_eq!(agent_token_label("aat_XYZ"), "aat_XYZ…");
     }
 
     #[test]

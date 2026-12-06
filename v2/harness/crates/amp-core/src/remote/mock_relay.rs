@@ -47,6 +47,9 @@ pub struct MockOptions {
     pub heartbeat_interval_s: i64,
     /// Answer every register with this status and code (a disabled org, an old AMP).
     pub refuse_register: Option<(u16, &'static str)>,
+    /// A relay that predates agent tokens (13.1, #6278): register and refresh answer an `aat_`
+    /// token `401 unauthenticated`, while `/harness/v1/` (amp-api) still accepts it.
+    pub old_relay: bool,
 }
 
 impl Default for MockOptions {
@@ -59,6 +62,7 @@ impl Default for MockOptions {
             connect_token_ttl_ms: 15 * 60 * 1000,
             heartbeat_interval_s: 20,
             refuse_register: None,
+            old_relay: false,
         }
     }
 }
@@ -232,7 +236,7 @@ async fn register(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Re
     if token.starts_with("amp_") {
         return err(403, "token_not_allowed", json!({}));
     }
-    if token != app.opts.oauth_token {
+    if token != app.opts.oauth_token || (app.opts.old_relay && token.starts_with("aat_")) {
         return err(401, "unauthenticated", json!({}));
     }
     if let Some((status, code)) = app.opts.refuse_register {
@@ -296,7 +300,7 @@ async fn refresh(
     if token.starts_with("amp_") {
         return err(403, "token_not_allowed", json!({}));
     }
-    if token != app.opts.oauth_token {
+    if token != app.opts.oauth_token || (app.opts.old_relay && token.starts_with("aat_")) {
         return err(401, "unauthenticated", json!({}));
     }
     let connect = format!("rct_{}", crypto::b64u(&crypto::random_bytes(32)));

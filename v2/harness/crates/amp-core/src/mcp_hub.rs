@@ -2048,6 +2048,7 @@ fn config_env(
         if repo
             && (protected.contains(k)
                 || k == amp_mcp::ENV_TOKEN
+                || k == amp_mcp::ENV_AGENT_TOKEN
                 || (k != "HOME" && !reads.contains(k)))
         {
             return None;

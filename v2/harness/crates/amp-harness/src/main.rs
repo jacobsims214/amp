@@ -226,8 +226,45 @@ impl ServerArgs {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Reads `AMP_AGENT_TOKEN` once and removes it from this process's environment (protocol.md
+/// 8.4.3, #6278), so no child process can inherit it, even one started past the secret-env
+/// filters. Must run before the tokio runtime (or any other thread) exists: `remove_var` is only
+/// sound while this process is single-threaded.
+#[allow(unsafe_code)]
+fn take_agent_token() {
+    let value = std::env::var(amp_mcp::ENV_AGENT_TOKEN).ok();
+    if std::env::var_os(amp_mcp::ENV_AGENT_TOKEN).is_some() {
+        // SAFETY: called first thing in `main`, before the tokio runtime, any thread or any
+        // child process is started, so nothing reads the environment concurrently.
+        unsafe { std::env::remove_var(amp_mcp::ENV_AGENT_TOKEN) };
+    }
+    if value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        && std::env::var(amp_mcp::ENV_TOKEN).is_ok_and(|v| !v.trim().is_empty())
+    {
+        eprintln!(
+            "note: {} is set and takes precedence over {} (and over a stored login).",
+            amp_mcp::ENV_AGENT_TOKEN,
+            amp_mcp::ENV_TOKEN
+        );
+    }
+    amp_mcp::install_agent_token(value);
+}
+
+fn main() -> ExitCode {
+    take_agent_token();
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(async_main()),
+        Err(e) => {
+            eprintln!("amp-harness: can't start the async runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn async_main() -> ExitCode {
     let cli = parse_cli(std::env::args_os().collect());
     conn::set_verbose(cli.verbose);
     // #2232: one set of config paths for every reader and writer in this process.

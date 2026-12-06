@@ -375,7 +375,8 @@ pub fn cwd_basename(path: &str) -> Option<String> {
 }
 
 /// The harness's AMP login: a person's OAuth access token, fetched fresh for register and token
-/// refresh (never an `amp_` token), and who that person is.
+/// refresh, or their agent token (`AMP_AGENT_TOKEN`, `aat_…`, 8.4.3; never an `amp_` token), and
+/// who that person is.
 pub trait TokenSource: Send + Sync {
     fn oauth_token(&self) -> BoxFuture<'static, Result<String, String>>;
     /// The AMP user id of the login (`amp_whoami`); an error for an agent account.
@@ -838,7 +839,7 @@ impl RemoteLink {
         let oauth = deps.tokens.oauth_token().await.map_err(RemoteError::new)?;
         super::policy::check_token(&oauth).map_err(RemoteError::new)?;
         let user_id = deps.tokens.user_id().await.map_err(RemoteError::new)?;
-        let reg = client
+        let reg = match client
             .register(
                 &oauth,
                 key.id(),
@@ -849,7 +850,26 @@ impl RemoteLink {
                 deps.setup.project_id,
             )
             .await
-            .map_err(|e| RemoteError::new(e.register_message()))?;
+        {
+            Ok(reg) => reg,
+            // 13.1 (#6278): an older relay and a refused agent token both answer 401; amp-api's
+            // answer to the same token on the identity publish tells them apart.
+            Err(e) if e.status == 401 && amp_mcp::is_agent_token(&oauth) => {
+                let body = approval::identity_body(
+                    &key,
+                    &deps.setup.host,
+                    &deps.setup.os,
+                    self.mode(),
+                    now_ms(),
+                );
+                let published = approval::publish(&client, &oauth, key.id(), body).await;
+                let text =
+                    approval::agent_token_refused_text(&deps.setup.api_base, &oauth, &published);
+                tracing::warn!("remote: {text}");
+                return Err(RemoteError::new(text));
+            }
+            Err(e) => return Err(RemoteError::new(e.register_message())),
+        };
         if reg.protocol_version != 1 {
             let _ = client
                 .end(&reg.session_id, &reg.connect_token, "harness_ended")
@@ -1931,12 +1951,17 @@ impl Actor {
                 self.refresh_after_ms = now_ms() + 30_000;
                 if e.status == 401 && !self.told_login {
                     // A 401 on refresh is the OAuth login (#2374): log in again. The link keeps
-                    // trying, so `amp-harness login` in another terminal heals it.
+                    // trying, so `amp-harness login` in another terminal heals it. For an agent
+                    // token (8.4.4, #6278) it was revoked or has expired: a new one is needed.
                     self.told_login = true;
-                    self.link.notice(
-                        NoticeLevel::Warn,
-                        "remote control: AMP did not accept your login; run `amp-harness login`",
-                    );
+                    let text = if amp_mcp::is_agent_token(&oauth) {
+                        approval::agent_token_refresh_refused_text(&oauth)
+                    } else {
+                        "remote control: AMP did not accept your login; run `amp-harness login`"
+                            .to_owned()
+                    };
+                    tracing::warn!("{text}");
+                    self.link.notice(NoticeLevel::Warn, text);
                 }
                 if let Some(reason) = e.ended_reason() {
                     let _ = self.inbound_tx.send(Inbound::Fatal(reason, None));
@@ -2937,7 +2962,7 @@ impl Actor {
         self.tasks.push(tokio::spawn(f));
     }
 
-    /// The harness's own credential for `/harness/v1/` (the OAuth login; agent tokens are #6278).
+    /// The harness's own credential for `/harness/v1/`: the OAuth login or the agent token.
     fn bearer_source(&self) -> Arc<dyn TokenSource> {
         Arc::clone(&self.deps().tokens)
     }

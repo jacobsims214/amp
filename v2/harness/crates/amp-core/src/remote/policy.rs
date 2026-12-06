@@ -13,8 +13,9 @@
 //! **The server**: the relay is the AMP server the harness is logged in to (the origin of its MCP
 //! URL), never a URL from a repo or a link. It must be `https`, except plain `http` to a loopback
 //! host with the dev override `AMP_HARNESS_REMOTE_INSECURE_LOOPBACK=1`, which prints a warning.
-//! The login must be a person's OAuth login: an `amp_` API token (`AMP_TOKEN`) is refused, and no
-//! login at all means an auth-off AMP or a logged-out harness, refused too.
+//! The login must be a person's OAuth login or their agent token (`AMP_AGENT_TOKEN`, `aat_…`,
+//! protocol.md 8.4.3): an `amp_` API token (`AMP_TOKEN`) is refused, and no login at all means an
+//! auth-off AMP or a logged-out harness, refused too.
 
 use std::path::{Path, PathBuf};
 
@@ -135,6 +136,8 @@ pub enum LoginKind {
     OAuth,
     /// `AMP_TOKEN` (an `amp_` API token).
     StaticToken,
+    /// `AMP_AGENT_TOKEN` (an `aat_` agent token, 8.4.3): no login needed.
+    AgentToken,
     /// No credentials: an auth-off AMP, or not logged in.
     None,
 }
@@ -166,7 +169,7 @@ pub fn check_server(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ServerOk, String> {
     match login {
-        LoginKind::OAuth => {}
+        LoginKind::OAuth | LoginKind::AgentToken => {}
         LoginKind::StaticToken => {
             return Err(
                 "remote control needs your own AMP login: an API token (AMP_TOKEN, amp_…) can't \
@@ -214,7 +217,8 @@ pub fn check_server(
     }
 }
 
-/// An OAuth access token must not be an `amp_` API token (the relay refuses it too).
+/// An OAuth access token or an agent token (`aat_…`), never an `amp_` API token (the relay
+/// refuses it too).
 pub fn check_token(token: &str) -> Result<(), String> {
     if token.trim().starts_with("amp_") {
         return Err("remote control can't use an amp_ API token; run `amp-harness login`".into());
@@ -253,6 +257,9 @@ mod tests {
         assert!(check_server("http://10.0.0.5/mcp", LoginKind::OAuth, &dev).is_err());
         assert!(check_token("amp_abc").is_err());
         assert!(check_token("eyJhbGciOi").is_ok());
+        // #6278: an agent token is a credential remote control accepts.
+        assert!(check_server("https://amp.example/mcp", LoginKind::AgentToken, &none).is_ok());
+        assert!(check_token("aat_abc").is_ok());
     }
 
     #[test]

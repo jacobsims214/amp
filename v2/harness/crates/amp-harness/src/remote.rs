@@ -2,8 +2,9 @@
 //! relay is always the AMP server the harness is logged in to (the MCP URL's origin), never a URL
 //! from a repo or a link. `/remote` (#2376) turns it on with [`amp_core::remote::RemoteLink::enable`].
 //!
-//! - Login: the person's OAuth login from the credential store (keychain or file). `AMP_TOKEN`
-//!   (an `amp_` API token) and no login at all (an auth-off AMP) are refused.
+//! - Login: the person's OAuth login from the credential store (keychain or file), or their agent
+//!   token (`AMP_AGENT_TOKEN`, `aat_…`, protocol.md 8.4.3, #6278), which wins and needs no login.
+//!   `AMP_TOKEN` (an `amp_` API token) and no login at all (an auth-off AMP) are refused.
 //! - Transport: `https`; plain `http` only to loopback with `AMP_HARNESS_REMOTE_INSECURE_LOOPBACK=1`
 //!   (warned).
 //! - Off switches (re-read on every enable and reconnect): `AMP_HARNESS_DISABLE_REMOTE=1`, the
@@ -41,6 +42,11 @@ impl TokenSource for HarnessLogin {
     fn oauth_token(&self) -> BoxFuture<'static, Result<String, String>> {
         let settings = self.settings.clone();
         Box::pin(async move {
+            if let Auth::Static { token, .. } = &settings.auth
+                && settings.auth.is_agent_token()
+            {
+                return Ok(token.expose().to_owned());
+            }
             if matches!(settings.auth, Auth::Static { .. }) {
                 return Err(
                     policy::check_server(&settings.url, LoginKind::StaticToken, &|_| None)
@@ -62,6 +68,7 @@ impl TokenSource for HarnessLogin {
 
     fn user_id(&self) -> BoxFuture<'static, Result<i64, String>> {
         let mcp = Arc::clone(&self.mcp);
+        let agent_token = self.settings.auth.is_agent_token();
         Box::pin(async move {
             let me = crate::whoami::fetch(&mcp)
                 .await
@@ -69,7 +76,8 @@ impl TokenSource for HarnessLogin {
             if me.account.as_deref() == Some("agent") {
                 return Err("remote control is for people: this login is an agent account".into());
             }
-            if me.via_api_token {
+            // An agent token is a token too (`via_api_token`), and the one remote control takes.
+            if me.via_api_token && !agent_token {
                 return Err(
                     "remote control can't use an amp_ API token; run `amp-harness login`".into(),
                 );
@@ -108,6 +116,9 @@ fn os_name() -> &'static str {
 
 /// The login kind `settings` give, without asking AMP.
 async fn login_kind(settings: &Settings) -> LoginKind {
+    if settings.auth.is_agent_token() {
+        return LoginKind::AgentToken;
+    }
     if matches!(settings.auth, Auth::Static { .. }) {
         return LoginKind::StaticToken;
     }
@@ -221,6 +232,10 @@ pub async fn build(
     let server = policy::check_server(&settings.url, login_kind(settings).await, &env)?;
     let redactor = Redactor::new();
     redactor.add_env(std::env::vars());
+    // The agent token left the environment at start (8.4.3); it is a known secret all the same.
+    if let Auth::Static { token, .. } = &settings.auth {
+        redactor.add_values([token.expose().to_owned()]);
+    }
     {
         let rt = Arc::clone(rt);
         redactor.add_source(Arc::new(move || {
