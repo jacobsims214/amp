@@ -42,7 +42,7 @@
 # | AMP_HARNESS_STOP_TIMEOUT | no   | Stop bound in seconds (image default 7; amp-harness reads it directly). |
 # | AMP_HARNESS_DISABLE_REMOTE | no | `1`: no remote control (tests only; health then reports `disabled`). |
 # | AMP_HARNESS_DUMPABLE     | no   | `1`/`true`: amp-harness skips its non-dumpable hardening. OpenShell only (openshell/run.sh sets it). Refused here (exit 64) unless AMP_AGENT_TOKEN is an `aat_OPENSHELL-RESOLVE-ENV-` placeholder and the model keys are `openshell:resolve:env:` placeholders (none from a *_FILE): with real secrets it would leave them readable in amp-harness's /proc/<pid>/environ. |
-# | XDG_STATE_HOME           | no   | State dir (image: `/data/state`, a volume): sessions and the remote session record, so a restart resumes. |
+# | XDG_STATE_HOME           | no   | State dir (image: `/data/state`, a volume): sessions, the remote session record, the harness key and approved browsers, so a restart or recreate resumes. |
 # | XDG_CONFIG_HOME          | no   | Config dir (image: `/data/config`). The entrypoint (re)writes `amp-harness/config.toml` there on each start unless a hand-made one is mounted, which it leaves alone. |
 #
 # * one of AMP_MCP_URL / AMP_URL.  † one of AMP_PROJECT_ID / an existing `.amp.json`.

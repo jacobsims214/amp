@@ -103,7 +103,9 @@ services:
       # - anthropic_api_key
       # - gh_token
     volumes:
-      # Sessions and the remote session record: a restart resumes them.
+      # Sessions, the remote session record, the harness key and the approved browsers: a
+      # restart or a recreate (`up -d` after an .env change, an image upgrade) resumes the same
+      # session, and approved browsers stay approved. The only path besides /workspace to keep.
       - agent-state:/data/state
       # The agent's working copy (serve's --cwd); .amp.json is written here from AMP_PROJECT_ID.
       - agent-workspace:/workspace

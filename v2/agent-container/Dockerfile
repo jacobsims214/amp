@@ -109,8 +109,10 @@ COPY --from=builder /out/amp-harness /usr/local/bin/amp-harness
 # Its header documents every variable.
 COPY --chmod=0755 agent-container/entrypoint.sh /usr/local/bin/amp-agent-entrypoint
 
-# Config and state live under /data; state is a volume so a restart resumes the same chat and
-# remote session (remote-daemon.json). No keychain in a container: credentials go to a file.
+# Config and state live under /data; state is a volume so a restart or a recreate resumes the same
+# chat and remote session (remote-daemon.json) under the same harness key and approved browsers
+# (remote-harness-key.json, remote-devices.json; #6352). /data/config is regenerated on every start
+# and need not persist. No keychain in a container: credentials go to a file.
 ENV HOME=/home/agent \
     XDG_STATE_HOME=/data/state \
     XDG_CONFIG_HOME=/data/config \
