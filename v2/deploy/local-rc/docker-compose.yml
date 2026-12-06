@@ -13,6 +13,7 @@
 #            /dex         Dex (issuer http://localhost:18480/dex)
 #            /mcp         amp-api MCP        /mcp-oauth   mcpoauth (DCR broker)
 #            /api         amp-api REST       /relay/, /api/sessions  amp-relay
+#            /harness/    amp-api MCP listener (harness API, bearer auth, no ext_authz)
 #   15480  Postgres (amp/amp, db amp), for debugging only
 # Nothing else is published. Inside the network: amp-api 3001/8000/3003,
 # amp-relay 3002/3003, dex 5556 (http) / 5557 (gRPC, plaintext), oauth2-proxy
@@ -342,6 +343,11 @@ configs:
                                 typed_per_filter_config: *noauth
                               - match: { prefix: "/relay/" }
                                 route: { cluster: amp_relay, timeout: 30s }
+                                typed_per_filter_config: *noauth
+                              # Harness API (#6251, #6313): amp-api's MCP listener checks the
+                              # harness's bearer (OAuth or aat_ agent token), so no ext_authz.
+                              - match: { prefix: "/harness/" }
+                                route: { cluster: amp_api_mcp, timeout: 30s }
                                 typed_per_filter_config: *noauth
                               - match: { prefix: "/api/hooks/" }
                                 route: { cluster: amp_api_rest, timeout: 15s }

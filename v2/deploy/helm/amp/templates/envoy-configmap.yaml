@@ -118,6 +118,7 @@ data:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
                             {{- include "amp.relayHarnessRoutes" . | nindent 28 }}
+                            {{- include "amp.harnessApiRoutes" . | nindent 28 }}
                             {{- include "amp.inboundHookRoutes" . | nindent 28 }}
                             {{- include "amp.receiptUploadRoutes" . | nindent 28 }}
                             # ---- Public: the home page, and what the app needs to load and check
@@ -334,6 +335,7 @@ data:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
                             {{- include "amp.relayHarnessRoutes" . | nindent 28 }}
+                            {{- include "amp.harnessApiRoutes" . | nindent 28 }}
                             {{- include "amp.inboundHookRoutes" . | nindent 28 }}
                             {{- include "amp.receiptUploadRoutes" . | nindent 28 }}
                             # ---- Public: the home page, and what the app needs to load and check

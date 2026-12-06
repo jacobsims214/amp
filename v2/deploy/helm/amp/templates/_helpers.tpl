@@ -123,6 +123,32 @@ runAsUser: 0
 {{- end }}
 {{- end -}}
 
+{{/* amp.harnessApiRoutes: amp-api's harness API, /harness/v1/ (#6251,
+     protocol.md 8.4, 8.5.3): a harness publishes its identity and reads and
+     answers device requests. It goes to amp-api's MCP listener (amp_api_mcp,
+     no prefix rewrite), where /harness/v1/ sits behind the same verifier as
+     /mcp. The harness authenticates with a bearer token (an MCP-audience
+     OAuth token or an aat_ agent token), never a browser cookie, so
+     oauth2-proxy could only redirect it to sign in: ext_authz is off, as for
+     /mcp, and amp-api checks the bearer itself. Short requests (bodies up to
+     8 KiB), 30s timeout. Behind remoteControl.harnessRoutes.enabled because
+     ArgoCD applies the chart at merge but the images only at the next tag
+     bump (protocol.md 13.1 step 4): with it off, /harness/ falls through to
+     the web app and the harness treats that as "not available". */}}
+{{- define "amp.harnessApiRoutes" -}}
+{{- if .Values.remoteControl.harnessRoutes.enabled }}
+# ---- Harness API (amp-api MCP listener): bearer auth in amp-api, not ext_authz ----
+- match: { prefix: "/harness/" }
+  route:
+    cluster: amp_api_mcp
+    timeout: {{ .Values.remoteControl.harnessRoutes.timeout | default "30s" }}
+  typed_per_filter_config:
+    envoy.filters.http.ext_authz:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+      disabled: true
+{{- end }}
+{{- end -}}
+
 {{/* amp.inboundHookRoutes: amp-api's inbound webhooks (/api/hooks/, the
      GitHub merge webhook, AMP #2479). The sender (GitHub) has no AMP
      session, so ext_authz is off for this prefix only; amp-api
