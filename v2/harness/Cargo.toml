@@ -138,8 +138,11 @@ tokio-rustls = "0.26"
 crossterm = { path = "vendor/crossterm" }
 
 [workspace.lints.rust]
-# `deny`, not `forbid`: the one allowed `unsafe` is amp-harness `main`'s `std::env::remove_var` of
-# AMP_AGENT_TOKEN before any thread exists (protocol.md 8.4.3, #6278). Every other use is an error.
+# `deny`, not `forbid`: the one allowed `unsafe` is amp-harness `main.rs::take_agent_token`'s
+# `std::env::remove_var` of AMP_AGENT_TOKEN before any thread exists (protocol.md 8.4.3, #6278).
+# The library crates (amp-core, amp-mcp, amp-tui) put `#![forbid(unsafe_code)]` at their roots,
+# so no `allow` can reopen it there. amp-harness/tests/unsafe_scope.rs fails on a second
+# `allow(unsafe_code)` anywhere under crates/ (#6330).
 unsafe_code = "deny"
 
 [profile.release]

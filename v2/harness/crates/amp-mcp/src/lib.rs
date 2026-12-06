@@ -14,6 +14,7 @@
 //!   (#2236) and Streamable HTTP with headers, bearer and OAuth ([`external::http`], #2237).
 //!
 //! This crate must never depend on rpi (D1).
+#![forbid(unsafe_code)]
 
 mod catalog;
 mod client;
