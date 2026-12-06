@@ -66,8 +66,13 @@ or Anthropic), and Docker.
    says so, sign in again and approve.
 
 7. **Talk to it.** The session opens by itself once the device is approved. Type as you would in
-   the harness chat. Stopping and restarting the container keeps the same session and history
-   ("The agent restarted.").
+   the harness chat. The agent is the **AMP manager**: it does not edit files or run builds
+   itself. Ask it for work and it plans tickets on the board; you approve them in AMP (**My
+   work** › Approve); it then dispatches a worker per ticket that does the editing in
+   `/workspace`, and reports back. Asking it to "edit X and commit" directly gets a tool-policy
+   refusal ("Denied by the amp-manager tool policy"): that is expected, not a fault. See
+   [What the agent can do](#what-the-agent-can-do). Stopping and restarting the container keeps
+   the same session and history ("The agent restarted.").
 
 Without compose, the same thing with `docker run`:
 
@@ -84,6 +89,60 @@ docker run -d --name amp-agent --stop-timeout 30 \
   -v amp-agent-state:/data/state -v amp-agent-work:/workspace \
   ghcr.io/<owner>/amp/agent:sha-<7>
 ```
+
+## What the agent can do
+
+By default the container serves the `manager` role, the same manager as `amp-harness` with no
+subcommand on a laptop. Its tool policy (`v2/harness/assets/agents/amp-manager.md`) denies `edit`
+and `bash`, apart from read-only commands (`git status/diff/log/show`, `ls`, `cat`, `grep`, ...),
+and the harness never asks for an exception: a denied call comes back to the model as an error.
+So the work happens the AMP way:
+
+1. **Ask it for the work** in the session ("fix the login redirect", "write up the release notes").
+2. **It plans tickets** on the project's board (epics, stories, tickets with dependencies) and
+   sends you the approval link. "yes" or "go" in the chat approves nothing.
+3. **You approve the tickets in AMP** (**My work** › Approve, on each ticket that is yours; a
+   project lead may approve on someone's behalf). A project with `require_plan_approval: false`
+   skips this step.
+4. **It dispatches a worker per approved ticket** (`amp_run_ticket`): a specialist (backend,
+   frontend, docs, reviewer, ...) with its own model and a tool policy that can edit and run
+   commands. Where it works is `[workers] isolation` (`AMP_HARNESS_WORKER_ISOLATION`, default
+   `auto`): in a git workspace (`GIT_REPO_URL` cloned) a worktree `/workspace/.worktrees/<ticket>`
+   on branch `amp-<ticket>`; without git a folder `/workspace/amp-work/<ticket>/`; with `shared`,
+   `/workspace` itself, editing workers taking turns. Workers run in the background, up to
+   `AMP_HARNESS_MAX_WORKERS` (default 4) at once.
+5. **It reports back** in the session when each worker ends: the outcome, and where the work is
+   (branch, commit). The worker's run, tokens and commit are also recorded on its ticket.
+
+Details: [`v2/harness/README.md`, "Dispatching workers"](../harness/README.md#dispatching-workers-m2-5).
+
+**Running one worker role directly: `AMP_HARNESS_ROLE`.** It is passed to `serve --role`, e.g.
+`AMP_HARNESS_ROLE=worker-backend` (`amp-worker-backend` works too). The session is then that role
+itself, with its tool policy: it edits and runs commands in `/workspace` when you ask, with no
+tickets and no approval step. The trade-off: a worker role is not a primary role, so it gets no
+`amp_run_ticket`, plans nothing on the board, can't run work in parallel or in separate worktrees,
+and nothing is approved or recorded on a ticket unless you point it at one. Use it for a sandbox
+you drive by hand; keep the default `manager` for work that should go through AMP.
+
+**Models.** Without model settings, each role runs on the shipped roster's model for it
+(OpenRouter's, with `OPENROUTER_API_KEY`; the `anthropic` profile when `ANTHROPIC_API_KEY` is the
+only key, or with `AMP_HARNESS_PROFILE=anthropic`). Then:
+
+- `AMP_HARNESS_MODEL=provider/model` puts every role, manager and workers alike, on that one model
+  (`[models] profile = "inherit"` in the generated config).
+- For a model per role, give `[roles.<role>]` tables in `AMP_HARNESS_CONFIG_TOML`, e.g.
+
+  ```sh
+  AMP_HARNESS_CONFIG_TOML='[roles.manager]
+  model = "anthropic/claude-opus-5-5"
+  [roles.worker-backend]
+  model = "anthropic/claude-sonnet-5-5"'
+  ```
+
+  Roles you don't name keep their model (or `AMP_HARNESS_MODEL`'s, which these override). A
+  `[models]` table there can't be combined with `AMP_HARNESS_MODEL`; the entrypoint fails the start
+  if both are set. Role names and how a role's model resolves:
+  [`v2/harness/README.md`, "Providers and models"](../harness/README.md#providers-and-models-m2-3).
 
 ## Why secrets go in as files
 
