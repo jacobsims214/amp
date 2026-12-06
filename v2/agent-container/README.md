@@ -259,12 +259,32 @@ loopback: a `localhost` / `127.0.0.1` `AMP_URL` is rewritten to `host.openshell.
 is not loopback. So an http AMP would give an agent that never comes online in AMP, and `run.sh up`
 refuses it (exit 64) before creating anything. Your options:
 
-- an https AMP whose certificate the image trusts: a public CA, or your own CA put in `v2/certs/`
-  before building the image (see [Published images](#published-images));
+- an https AMP with a public certificate;
+- an https AMP with a private or corporate CA, with that CA in the gateway's
+  `additional_ca_bundle` (below);
 - for a local AMP, an https front (a TLS reverse proxy) on the host whose certificate covers
-  `host.openshell.internal` and whose CA is in `v2/certs/`, with `AMP_URL=https://localhost:<port>`;
+  `host.openshell.internal`, with its CA in the gateway's `additional_ca_bundle`, and
+  `AMP_URL=https://localhost:<port>`;
 - for the shared local remote-control env (`http://localhost:18480`), plain Docker's
   [local-dev mode](#local-dev-mode) instead of OpenShell.
+
+**A private CA goes in the gateway, not (only) in the image.** For AMP's endpoint
+(`protocol: rest`), OpenShell's supervisor, a separate container, terminates the sandbox's TLS and
+opens its own TLS connection to AMP, verified against *its* roots. It can't see a CA baked into
+the image through `v2/certs/`. Without the setting below, the policy log shows
+`NET:OPEN ALLOWED amp-harness -> <AMP host>` followed by `NET:FAIL`, and the agent stays offline
+("MCP connection is closed"). Add the CA (a PEM file on the gateway host) to the gateway's
+`gateway.toml` and restart the gateway:
+
+```toml
+[openshell.supervisor.network]
+additional_ca_bundle = "/path/to/private-ca.pem"
+```
+
+The gateway logs `additional destination trust configured certificate_count=1`. Per OpenShell's
+docs, the supervisor and the workload both trust this CA, so `v2/certs/` isn't needed for
+OpenShell (it does no harm; plain Docker still needs it). The CA is trusted for every
+policy-allowed destination, so use one you control.
 
 Several sandboxes can run side by side: `AMP_SANDBOX_NAME` (default `amp-agent`) names the sandbox,
 its providers and its provider profiles (`<name>-amp`, `<name>-openrouter`, ...), and

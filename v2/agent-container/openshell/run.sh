@@ -14,7 +14,7 @@
 # Configuration (environment of this script):
 # | Variable                | Req. | What it does |
 # |-------------------------|------|--------------|
-# | AMP_URL                 | yes  | AMP origin, https only, e.g. https://amp.example.com; its certificate must chain to a CA the image trusts. An http URL is refused (exit 64): see "AMP must be https" below. localhost/127.0.0.1 becomes host.openshell.internal (the sandbox can't reach loopback), so a local https front needs a certificate for that name. Its host/port are rendered into policy.yaml and providers/amp.yaml. |
+# | AMP_URL                 | yes  | AMP origin, https only, e.g. https://amp.example.com; its certificate must chain to a public CA or, for a private CA, to one in the gateway's additional_ca_bundle (see "AMP must be https" below). An http URL is refused (exit 64): see "AMP must be https" below. localhost/127.0.0.1 becomes host.openshell.internal (the sandbox can't reach loopback), so a local https front needs a certificate for that name. Its host/port are rendered into policy.yaml and providers/amp.yaml. |
 # | AMP_AGENT_TOKEN_FILE    | yes§ | File holding the agent token (aat_...). Read here, stored as an OpenShell provider credential; the sandbox only gets a placeholder. |
 # | AMP_AGENT_TOKEN         | yes§ | The token itself, instead of the file. |
 # | AMP_PROJECT_ID          | yes† | The AMP project (or the cloned repo's .amp.json). Passed as plain env. |
@@ -32,12 +32,27 @@
 # AMP_HARNESS_REMOTE_INSECURE_LOOPBACK=1. The sandbox can't reach loopback, and
 # host.openshell.internal is not loopback, so an http AMP would start an agent that never comes
 # online in AMP. run.sh refuses it up front instead. Alternatives:
-#   - an https AMP whose certificate the image trusts: a public CA, or a private/corporate CA put
-#     in v2/certs/ before building the image;
+#   - an https AMP with a public certificate;
+#   - an https AMP with a private/corporate CA: put the CA in the GATEWAY's gateway.toml (below);
 #   - for a local AMP, an https front (a TLS reverse proxy) on the host whose certificate covers
-#     host.openshell.internal and whose CA is in v2/certs/, then AMP_URL=https://localhost:<port>;
+#     host.openshell.internal, with its CA in the gateway's additional_ca_bundle, then
+#     AMP_URL=https://localhost:<port>;
 #   - for the local remote-control env (http://localhost:18480), plain Docker's local-dev mode
 #     (../docker-compose.example.yml, README "Local-dev mode"), not OpenShell.
+#
+# Private CA: the gateway needs it, not (only) the image. For a `protocol: rest` endpoint such as
+# AMP, the supervisor (a separate container) terminates the sandbox's TLS and opens its own TLS
+# connection upstream, verified against ITS roots; it can't see a CA baked into the workload image
+# (v2/certs/). Without the setting below: OCSF `NET:OPEN ALLOWED amp-harness -> <AMP host>` then
+# `NET:FAIL`, and serve reports AMP offline ("MCP connection is closed"). In the gateway.toml:
+#     [openshell.supervisor.network]
+#     additional_ca_bundle = "/path/to/private-ca.pem"   # PEM file on the gateway host
+# then restart the gateway (it reads the file once at startup and logs "additional destination
+# trust configured certificate_count=N"). Per the OpenShell docs (sandboxes/runtimes.mdx,
+# gateways/configuration.mdx "Additional Destination CAs") the supervisor and the workload both
+# trust this CA, so v2/certs/ is not needed for OpenShell (harmless if it's there too; plain
+# Docker still needs it). The CA then authenticates every policy-allowed destination: use one you
+# control.
 #
 # Secrets. All three kinds go in as OpenShell providers, never as --env, so a value never enters
 # the sandbox: processes there hold `openshell:resolve:env:...` placeholders, and the supervisor
@@ -82,6 +97,9 @@
 # networking" on; otherwise set in gateway.toml:
 #     [openshell.drivers.docker]
 #     supervisor_network_mode = "bridge"
+# A local https front for AMP (see "AMP must be https") also needs its CA in the same file:
+#     [openshell.supervisor.network]
+#     additional_ca_bundle = "/path/to/front-ca.pem"
 # Telemetry is on by default: OPENSHELL_TELEMETRY_ENABLED=false turns it off.
 
 set -euo pipefail
@@ -136,9 +154,13 @@ parse_amp_url() {
   amp-harness links remote control over plain http only to a loopback host, and the sandbox can't
   reach loopback (localhost becomes host.openshell.internal, which is not loopback), so this agent
   would never come online in AMP. Use one of:
-  - an https AMP whose certificate the image trusts (public CA, or your CA in v2/certs/ at build);
-  - a local https front whose certificate covers host.openshell.internal (CA in v2/certs/), then
-    AMP_URL=https://localhost:<port>;
+  - an https AMP with a public certificate;
+  - an https AMP with a private CA, or a local https front whose certificate covers
+    host.openshell.internal (then AMP_URL=https://localhost:<port>). The CA goes in the GATEWAY's
+    gateway.toml, not only in the image (the supervisor verifies AMP with its own roots):
+        [openshell.supervisor.network]
+        additional_ca_bundle = \"/path/to/private-ca.pem\"
+    then restart the gateway;
   - for the local remote-control env (http://localhost:18480), plain Docker's local-dev mode
     (v2/agent-container/docker-compose.example.yml), not OpenShell."
 	fi
