@@ -44,6 +44,13 @@ const (
 	// TokenScopeSubmit: the token may only submit a request to one team's
 	// inbox, named by its ScopeTeamID.
 	TokenScopeSubmit = "submit"
+	// TokenScopeAgent: an agent token (`aat_`, remote-control protocol 8.4):
+	// the owner's harness credential for /mcp, /harness/v1 and the relay's
+	// register/refresh, never the REST API. Stored in api_tokens (migration
+	// 066's CHECK accepts it) but deliberately not in TokenScopes: agent
+	// tokens are minted only by POST /api/agent-tokens, so the generic mint
+	// (NormalizeTokenScope) keeps refusing it.
+	TokenScopeAgent = "agent"
 )
 
 // TokenScopes is the closed set of scopes, in the order the schema's CHECK

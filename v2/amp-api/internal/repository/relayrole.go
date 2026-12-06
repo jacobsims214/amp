@@ -69,6 +69,10 @@ var relaySequences = [][2]string{{"remote_devices", "id"}}
 var relayFunctions = []string{
 	"relay_record_audit(INT, TEXT, TEXT, JSONB)",
 	"relay_record_audit(INT, TEXT, TEXT, JSONB, JSONB)",
+	// The relay's only way to an agent token (migration 066, protocol
+	// 8.4.3): it still can't read api_tokens, remote_harnesses or
+	// remote_device_requests.
+	"relay_agent_token_principal(TEXT)",
 }
 
 // relayNodePolicies keep the relay's role to its own api_nodes rows (#2398,
