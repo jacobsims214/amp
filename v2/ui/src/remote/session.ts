@@ -85,6 +85,20 @@ export const initialHistory: HistoryState = {
   wanted: false, loading: null, pendingSeq: null, error: null, loaded: false, cursor: null, startReached: false, count: 0,
 }
 
+/**
+ * The first latest page is due (#6337): the transcript the relay's replayed ring built is not
+ * shown yet. The page supersedes every live event before it (6.6.4), the ring's notices included
+ * (they aren't session-file entries), so painting that tail first only flashes rows that then
+ * vanish. `canRequest`: this page can ask for history now (advertised, paired, live, online,
+ * not ended). The hold ends with the page, a refusal or the 10 s timeout (the tail then shows
+ * under the error row), or when the page can no longer ask. Later re-snapshots (gap,
+ * events_dropped) don't hold: the reader already has a transcript to look at.
+ */
+export function holdsReplayedTail(s: SessionState, canRequest: boolean): boolean {
+  const h = s.history
+  return canRequest && !h.loaded && !h.error && (h.wanted || h.loading === 'latest')
+}
+
 export interface SessionState {
   hello: HelloBody | null
   status: SessionStatus | null

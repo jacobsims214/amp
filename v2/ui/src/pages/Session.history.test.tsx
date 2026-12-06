@@ -66,6 +66,43 @@ describe('Session history (6.6)', () => {
     expect(screen.getByText('From the session file on jacobs-mbp')).toBeInTheDocument()
   })
 
+  it('never paints the relay\'s replayed tail before the latest page replaces it (#6337)', async () => {
+    // Watch every DOM commit: the seeded ring's rows must not show until the page's rows do.
+    let flashed = false
+    const seen = () => {
+      const text = document.body.textContent ?? ''
+      if (text.includes('run the tests and tell me what fails') && !text.includes('Earlier answer 4.')) flashed = true
+    }
+    const watch = new MutationObserver(seen)
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true })
+    try {
+      renderSession({ seed: true })
+      await screen.findByText('Earlier answer 4.')
+      seen()
+      expect(flashed).toBe(false)
+      expect(screen.getAllByText('run the tests and tell me what fails')).toHaveLength(1)
+    } finally {
+      watch.disconnect()
+    }
+  })
+
+  it('holds the replayed tail behind the skeleton while the page is due, and shows it if none comes (#6337)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const relay = renderSession({ seed: true, history: { entries: historyEntries(2), answer: 'silent' } })
+      await screen.findByTestId('history-loading')
+      await waitFor(() => expect(historyCalls(relay)).toHaveLength(1))
+      expect(screen.queryByText('run the tests and tell me what fails')).toBeNull()
+      expect(screen.queryByText('MCP server "context7" reconnected.')).toBeNull()
+      // No page in 10 s: the ring's tail is all there is, so it shows under the error row.
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+      await screen.findByTestId('history-error')
+      expect(screen.getByText('run the tests and tell me what fails')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('marks where the live chat starts', async () => {
     const user = userEvent.setup()
     const relay = renderSession()

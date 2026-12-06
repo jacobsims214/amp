@@ -1,6 +1,6 @@
 /** The reducer's half of protocol 6.6 (AMP #6260): how `history_page` events change the transcript. */
 import { describe, expect, it } from 'vitest'
-import { initialSessionState, sessionReducer, type SessionAction, type SessionState } from './session'
+import { holdsReplayedTail, initialSessionState, sessionReducer, type SessionAction, type SessionState } from './session'
 import type { ChatEvent, Envelope, HistoryPageBody } from './types'
 
 const ME = 'dev-me'
@@ -62,5 +62,26 @@ describe('history_page', () => {
     expect(run(fresh, { type: 'relay', frame: { type: 'gap' } as never }).history.wanted).toBe(true)
     expect(run(fresh, ev(env('chat_event', { type: 'notice', level: 'warn', code: 'events_dropped', text: 'dropped' }))).history.wanted).toBe(true)
     expect(run(fresh, { type: 'seq_reset', seq: 1, ts: 5 }).history.wanted).toBe(true)
+  })
+
+  it('holds the replayed tail until the first latest page, which supersedes it, ring notices included (#6337)', () => {
+    let s = run(initialSessionState, { type: 'history_wanted' },
+      ev(env('chat_event', { type: 'notice', level: 'info', code: null, text: 'Remote control is on until you end it.' })),
+      ev(env('chat_event', user('p9', 'last browser turn'))))
+    expect(holdsReplayedTail(s, true)).toBe(true)
+    expect(holdsReplayedTail(s, false)).toBe(false) // can't ask (unpaired, offline, not advertised): show the ring
+    s = run(s, { type: 'history_request', seq: 40, before: null })
+    expect(holdsReplayedTail(s, true)).toBe(true)
+    s = run(s, ev(page({ ref: { device_id: ME, seq: 40 }, events: [user('hp_0', 'old'), user('p9', 'last browser turn')] })))
+    expect(holdsReplayedTail(s, true)).toBe(false)
+    expect(s.items.map(i => i.kind)).toEqual(['user', 'user'])
+    // A later re-snapshot doesn't hide what the reader has.
+    s = run(s, { type: 'relay', frame: { type: 'gap' } as never })
+    expect(holdsReplayedTail(s, true)).toBe(false)
+  })
+
+  it('stops holding when the latest page fails', () => {
+    const s = run(initialSessionState, { type: 'history_wanted' }, { type: 'history_request', seq: 3, before: null }, { type: 'history_failed', seq: 3, problem: null })
+    expect(holdsReplayedTail(s, true)).toBe(false)
   })
 })

@@ -11,7 +11,7 @@ import { KeyGateError } from './keyGate'
 import { cancelAttachment, CommandSender, RelayError, uploadAttachment, UploadAbortedError, type AttachFile, type UploadProgress } from './transport'
 import { isSessionEnded } from '../lib/session'
 import { forgetPairingLink, pairingLinkFor, type PairingLink } from './pairingLink'
-import { answerChoice, initialSessionState, refusalText, sessionReducer, type SessionState } from './session'
+import { answerChoice, holdsReplayedTail, initialSessionState, refusalText, sessionReducer, type SessionState } from './session'
 import type { AckBody, CommandBody, CommandOp, CommandsBody, HarnessPin, PromptBody, QuestionItem, RefusedBody, SessionDetail, SlashBody } from './types'
 
 /** Reopen the stream after this long without a byte (keepalives come every 20 s). */
@@ -480,5 +480,10 @@ export function useRemoteSession(sessionId: string) {
   // then prompt text, as with an older harness); an empty list until its `commands` event arrives.
   const commands: CommandsBody | null = opAdvertised(state.hello, 'slash') ? (state.commands ?? { commands: [], local_only: [] }) : null
 
-  return { phase, state, sendPrompt, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
+  // While the first latest page is due, the relay's replayed tail isn't painted (#6337): the page
+  // replaces it (6.6.4), so the view shows the history skeleton instead of rows that would vanish.
+  const held = holdsReplayedTail(state, canRequestHistory)
+  const shown = useMemo(() => held ? { ...state, items: [] } : state, [held, state])
+
+  return { phase, state: shown, sendPrompt, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
 }
