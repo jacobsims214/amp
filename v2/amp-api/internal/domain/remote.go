@@ -242,10 +242,12 @@ const (
 	AuditRemotePolicySet    = "remote.policy.set"
 	AuditRemoteKill         = "remote.kill"
 	// #6249 (protocol 5.9, 6.6.6, 12.4): forwarded slash, answer and history
-	// commands. A forwarded attach start is AuditRemoteAttach with {size}.
+	// commands, and a forwarded attach start (AMP #6314: remote.upload with
+	// {size}, never the name; remote.attach is only an event stream opened).
 	AuditRemoteSlash   = "remote.slash"
 	AuditRemoteAnswer  = "remote.answer"
 	AuditRemoteHistory = "remote.history"
+	AuditRemoteUpload  = "remote.upload"
 )
 
 // Error codes of the remote control API (protocol 9.1), sent as the "code"

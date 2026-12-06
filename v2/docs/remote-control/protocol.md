@@ -1617,7 +1617,8 @@ The body is one envelope, ≤ 64 KiB.
 Audit: `remote.prompt` (`{len, sha256}` of the text, never the text), `remote.stop`, `remote.detach`, and
 `remote.refused` for refusals, sampled at 1 per minute per session and code. #6249 (5.9): `remote.slash`
 (`{name}`, never the args), `remote.answer` (`{len}` of the text, never the text or the question id), and
-`remote.attach` once per upload, on `start` (`{size}`, never the name or content; chunks are not audited).
+`remote.upload` once per upload, on `start` (`{op: "attach", size}`, never the name or content; chunks and
+`cancel` are not audited). It is not `remote.attach`, which is only an event stream being opened (#6314).
 
 Rate limits (#6249): `slash`, `answer`, `attach` `start` and `cancel` count as other ops; `attach` chunks have
 their own bucket (section 10). The relay reads `body.phase` for that and nothing else of the body. A chunk command
@@ -2283,14 +2284,15 @@ harness_host, op}`. **No prompt text, tool output or secrets.**
 | `remote.pair` | Pair request forwarded | **Fail closed** (`503`) |
 | `remote.pair.reject` | A `pair_result` of `rejected`, `failed` or `locked` | Best effort |
 | `remote.device.revoke` | Revoke-all; per device (#6308, `DELETE /api/sessions/devices/:device_id`) | Best effort |
-| `remote.attach` / `remote.detach` | Event stream opened / Disconnect or `detach` | Best effort |
+| `remote.attach` / `remote.detach` | Event stream opened (only that) / Disconnect or `detach` | Best effort |
 | `remote.prompt` | Forwarded prompt (`{len, sha256}`) | Best effort |
 | `remote.stop` | Forwarded stop | Best effort |
 | `remote.refused` | Relay refusal (sampled) | Best effort |
 | `remote.policy.set` | Org PUT | Best effort |
 | `remote.slash` | Forwarded `slash` (`{name}`, #6249) | Best effort |
 | `remote.answer` | Forwarded `answer` (`{len}`) | Best effort |
-| `remote.attach` | Forwarded `attach` `start` (`{size}`) | Best effort |
+| `remote.history` | Forwarded `history` (`{before_present, limit}`, sampled, 6.6.6) | Best effort |
+| `remote.upload` | Forwarded `attach` `start` (`{size}`, never the name; #6314) | Best effort |
 | `agent_token.create` / `agent_token.revoke` | #6251, amp-api: `{token_id, name, expires_at}` / `{token_id, sessions_ended}` | **Fail closed** (`503`) / best effort |
 | `remote.device.request` | #6251, amp-api: a device request created (`{request_id, harness_id, device_id}`) | **Fail closed** (`503`) |
 | `remote.device.approve` / `remote.device.deny` | #6251, amp-api: `{request_id, via: ui\|keyboard}` | **Fail closed** / best effort |
@@ -2301,8 +2303,10 @@ with the detail members above (`len`, `sha256`, `reason`, `code`, `channel`, `de
 short scalars, and fills the email, org, project, target and summary itself. The relay's database role can't
 insert into `audit_log` or the webhook outbox. amp-api's webhook dispatcher takes the relay's rows from
 `relay_audit_outbox` and renders and signs their deliveries from the stored row. #6249's `remote.slash`,
-`remote.answer` and `remote.attach` (with the detail members `name` and `size`) must be added to the actions
-the function accepts.
+`remote.answer` and `remote.history` (with the detail members `name`, `size`, `limit` and `before_present`) are
+accepted since migration 067; `remote.upload` since 070 (#6314). `name` is `remote.slash`'s command name only: no
+row records a file name. An upload start was `remote.attach` with `size` before 070; that action now means only an
+event stream opened, and the relay's required schema version (13.1 step 2) is 070.
 
 The #6251 rows are written by amp-api with its own audit insert, not through `relay_record_audit`. `remote.enable`
 records `auth: "agent_token"` and `token_id` when the session registered with one (the function's accepted detail
@@ -2515,8 +2519,9 @@ all of that.
 
 1. **The amp-api image, with the migration** (the bump to the release's `sha-…` tag). amp-api migrates on start,
    so the migration and the code that uses it arrive together. The migration adds the #6251 tables (8.4, 8.5.4),
-   `relay_agent_token_principal` (8.4.3), and the `relay_record_audit` changes: the #6249 actions `remote.slash`,
-   `remote.answer`, `remote.attach` with `name`/`size`, and the detail members `auth`/`token_id` (12.4). It MUST
+   `relay_agent_token_principal` (8.4.3), and the `relay_record_audit` changes: the #6249 actions `remote.slash`
+   (`name`), `remote.answer`, `remote.history` and `remote.upload` (`size`, never a file name), and the detail
+   members `auth`/`token_id` (12.4). It MUST
    be additive: the function keeps accepting everything it accepted before, and nothing an older amp-api or
    amp-relay reads or calls is dropped or renamed. Rolling the tag back then needs no down-migration.
 2. **amp-relay, in the same bump.** `remote.enable` fails closed (12.4). A new relay that passes `auth`/`token_id`

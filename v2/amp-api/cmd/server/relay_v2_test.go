@@ -110,14 +110,19 @@ func TestRelayV2_CommandOpsForwardedAndAudited(t *testing.T) {
 	if len(hist) != 1 || hist[0].Details["before_present"] != false || hist[0].Details["limit"] != float64(200) {
 		t.Fatalf("remote.history: %+v", hist)
 	}
-	var uploads []domain.AuditEntry
+	// The upload start is remote.upload {op, size} (AMP #6314), never the
+	// name; remote.attach stays the stream being opened, without a size.
+	uploads := remoteAudit(t, e.w.s.repo, e.w.org.ID, domain.AuditRemoteUpload, s.id)
+	if len(uploads) != 1 || uploads[0].Details["size"] != float64(1234) || uploads[0].Details["op"] != "attach" {
+		t.Fatalf("remote.upload for the upload start only: %+v", uploads)
+	}
+	if _, named := uploads[0].Details["name"]; named {
+		t.Fatalf("remote.upload records the file name: %+v", uploads[0])
+	}
 	for _, a := range remoteAudit(t, e.w.s.repo, e.w.org.ID, domain.AuditRemoteAttach, s.id) {
 		if _, ok := a.Details["size"]; ok {
-			uploads = append(uploads, a)
+			t.Fatalf("remote.attach carries an upload: %+v", a)
 		}
-	}
-	if len(uploads) != 1 || uploads[0].Details["size"] != float64(1234) {
-		t.Fatalf("remote.attach for the upload start only: %+v", uploads)
 	}
 	all, err := e.w.s.repo.ListAudit(context.Background(), domain.AuditFilter{OrgID: e.w.org.ID, Limit: 500})
 	if err != nil {

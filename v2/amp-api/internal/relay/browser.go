@@ -483,11 +483,12 @@ func (rl *Relay) postCommand(w http.ResponseWriter, r *http.Request, p authz.Pri
 		text, _ := env.Body["text"].(string)
 		a.Action, a.Extra = domain.AuditRemoteAnswer, map[string]any{"len": len(text)}
 	case "attach":
-		// Once per upload, on start: its size, never its name or content.
+		// Once per upload, on start, as remote.upload (AMP #6314; remote.attach
+		// is an event stream opened): its size, never its name or content.
 		// Chunks and cancel aren't audited.
 		if env.Body["phase"] == "start" {
 			size, _ := env.Body["size"].(int64)
-			a.Action, a.Extra = domain.AuditRemoteAttach, map[string]any{"size": size}
+			a.Action, a.Extra = domain.AuditRemoteUpload, map[string]any{"size": size}
 		}
 	case "history":
 		// Sampled like remote.refused: one a minute per session (6.6.6).
