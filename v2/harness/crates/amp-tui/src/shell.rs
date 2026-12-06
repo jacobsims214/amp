@@ -7551,7 +7551,8 @@ fn clean_answer(text: &str) -> String {
 /// session tokens) and status line (board counts, plan approval).
 /// What is open for a person, for the link's `questions` event (5.9.4, #6272): a
 /// self-management confirm on screen first (local-only, no detail), then the project board's
-/// ticket questions (answerable; AMP's board gives no options, so none).
+/// ticket questions (answerable, with the options and recommended one AMP's board carries,
+/// #6341).
 fn remote_questions(
     meta: Option<&amp_core::meta::AmpMeta>,
     confirm: Option<&PendingConfirm>,
@@ -7562,17 +7563,12 @@ fn remote_questions(
         .into_iter()
         .collect();
     if let Some(board) = meta.and_then(|m| m.board.get()) {
-        items.extend(board.questions.iter().map(|q| {
-            amp_core::remote::envelope::QuestionItem::ticket(
-                format!("tq_{}", q.id),
-                q.id,
-                &q.name,
-                &q.question,
-                Vec::new(),
-                None,
-                None,
-            )
-        }));
+        items.extend(
+            board
+                .questions
+                .iter()
+                .map(amp_core::meta::Question::remote_item),
+        );
     }
     items
 }

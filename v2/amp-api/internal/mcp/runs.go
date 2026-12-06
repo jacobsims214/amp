@@ -280,10 +280,16 @@ func (s *Server) compactTasks(rctx context.Context, projectID int, tasks []domai
 		// worker started it) or started. Absent on any other state.
 		Phase string `json:"phase,omitempty"`
 	}
+	// question is one open question: its text, and the options and the
+	// recommended one an agent gave with it (#130), so a client (the harness's
+	// remote link, #6341) can offer the same one-tap choices as the web UI.
+	// Both are absent on a question asked in words only.
 	type question struct {
-		ID       int    `json:"id"`
-		Name     string `json:"name"`
-		Question string `json:"question"`
+		ID          int                     `json:"id"`
+		Name        string                  `json:"name"`
+		Question    string                  `json:"question"`
+		Options     []domain.QuestionOption `json:"options,omitempty"`
+		Recommended *int                    `json:"recommended,omitempty"`
 	}
 	byEpic := map[string][]line{}
 	questions := []question{}
@@ -294,7 +300,11 @@ func (s *Server) compactTasks(rctx context.Context, projectID int, tasks []domai
 			buckets[st] = append(buckets[st], t.ID) // a person's to do is in waiting_on_people instead
 		}
 		if st == "question" {
-			questions = append(questions, question{t.ID, t.Name, t.BlockReason})
+			q := question{ID: t.ID, Name: t.Name, Question: t.BlockReason}
+			if t.Question != nil && len(t.Question.Options) > 0 {
+				q.Options, q.Recommended = t.Question.Options, t.Question.Recommended
+			}
+			questions = append(questions, q)
 		}
 		if st == "completed" && !withDone {
 			continue
