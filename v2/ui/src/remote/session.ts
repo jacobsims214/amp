@@ -4,7 +4,7 @@
  * outgoing commands. Pure, so it is tested without React.
  */
 import type {
-  AckBody, ByeBody, ChatEvent, CommandOp, CommandsBody, Envelope, EventVerdict, HelloBody, HistoryPageBody, PairResultBody, QueueItem, RefusedBody, RelayFrame,
+  AckBody, ByeBody, ChatEvent, CommandOp, CommandsBody, Envelope, EventVerdict, HelloBody, HistoryPageBody, PairResultBody, QuestionItem, QueueItem, RefusedBody, RelayFrame,
   SessionStatus, Usage, WorkerInfo,
 } from './types'
 
@@ -48,7 +48,12 @@ export interface Outgoing {
   prompt_id: string | null
   /** Why it failed, in words for people. */
   problem: string | null
+  /** An `answer` (5.9.4): the question it answers, so its card shows sending / refused. */
+  question_id?: string
 }
+
+/** A question this device answered and the harness took (`ack` done), until the question closes. */
+export interface AnsweredQuestion { question_id: string; asked_at_ms: number | null; choice: string; at: number }
 
 export type Connection = 'connecting' | 'live' | 'reconnecting'
 
@@ -109,12 +114,16 @@ export interface SessionState {
   /** The latest `commands` event (5.9.1), and the seq it came in (an older one is ignored, like status). */
   commands: CommandsBody | null
   commandsSeq: number
+  /** The open questions (5.9.4), the latest `questions` snapshot. Untrusted text: drawn as plain text. */
+  questions: QuestionItem[]
+  /** This device's accepted answers to questions that are still listed as open. */
+  answered: AnsweredQuestion[]
 }
 
 export const initialSessionState: SessionState = {
   hello: null, status: null, items: [], queue: [], workers: [], outgoing: [], online: null,
   connection: 'connecting', running: null, runStartedAt: null, totals: noTotals, workersAt: null, compaction: null, ended: null, versionMismatch: false, lastAppliedSeq: 0,
-  helloSeq: 0, statusSeq: 0, history: initialHistory, commands: null, commandsSeq: 0,
+  helloSeq: 0, statusSeq: 0, history: initialHistory, commands: null, commandsSeq: 0, questions: [], answered: [],
 }
 
 export type SessionAction =
@@ -160,6 +169,9 @@ export function refusalText(code: string, message?: string | null): string {
     unknown_command: 'The laptop doesn\'t know that command.',
     invalid_args: 'The laptop doesn\'t take that argument for this command.',
     busy: 'The agent is busy. Try that command again when the run ends.',
+    unknown_question: 'That question isn\'t open any more: it may have been answered at the laptop or in AMP.',
+    answer_failed: 'AMP didn\'t take the answer, or the laptop couldn\'t reach it. Try again, or answer in AMP.',
+    invalid_body: 'The laptop didn\'t accept that answer.',
   }
   return known[code] ?? (message ? message : `The laptop refused it (${code}).`)
 }
@@ -293,9 +305,59 @@ function applyChat(s: SessionState, ev: ChatEvent, ts: number): SessionState {
       return { ...s, workers: Array.isArray(ev.workers) ? ev.workers : [], workersAt: ts }
     case 'compaction':
       return { ...s, compaction: ev.active ? { manual: !!ev.manual, since: ts } : null }
+    case 'questions': {
+      const questions = cleanQuestions(ev.items)
+      // An answer is shown on its card only while that question (same id, same asking) is open.
+      const answered = s.answered.filter(a => questions.some(q => sameAsking(q, a)))
+      return { ...s, questions, answered }
+    }
     default:
       return s // unknown types are ignored (6.4)
   }
+}
+
+const QUESTION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const str = (v: unknown, max: number): string | null => typeof v === 'string' ? v.slice(0, max) : null
+
+/**
+ * A `questions` snapshot (5.9.4), checked member by member: the items come from the harness and
+ * their texts from a worker, so anything malformed is dropped, and only a `true` `answerable` counts.
+ */
+export function cleanQuestions(raw: unknown): QuestionItem[] {
+  if (!Array.isArray(raw)) return []
+  const out: QuestionItem[] = []
+  for (const q of raw.slice(0, 32)) {
+    if (!q || typeof q !== 'object') continue
+    const r = q as Record<string, unknown>
+    if (typeof r.question_id !== 'string' || !QUESTION_ID_RE.test(r.question_id) || typeof r.text !== 'string') continue
+    const options = (Array.isArray(r.options) ? r.options : [])
+      .filter((o): o is { label: string; consequence?: unknown } => !!o && typeof (o as { label?: unknown }).label === 'string')
+      .slice(0, 4)
+      .map(o => ({ label: o.label.slice(0, 200), consequence: str(o.consequence, 1000) }))
+    const rec = r.recommended
+    out.push({
+      question_id: r.question_id,
+      kind: typeof r.kind === 'string' ? r.kind : 'ticket_question',
+      answerable: r.answerable === true,
+      task_id: Number.isSafeInteger(r.task_id) ? r.task_id as number : null,
+      title: str(r.title, 200),
+      text: r.text.slice(0, 4096),
+      options,
+      recommended: Number.isSafeInteger(rec) && (rec as number) >= 0 && (rec as number) < options.length ? rec as number : null,
+      asked_at_ms: Number.isSafeInteger(r.asked_at_ms) ? r.asked_at_ms as number : null,
+    })
+  }
+  return out
+}
+
+/** The same question, asked the same time: a ticket asked again later keeps its id but not its `asked_at_ms`. */
+export const sameAsking = (q: { question_id: string; asked_at_ms: number | null }, a: { question_id: string; asked_at_ms: number | null }) =>
+  q.question_id === a.question_id && q.asked_at_ms === a.asked_at_ms
+
+/** What an answer says, as the harness puts it in AMP (5.9.4): `Chose: <label>`, the text, or both. */
+export function answerChoice(q: QuestionItem, option: number | null, text: string | null): string {
+  const label = option !== null ? q.options[option]?.label : undefined
+  return [label !== undefined ? `Chose: ${label}` : null, text].filter(Boolean).join('\n')
 }
 
 /**
@@ -342,6 +404,7 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
       const out = base.outgoing.find(o => o.seq === b.ref.seq)
       const printed = out?.op === 'slash' && typeof b.output === 'string' && b.output.trim() !== ''
         ? [{ kind: 'command' as const, key: nextKey('c'), text: out.text ?? `/${b.op}`, output: b.output, at: env.ts }] : []
+      if (out?.op === 'answer' && out.question_id && b.result === 'done') return applyAnswered(base, out, env.ts, b.ref.seq)
       return { ...base, items: printed.length ? [...base.items, ...printed] : base.items, outgoing: base.outgoing.map(o => o.seq === b.ref.seq
         ? { ...o, state: b.result, prompt_id: b.prompt_id ?? o.prompt_id, problem: null } : o)
         // stop/detach results need no placeholder once answered
@@ -377,6 +440,23 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
   }
 }
 
+/**
+ * The harness took this device's answer (5.9.4, `ack` done, once AMP accepted it): its card shows
+ * it as answered until the question closes, and the transcript keeps a line saying so.
+ */
+function applyAnswered(s: SessionState, out: Outgoing, ts: number, seq: number): SessionState {
+  const q = s.questions.find(x => x.question_id === out.question_id)
+  const choice = out.text ?? ''
+  const where = q?.task_id != null ? ` on #${q.task_id}` : ''
+  const answered = q ? [...s.answered.filter(a => !sameAsking(q, a)), { question_id: q.question_id, asked_at_ms: q.asked_at_ms, choice, at: ts }] : s.answered
+  return {
+    ...s, answered,
+    outgoing: s.outgoing.filter(o => o.seq !== seq),
+    items: [...s.items, { kind: 'notice', key: nextKey('n'), level: 'info', code: 'answered', at: ts,
+      text: `You answered the question${where} from this device: ${choice.replace(/\s+/g, ' ').slice(0, 160)}` }],
+  }
+}
+
 /** The transcript a history page's events make on their own (6.6.1 types, plus the live tail). */
 function replay(events: ChatEvent[], ts: number, outgoing: Outgoing[]): SessionState {
   let s: SessionState = { ...initialSessionState, outgoing }
@@ -404,6 +484,8 @@ function applyHistoryPage(s: SessionState, env: Envelope, myDeviceId: string | n
     return {
       ...s, items: page.items, outgoing: page.outgoing, running: page.running, runStartedAt: page.runStartedAt, queue: page.queue,
       workers: page.workers, workersAt: page.workersAt, compaction: page.compaction, totals: page.totals,
+      // The latest page carries the open questions when there are any (6.6.4 item 3): none means none.
+      questions: page.questions, answered: s.answered.filter(a => page.questions.some(q => sameAsking(q, a))),
       history: { ...h, ...settled, loaded: true, cursor, startReached: cursor === null, count: page.items.length },
     }
   }

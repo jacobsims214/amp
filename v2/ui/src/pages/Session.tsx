@@ -17,6 +17,8 @@ import { endReasonText, isBusy, type HistoryState, type TranscriptItem } from '.
 import type { SessionDetail, SessionStatus } from '../remote/types'
 import { BandLoader } from '../components/brand/BandLoader'
 import { PairingPanel } from '../components/remote/PairingPanel'
+import { AnswerCard, NeedsYouStrip, PlanApprovalCard } from '../components/remote/AnswerCard'
+import { needsYou } from '../remote/needsYou'
 import { ConfirmButton } from '../components/ui/ConfirmButton'
 import { Skeleton } from '../components/ui/Skeleton'
 import { useDelayedFlag } from '../hooks/useDelayedFlag'
@@ -181,7 +183,7 @@ export function Session() {
 }
 
 function SessionView({ sessionId }: { sessionId: string }) {
-  const { phase, state, sendPrompt, sendSlash, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
+  const { phase, state, sendPrompt, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   // Mirrors `stick` for the render: the jump-to-latest pill shows while the reader is away from the bottom.
@@ -289,7 +291,8 @@ function SessionView({ sessionId }: { sessionId: string }) {
     : state.online === false ? 'The laptop is offline. Messages aren\'t queued while it\'s away.'
     : state.online === null ? 'Connecting…' : null
   const composerDisabled = disabledReason !== null
-  const visibleOutgoing = state.outgoing.filter(o => o.state !== 'queued')
+  // An answer shows on its question's card, not as an outgoing row.
+  const visibleOutgoing = state.outgoing.filter(o => o.state !== 'queued' && o.op !== 'answer')
   const rows = groupRows(state.items)
   const history = state.history
   // The first row that arrived live (after the history the laptop sent) carries the "Live" divider.
@@ -302,6 +305,18 @@ function SessionView({ sessionId }: { sessionId: string }) {
   const retry = busy && lastItem?.kind === 'retry' ? lastItem : null
   const status = state.status ?? (detail.project ? { ...emptyStatus, project: detail.project } : null)
   const hasTicket = status?.ticket_id != null && !!(status.ticket_name || status.ticket_state)
+  // Needs you (5.9.4, approved mockup): open questions and plan approval, as cards at the end of the
+  // transcript and a strip above the composer that jumps to them.
+  const projectId = status?.project?.id ?? null
+  const planYours = ended ? 0 : Math.max(0, status?.plan_approval?.yours ?? 0)
+  const questions = ended ? [] : state.questions
+  const needs = needsYou(questions, state.answered, planYours)
+  const showCard = (id: string) => {
+    const el = document.getElementById(id)
+    if (!el) return
+    el.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    el.focus({ preventScroll: true })
+  }
 
   return (
     <Frame title={host} keyboard={keyboard} sub={<HeaderFacts status={status} os={state.hello?.harness.os ?? detail.os} />}
@@ -339,6 +354,13 @@ function SessionView({ sessionId }: { sessionId: string }) {
             return r === liveRow ? [<Divider key={`live-${key}`} live>Live</Divider>, row] : row
           })}
           {visibleOutgoing.map(o => <OutgoingRow key={`${o.op}-${o.seq}`} out={o} />)}
+          {planYours > 0 && <PlanApprovalCard count={planYours} projectId={projectId} />}
+          {questions.map(q => (
+            <AnswerCard key={`${q.question_id}-${q.asked_at_ms ?? ''}`} question={q} projectId={projectId} now={now}
+              answered={state.answered.find(a => a.question_id === q.question_id && a.asked_at_ms === q.asked_at_ms) ?? null}
+              pending={state.outgoing.findLast(o => o.op === 'answer' && o.question_id === q.question_id) ?? null}
+              offline={!online} onAnswer={sendAnswer ? (option, text) => sendAnswer(q, option, text) : null} />
+          ))}
         </div>
         {/* Jump to latest (approved mockup): held 12px above the transcript's bottom edge while the
             reader is away from it. A zero-height sticky row, so it never adds to what scrolls. */}
@@ -361,6 +383,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
       {!keyboard && <WorkerChips workers={state.workers} now={now} />}
       {!keyboard && <WorkingLine busy={busy && !ended} runStartedAt={state.runStartedAt} retry={retry} compaction={ended ? null : state.compaction} now={now} />}
       {!keyboard && <QueueStrip queue={state.queue} myDeviceId={phase.deviceId} online={online} onClear={stop} />}
+      {!keyboard && <NeedsYouStrip items={needs} onShow={showCard} />}
       {/* The bottom dock row carries the safe-area inset, and with the keyboard up that is the
           composer: the status line is hidden then, and padding on a hidden row is no padding at all
           (audit F6 — the inset used to live only on the status line). */}

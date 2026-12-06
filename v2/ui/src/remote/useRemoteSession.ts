@@ -5,14 +5,14 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { useRemote } from './remote-context'
-import { buildCommand, checkEvent, CommandInputError, historyBody, isSecurityVerdict, newClientMsgId, nextSeq, opAdvertised, type EventCheck } from './envelope'
+import { answerBody, buildCommand, checkEvent, CommandInputError, historyBody, isSecurityVerdict, newClientMsgId, nextSeq, opAdvertised, type EventCheck } from './envelope'
 import { NotPairedError } from './crypto'
 import { KeyGateError } from './keyGate'
 import { cancelAttachment, CommandSender, RelayError, uploadAttachment, UploadAbortedError, type AttachFile, type UploadProgress } from './transport'
 import { isSessionEnded } from '../lib/session'
 import { forgetPairingLink, pairingLinkFor, type PairingLink } from './pairingLink'
-import { initialSessionState, refusalText, sessionReducer, type SessionState } from './session'
-import type { AckBody, CommandBody, CommandOp, CommandsBody, HarnessPin, PromptBody, RefusedBody, SessionDetail, SlashBody } from './types'
+import { answerChoice, initialSessionState, refusalText, sessionReducer, type SessionState } from './session'
+import type { AckBody, CommandBody, CommandOp, CommandsBody, HarnessPin, PromptBody, QuestionItem, RefusedBody, SessionDetail, SlashBody } from './types'
 
 /** Reopen the stream after this long without a byte (keepalives come every 20 s). */
 export const SILENCE_MS = 60_000
@@ -190,11 +190,11 @@ export function useRemoteSession(sessionId: string) {
     ackTimers.current.set(seq, setTimeout(() => dispatch({ type: 'outgoing_timeout', seq }), ACK_TIMEOUT_MS))
   }, [crypto, transport, sessionId, deviceId, harnessId])
 
-  const sendCommand = useCallback(async (op: CommandOp, body: CommandBody, text: string | null = null) => {
+  const sendCommand = useCallback(async (op: CommandOp, body: CommandBody, text: string | null = null, question_id?: string) => {
     const seq = nextSeq(lastSent.current, Date.now())
     lastSent.current = seq
     const client_msg_id = op === 'prompt' ? (body as { client_msg_id: string }).client_msg_id : null
-    const base = { seq, op, client_msg_id, text, prompt_id: null }
+    const base = { seq, op, client_msg_id, text, prompt_id: null, ...(question_id ? { question_id } : {}) }
     if (stateRef.current.online === false) {
       // Never queued for later (R-M8): refuse straight away.
       dispatch({ type: 'outgoing', out: { ...base, state: 'refused', problem: refusalText('harness_offline') } })
@@ -224,6 +224,19 @@ export function useRemoteSession(sessionId: string) {
   const stop = useCallback(() => sendCommand('stop', {}), [sendCommand])
   /** A `slash` command (5.9.2), built by `slashIntent`; `text` is the line as typed, shown with its output. */
   const sendSlash = useCallback((body: SlashBody, text: string) => sendCommand('slash', body, text), [sendCommand])
+  const answerOn = opAdvertised(state.hello, 'answer')
+  /**
+   * Answer an open ticket question (5.9.4): the chosen option's index and/or the person's own words.
+   * Null when the harness doesn't advertise `answer` or this browser can't sign. Throws
+   * `CommandInputError` (words for people) for an answer that can't be sent.
+   */
+  const sendAnswer = useMemo(() => !answerOn || !deviceId ? null
+    : (q: QuestionItem, option: number | null, text: string | null) => {
+        if (!q.answerable) throw new CommandInputError('Answer this one at the laptop.')
+        if (option !== null && option >= q.options.length) throw new CommandInputError('Bad option.')
+        const body = answerBody(q.question_id, option, text)
+        return sendCommand('answer', body, answerChoice(q, option, text), q.question_id)
+      }, [answerOn, deviceId, sendCommand])
   /** Output this page produced itself (`/help`, 5.9.1), shown as a command's output. */
   const showLocal = useCallback((text: string, output: string) => dispatch({ type: 'local_command', text, output }), [])
 
@@ -467,5 +480,5 @@ export function useRemoteSession(sessionId: string) {
   // then prompt text, as with an older harness); an empty list until its `commands` event arrives.
   const commands: CommandsBody | null = opAdvertised(state.hello, 'slash') ? (state.commands ?? { commands: [], local_only: [] }) : null
 
-  return { phase, state, sendPrompt, sendSlash, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
+  return { phase, state, sendPrompt, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
 }

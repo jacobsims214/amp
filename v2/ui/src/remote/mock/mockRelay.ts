@@ -12,7 +12,7 @@ import { pairingLinkFor } from '../pairingLink'
 import type { RemoteDeps } from '../remote-context'
 import { RelayError, type EventStreamHandlers, type RelayTransport } from '../transport'
 import type {
-  AttachBody, ChatEvent, CommandEnvelope, CommandsBody, HarnessPin, HelloBody, HistoryBody, PromptBody, QueueItem, RelayFrame, SessionDetail, SessionStatus,
+  AnswerBody, AttachBody, ChatEvent, CommandEnvelope, CommandsBody, HarnessPin, HelloBody, HistoryBody, PromptBody, QuestionItem, QueueItem, RelayFrame, SessionDetail, SessionStatus,
   SessionSummary, SlashBody,
 } from '../types'
 
@@ -74,7 +74,31 @@ export interface MockRelayOptions {
    * middle chunk, `done` for the last one; `refuse_start`: refuse every start with this code instead.
    */
   attach?: boolean | { refuse_start?: string }
+  /**
+   * Advertise `answer` and send a `questions` snapshot after the hello (5.9.4); `true`: MOCK_QUESTIONS.
+   * An answer to an answerable question is acked `done` and the question closes (a fresh snapshot);
+   * `fail`: refuse every answer with this code instead (for example `answer_failed`).
+   */
+  questions?: boolean | { items?: QuestionItem[]; fail?: string }
 }
+
+/** Open questions as a harness lists them (5.9.4): a worker's ticket question and a local confirm. */
+export const MOCK_QUESTIONS: QuestionItem[] = [
+  {
+    question_id: 'tq_6252', kind: 'ticket_question', answerable: true, task_id: 6252, title: 'Relay: history page cursor',
+    text: 'How much history should "Load older" fetch per tap?',
+    options: [
+      { label: '50 events', consequence: 'Fast on a phone; long replies may need several taps.' },
+      { label: '200 events', consequence: 'Matches the relay ring and the first page on attach.' },
+      { label: 'One whole turn', consequence: 'Never cuts a reply in half; pages vary in size.' },
+    ],
+    recommended: 1, asked_at_ms: Date.now() - 64_000,
+  },
+  {
+    question_id: 'lc_1', kind: 'local_confirm', answerable: false, task_id: null, title: null,
+    text: 'The agent is asking to change its own setup. Answer at the laptop.', options: [], recommended: null, asked_at_ms: Date.now() - 20_000,
+  },
+]
 
 /** A harness's `commands` event (5.9.1, 5.9.3): the remote-safe commands and the local-only names. */
 export const MOCK_COMMANDS: CommandsBody = {
@@ -178,6 +202,9 @@ export class MockRelay {
   readonly uploads = new Map<string, { name: string; mime: string; size: number; received: number; next: number; ready: boolean }>()
   /** Every chat_event the fake harness sent: the live part of its session file. */
   private liveChat: ChatEvent[] = []
+  /** The open questions (5.9.4); null: `answer` not advertised. */
+  questions: QuestionItem[] | null
+  private answerFail: string | null = null
 
   constructor(opts: MockRelayOptions = {}) {
     this.stepMs = opts.stepMs ?? 250
@@ -187,9 +214,12 @@ export class MockRelay {
     this.history = opts.history ?? null
     this.commands = opts.slash === true ? MOCK_COMMANDS : opts.slash || null
     this.attach = opts.attach === true ? {} : opts.attach || null
+    const q = opts.questions
+    this.questions = q === true ? MOCK_QUESTIONS.map(x => ({ ...x })) : q ? (q.items ?? MOCK_QUESTIONS).map(x => ({ ...x })) : null
+    if (q && q !== true) this.answerFail = q.fail ?? null
     const hello: HelloBody = {
       harness: { harness_id: MOCK_HARNESS_ID, harness_pub: MOCK_HARNESS_PUB, host: 'jacobs-mbp', os: 'macos', version: '0.4.0' },
-      user_id: 1001, ops: ['prompt', 'stop', 'detach', ...(opts.history ? ['history'] : []), ...(this.commands ? ['slash'] : []), ...(this.attach ? ['attach'] : [])],
+      user_id: 1001, ops: ['prompt', 'stop', 'detach', ...(opts.history ? ['history'] : []), ...(this.commands ? ['slash'] : []), ...(this.attach ? ['attach'] : []), ...(this.questions ? ['answer'] : [])],
       started_at_ms: Date.now() - 3_600_000, expires_at_ms: null, idle_timeout_s: null,
       status: this.statusBody,
     }
@@ -201,6 +231,7 @@ export class MockRelay {
       const t0 = Date.now() - 120_000
       seedChatEvents().forEach((ev, i) => this.emit('chat_event', ev, null, t0 + i * 900))
     }
+    if (this.questions) this.chat({ type: 'questions', items: this.questions })
   }
 
   /** What GET /api/sessions returns. */
@@ -327,6 +358,8 @@ export class MockRelay {
         this.setBusy(false)
       } else if (env.op === 'slash' && this.commands) {
         this.answerSlash(env, env.body as SlashBody)
+      } else if (env.op === 'answer' && this.questions) {
+        this.answerQuestion(env, env.body as AnswerBody)
       } else if (env.op === 'attach' && this.attach) {
         this.answerAttach(env, env.body as AttachBody)
       } else if (env.op === 'history' && this.history) {
@@ -336,6 +369,22 @@ export class MockRelay {
         this.emit('bye', { reason: 'detached' })
       }
     }, 0)
+  }
+
+  /** 5.9.4: the checks and refusals the harness makes, then `done` and a snapshot without the question. */
+  private answerQuestion(env: CommandEnvelope, body: AnswerBody) {
+    const ref = { device_id: env.device_id, seq: env.seq }
+    const refuse = (code: string, message: string) => this.emit('refused', { ref, op: 'answer', code, message, last_seq: null }, env.device_id)
+    const q = this.questions!.find(x => x.question_id === body.question_id)
+    if (!q) return refuse('unknown_question', 'No open question has that id.')
+    if (!q.answerable) return refuse('local_only', 'Answer this one at the laptop.')
+    if ((body.option === null && body.text === null) || (body.option !== null && (body.option < 0 || body.option >= q.options.length))) {
+      return refuse('invalid_body', 'Bad answer.')
+    }
+    if (this.answerFail) return refuse(this.answerFail, 'AMP refused the answer.')
+    this.emit('ack', { ref, op: 'answer', result: 'done', prompt_id: null, queue_position: null }, env.device_id)
+    this.questions = this.questions!.filter(x => x !== q)
+    this.chat({ type: 'questions', items: this.questions })
   }
 
   /** 5.9.5, roughly as the harness does (the hash isn't checked: the mock keeps no bytes). */
@@ -582,7 +631,7 @@ export function devMockDeps(kind: string = '1', stream?: { at_ms: number; event:
   const relay = replay
     ? new MockRelay({ stream: replay, others, online: !opts.offline, status: { model: 'faux/faux-1', context_pct: 4, cost_usd_micros: 177_000,
         project: { id: 158, name: 'QA 2365 plan' }, ticket_id: 514, branch: 'remote-m1', workers_running: opts.scene === 'workers' ? 2 : 0 } })
-    : new MockRelay({ seed: true, others, history: { entries: historyEntries(12), pageEntries: 6 }, slash: true, attach: true })
+    : new MockRelay({ seed: true, others, history: { entries: historyEntries(12), pageEntries: 6 }, slash: true, attach: true, questions: true, status: { plan_approval: { yours: 1, others: 0 } } })
   // Stopped inside a run (a cut replay, the worker scene): the fake harness is busy.
   const open = replay?.reduce<string | null>((run, e) => e.event.type === 'run_start' ? e.event.run_id : e.event.type === 'run_end' ? null : run, null)
   if (open) relay.markRunning(open)
