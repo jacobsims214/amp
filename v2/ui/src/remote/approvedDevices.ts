@@ -15,12 +15,15 @@ export interface ApprovedDevice {
   fp: string
   approved_at_ms: number
   pinned: boolean
+  /** Set when the device was revoked after this approval, in any browser (AMP #6325). */
+  revoked_at_ms: number | null
 }
 
 /**
  * The devices approved through AMP in `windowMs` before `now`, newest approval first, one row per
  * device. Keyboard approvals (`y` on the laptop) and approvals that never stood (denied, expired,
- * failed) are left out.
+ * failed) are left out. A device revoked since carries `revoked_at_ms`; the revoke stamps every
+ * standing approval it had, so one approved again afterwards reads as live.
  */
 export function approvedThroughAmp(list: DeviceRequestDetail[], windowMs: number, now: number): ApprovedDevice[] {
   const byDevice = new Map<string, ApprovedDevice>()
@@ -38,6 +41,7 @@ export function approvedThroughAmp(list: DeviceRequestDetail[], windowMs: number
       fp: r.device_fp_display,
       approved_at_ms: at,
       pinned: r.state === 'pinned',
+      revoked_at_ms: r.revoked_at_ms ?? null,
     })
   }
   return [...byDevice.values()].sort((a, b) => b.approved_at_ms - a.approved_at_ms)

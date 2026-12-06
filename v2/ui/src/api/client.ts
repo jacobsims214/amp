@@ -170,6 +170,9 @@ export interface DeviceRequestDetail extends DeviceRequest {
   decided_via: 'ui' | 'keyboard' | null
   decided_at_ms: number | null
   result_code: string | null
+  /** When the device was revoked (relay DELETE /api/sessions/devices/:id or revoke-all), from any
+   *  browser; null (or absent, from an older server) while it stands. The state stays approved/pinned (AMP #6325). */
+  revoked_at_ms?: number | null
 }
 
 /** One of the caller's harnesses as amp-api records it (GET /api/remote/harnesses, protocol 8.5.1). */

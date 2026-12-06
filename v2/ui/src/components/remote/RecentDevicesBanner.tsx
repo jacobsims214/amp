@@ -11,9 +11,10 @@
  * DELETE /api/sessions/devices/:device_id: laptops online now unpin the device straight away, an
  * offline one when it reconnects.
  *
- * The request list doesn't record revocations, so this browser remembers the devices it revoked or
- * dismissed for the session (sessionStorage): Dismiss hides a device from the banner until the
- * browser session ends; a device revoked here reads "Revoked" on the Sessions list.
+ * The list carries `revoked_at_ms` (AMP #6325), so a device revoked from any browser reads
+ * "Revoked", with no Revoke button. This browser also remembers, for the session (sessionStorage),
+ * the devices it revoked or dismissed: Dismiss hides a device from the banner until the browser
+ * session ends, and a revoke made here shows before the next read of the list.
  */
 import { useCallback, useEffect, useState } from 'react'
 import { ShieldAlert, ShieldOff, X } from 'lucide-react'
@@ -124,6 +125,8 @@ const RevokeButton = ({ d, busy, onClick }: { d: ApprovedDevice; busy: boolean; 
   </button>
 )
 
+const RevokedTag = () => <span className="text-[12px] font-semibold text-ink-2">Revoked</span>
+
 /**
  * The strip at the top of every AMP page: devices approved through AMP in the last 24 hours, each
  * with Revoke and Dismiss. Renders nothing when there are none (or all were dismissed).
@@ -146,13 +149,15 @@ export function RecentDevicesBanner({ enabled = true }: { enabled?: boolean }) {
         <ul className="m-0 p-0 list-none grid gap-2">
           {shown.map(d => {
             const o = s.outcomes[d.device_id]
-            const revoked = o?.kind === 'revoked'
+            const revoked = o?.kind === 'revoked' || d.revoked_at_ms != null
             return (
               <li key={d.device_id} data-testid="recent-device" className="grid gap-1">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 [&_.amp-btn]:min-h-[40px] sm:[&_.amp-btn]:min-h-0">
                   <DeviceLine d={d} now={s.now} />
                   <span className="flex items-center gap-1.5 ml-auto">
-                    {!revoked && <RevokeButton d={d} busy={s.busy === d.device_id} onClick={() => { void s.revoke(d) }} />}
+                    {revoked
+                      ? !o && <RevokedTag />
+                      : <RevokeButton d={d} busy={s.busy === d.device_id} onClick={() => { void s.revoke(d) }} />}
                     <button type="button" className="amp-btn amp-btn-sm amp-btn-ghost" onClick={() => s.dismiss(d.device_id)}
                       aria-label={`Dismiss ${d.name}`} title="Hide it for this browser session">
                       <X size={12} aria-hidden="true" />{revoked ? 'Close' : 'Dismiss'}
@@ -172,7 +177,7 @@ export function RecentDevicesBanner({ enabled = true }: { enabled?: boolean }) {
 
 /**
  * The Sessions page's list: every device approved through AMP in the last 7 days, with Revoke.
- * Dismissing the banner doesn't hide a device here; one revoked in this browser reads "Revoked".
+ * Dismissing the banner doesn't hide a device here; a revoked one (from any browser) reads "Revoked".
  */
 export function RecentDevicesList({ enabled = true }: { enabled?: boolean }) {
   const s = useApprovedDevices(LIST_WINDOW_MS, enabled)
@@ -187,14 +192,14 @@ export function RecentDevicesList({ enabled = true }: { enabled?: boolean }) {
       <ul className="m-0 p-0 list-none">
         {s.devices.map(d => {
           const o = s.outcomes[d.device_id]
-          const revoked = !!s.marks[d.device_id]?.revoked
+          const revoked = !!s.marks[d.device_id]?.revoked || d.revoked_at_ms != null
           return (
             <li key={d.device_id} data-testid="approved-device" className="px-3 sm:px-4 py-2.5 border-t border-line first:border-t-0 grid gap-1">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 [&_.amp-btn]:min-h-[40px] sm:[&_.amp-btn]:min-h-0">
                 <DeviceLine d={d} now={s.now} />
                 <span className="ml-auto flex items-center gap-1.5">
                   {revoked
-                    ? <span className="text-[12px] font-semibold text-ink-2">Revoked</span>
+                    ? <RevokedTag />
                     : <RevokeButton d={d} busy={s.busy === d.device_id} onClick={() => { void s.revoke(d) }} />}
                 </span>
               </div>

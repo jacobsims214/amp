@@ -15,7 +15,7 @@ const req = (over: Partial<DeviceRequestDetail> = {}): DeviceRequestDetail => ({
   session_id: 'rs_AAAAAAAAAAAAAAAAAAAAAA', project: { id: 2, name: 'AMP' },
   device_id: 'dev-pixel', device_fp_display: '7F3A 91C2 04BE D5E8', device_name: 'Chrome on Android',
   user_agent: '', created_at_ms: Date.now() - 2 * HOUR - 60_000, expires_at_ms: Date.now() - 2 * HOUR + 9 * 60_000,
-  decided_via: 'ui', decided_at_ms: Date.now() - 2 * HOUR, result_code: null, ...over,
+  decided_via: 'ui', decided_at_ms: Date.now() - 2 * HOUR, result_code: null, revoked_at_ms: null, ...over,
 })
 
 let list: DeviceRequestDetail[] = []
@@ -47,6 +47,16 @@ describe('approvedThroughAmp', () => {
       req({ request_id: 'dr_new', device_id: 'dev-ipad', device_name: 'Safari on iPad', state: 'approved', decided_at_ms: now - HOUR }),
     ], 24 * HOUR, now)
     expect(out.map(d => [d.device_id, d.pinned])).toEqual([['dev-ipad', false], ['dev-pixel', true]])
+  })
+
+  it("takes the revoke from the device's newest approval", () => {
+    const now = Date.now()
+    const out = approvedThroughAmp([
+      req({ revoked_at_ms: now - HOUR }),
+      req({ request_id: 'dr_old', device_id: 'dev-ipad', decided_at_ms: now - 5 * HOUR, revoked_at_ms: now - 4 * HOUR }),
+      req({ request_id: 'dr_again', device_id: 'dev-ipad', decided_at_ms: now - 3 * HOUR }), // approved again after the revoke
+    ], 24 * HOUR, now)
+    expect(out.map(d => [d.device_id, d.revoked_at_ms])).toEqual([['dev-pixel', now - HOUR], ['dev-ipad', null]])
   })
 })
 
@@ -90,6 +100,17 @@ describe('RecentDevicesBanner', () => {
     expect(screen.getByRole('button', { name: 'Revoke Chrome on Android' })).toBeEnabled()
   })
 
+  it('shows a device revoked in another browser as Revoked, without a Revoke button', async () => {
+    list = [req({ revoked_at_ms: Date.now() - HOUR })]
+    render(<RecentDevicesBanner />)
+    const row = await screen.findByTestId('recent-device')
+    expect(within(row).getByText('Revoked')).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: 'Revoke Chrome on Android' })).toBeNull()
+    await userEvent.click(within(row).getByRole('button', { name: 'Dismiss Chrome on Android' }))
+    expect(screen.queryByTestId('recent-devices-banner')).toBeNull()
+    expect(revoked).toEqual([])
+  })
+
   it('Dismiss hides one device for the browser session', async () => {
     list = [req(), req({ request_id: 'dr_ipad', device_id: 'dev-ipad', device_name: 'Safari on iPad' })]
     const { unmount } = render(<RecentDevicesBanner />)
@@ -114,6 +135,17 @@ describe('RecentDevicesList', () => {
     const row = await screen.findByTestId('approved-device')
     expect(await within(row).findByText('Revoked')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Revoke Chrome on Android' })).toBeNull()
+  })
+
+  it('shows a device revoked server-side as Revoked, without a Revoke button', async () => {
+    list = [req({ revoked_at_ms: Date.now() - HOUR }), req({ request_id: 'dr_ipad', device_id: 'dev-ipad', device_name: 'Safari on iPad' })]
+    render(<RecentDevicesList />)
+    const rows = await screen.findAllByTestId('approved-device')
+    const pixel = rows.find(r => r.textContent?.includes('Chrome on Android'))!
+    const ipad = rows.find(r => r.textContent?.includes('Safari on iPad'))!
+    expect(within(pixel).getByText('Revoked')).toBeInTheDocument()
+    expect(within(pixel).queryByRole('button')).toBeNull()
+    expect(within(ipad).getByRole('button', { name: 'Revoke Safari on iPad' })).toBeInTheDocument()
   })
 
   it('lists the last 7 days, with Revoke, even for devices dismissed from the banner', async () => {
