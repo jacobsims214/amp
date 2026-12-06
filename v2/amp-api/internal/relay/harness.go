@@ -672,6 +672,8 @@ func (rl *Relay) afterEvent(ctx context.Context, sess *domain.RemoteSession, liv
 				if _, err := rl.svc.PinRemoteDevice(ctx, sess, dev, pend.devicePub, pend.name); err != nil {
 					slog.Warn("recording a paired remote device failed", "session", sess.ID, "err", err)
 				}
+			} else if via, _ := env.Body["via"].(string); via == "amp" && pid != "" {
+				rl.pinAmpApproved(ctx, sess, dev, pid)
 			}
 		case "rejected", "failed", "locked":
 			if code == "" {
@@ -681,6 +683,26 @@ func (rl *Relay) afterEvent(ctx context.Context, sess *domain.RemoteSession, liv
 				Action: domain.AuditRemotePairReject, Op: "pair", DeviceID: dev, Code: code,
 			})
 		}
+	}
+}
+
+// pinAmpApproved records a device the harness pinned through AMP approval
+// (protocol 7.6, 7.8.5; AMP #6344): an accepted pair_result with via "amp",
+// whose pairing_id is the device request's id. The relay forwarded no
+// pair_request for it, so it takes the device's key and name from amp-api's
+// request, through relay_amp_approved_device: only the owner's approved or
+// pinned, unrevoked request for this harness and device. Both the harness's
+// signature (already verified) and the owner's approval are needed; the
+// relay still can't add a device on its own (7.8.1). PinRemoteDevice checks
+// fp(device_pub) == device_id again.
+func (rl *Relay) pinAmpApproved(ctx context.Context, sess *domain.RemoteSession, dev, requestID string) {
+	pub, name, err := rl.repo.AmpApprovedDevice(ctx, sess.OwnerUserID, sess.HarnessID, requestID, dev)
+	if err != nil {
+		slog.Warn("an AMP-approved remote device has no approved request", "session", sess.ID, "err", err)
+		return
+	}
+	if _, err := rl.svc.PinRemoteDevice(ctx, sess, dev, pub, name); err != nil {
+		slog.Warn("recording an AMP-approved remote device failed", "session", sess.ID, "err", err)
 	}
 }
 

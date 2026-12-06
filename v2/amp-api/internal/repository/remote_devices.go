@@ -446,6 +446,22 @@ func (r *Repo) RevokeDeviceRequests(ctx context.Context, userID int, deviceID st
 	return n, err
 }
 
+// AmpApprovedDevice returns the device_pub and device_name of userID's
+// device request requestID for harnessID and deviceID, when it is approved or
+// pinned and not revoked; ErrNotFound otherwise (AMP #6344, protocol 7.6,
+// 7.8.5). The relay calls it after a harness-signed accepted pair_result with
+// via "amp", to record the device in remote_devices. It goes through
+// relay_amp_approved_device (migration 072) because the relay's role has no
+// grant on remote_device_requests.
+func (r *Repo) AmpApprovedDevice(ctx context.Context, userID int, harnessID, requestID, deviceID string) (devicePub, name string, err error) {
+	err = r.db.QueryRow(ctx, `SELECT device_pub, device_name FROM relay_amp_approved_device($1, $2, $3, $4)`,
+		userID, harnessID, requestID, deviceID).Scan(&devicePub, &name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", fmt.Errorf("approved device request %s: %w", requestID, ErrNotFound)
+	}
+	return devicePub, name, err
+}
+
 // SweepDeviceRequests moves pending and approved requests past their expiry
 // at now to expired, and deletes rows that became final more than 7 days
 // before now (7.8.3, 8.5.4).

@@ -77,6 +77,11 @@ var relayFunctions = []string{
 	// (migration 071, #6325): the per-device revoke and revoke-all. Nothing
 	// else; still no grant on remote_device_requests.
 	"relay_revoke_device_requests(INT, TEXT)",
+	// Reads the key and name of the owner's approved or pinned, unrevoked
+	// device request for one harness and device (migration 072, #6344): how
+	// the relay records an AMP-approved device after the harness's signed
+	// pair_result. Nothing else; still no grant on remote_device_requests.
+	"relay_amp_approved_device(INT, TEXT, TEXT, TEXT)",
 }
 
 // relayNodePolicies keep the relay's role to its own api_nodes rows (#2398,

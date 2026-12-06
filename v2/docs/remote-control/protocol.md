@@ -1076,7 +1076,20 @@ harness: it stores `{harness_id, harness_pub, host, pinned_until_ms}` in Indexed
 
 When the relay accepts a `pair_result` event with `result: "accepted"` (it verifies the harness signature like
 any event), it upserts `remote_devices(user_id, harness_id, device_id, device_pub, name, pinned_until)`. It uses
-this table only for the early checks of section 5.8, never for trust decisions. It reconciles the table from
+this table only for the early checks of section 5.8, never for trust decisions. Where `device_pub` and `name` come
+from:
+
+- **Link pairing (7.1-7.5):** from the `pair_request` the relay forwarded for the same `device_id` and
+  `pairing_id`.
+- **AMP approval (7.8), `via: "amp"`:** the relay forwarded no `pair_request`. It reads them from amp-api's device
+  request whose `request_id` is the `pairing_id`, through `relay_amp_approved_device(user_id, harness_id,
+  request_id, device_id)` (8.5.4, #6344), which answers only for the session owner's request for this harness and
+  this device in state `approved` or `pinned` and not revoked. No answer: no row (logged). The harness's
+  `…/result` (8.5.3) is sent in the background and may arrive after the `pair_result`, so the relay doesn't wait
+  for `pinned`. It still can't add a device on its own: it needs both the harness-signed `pair_result` and the
+  owner's approval in amp-api (7.8.1), and it checks `fp(device_pub) == device_id` before the upsert.
+- An accepted `pair_result` matching neither (no pending link pairing with that `pairing_id`, and not `via:
+  "amp"`) writes no row. It reconciles the table from
 `status.devices` and deletes rows for devices the harness no longer lists. The relay audits `remote.pair.reject`
 for `rejected`, `failed` and `locked` results.
 
@@ -1249,7 +1262,10 @@ Then:
 The pin is the same pin as 7.7 (`via: "amp"` recorded with it, for the local device list); `pinned_until_ms`
 follows 7.7. The `pair_result` has `pairing_id` = the `request_id`, `tries_left: null`, and the additive member
 `via: "link" | "amp"` (a link pairing's `pair_result` says `"link"`; an older harness omits it). The relay treats
-it as any accepted `pair_result` (7.6: it upserts `remote_devices`). A harness that is offline when a request is
+it as any accepted `pair_result` (7.6: it upserts `remote_devices`, taking the device's key and name from the
+approved request through `relay_amp_approved_device`, since it forwarded no `pair_request` for it; until #6344 it
+wrote no row, and the relay refused every command from an AMP-approved device as `unknown_device`). A harness
+MUST send `via: "amp"` on this `pair_result`, or the relay won't learn the device. A harness that is offline when a request is
 approved handles it when it reconnects, if it is still within its 10 minutes.
 
 **The `device_added` notice (#6308).** Right after it makes a pin with `via: "amp"` whose request this harness's
@@ -2048,7 +2064,12 @@ exactly one member, signed by the harness key (#6322):
   `approved` and `pinned` rows. The revoke routes are the relay's, so it does that through
   `relay_revoke_device_requests(user_id, device_id)` (`''` = all devices): `SECURITY DEFINER`, `EXECUTE` for the
   relay's role only. It can't add a request or change a state, so the relay can still only reduce access (T-R-1);
-  the relay's role still has no grant on either table.
+  the relay's role still has no grant on either table. Migration 072 (#6344) adds
+  `relay_amp_approved_device(user_id, harness_id, request_id, device_id)`, also `SECURITY DEFINER` with `EXECUTE`
+  for the relay's role only: it returns the request's `device_pub` and `device_name` when that row is the user's,
+  for that harness and device, `approved` or `pinned`, and not revoked; nothing otherwise. It reads one row and
+  writes nothing. The relay calls it only for an accepted, harness-signed `pair_result` with `via: "amp"` (7.6).
+  amp-relay's schema version (13.1) is raised to 072.
 - `remote_sessions` gains `agent_token_id int NULL`, `mode text NOT NULL DEFAULT 'interactive'` and `label text`
   (12.6), written by the relay at register and refresh, and `proven_at timestamptz NULL` (#6305), set by the relay
   when it accepts the session's first envelope (12.6). The migration sets `proven_at = started_at` on existing rows,
