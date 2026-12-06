@@ -24,7 +24,7 @@ type RelayAuditContext struct {
 	IP         string // one address, no prefix
 	UserAgent  string // at most 512 characters
 	RequestID  string // 1-128 of [A-Za-z0-9-]
-	AuthMethod string // dex_session or oauth_mcp, with an actor only
+	AuthMethod string // dex_session, oauth_mcp or agent_token (068), with an actor only
 	SessionID  string // the Dex session id (hex), with an actor only
 }
 

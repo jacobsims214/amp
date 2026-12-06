@@ -227,12 +227,15 @@ func FromContext(ctx context.Context) (Principal, error) {
 }
 
 // tokenScopeOrFull normalizes a token's scope for a Principal: anything that
-// isn't the explicit submit scope is full, so a Dex session (no scope), a
-// pre-scope token row and a future value all behave exactly as before. Only
-// domain.TokenScopeSubmit narrows anything (AMP #3772).
+// isn't the explicit submit or agent scope is full, so a Dex session (no
+// scope), a pre-scope token row and a future value all behave exactly as
+// before. domain.TokenScopeSubmit narrows everything (AMP #3772);
+// domain.TokenScopeAgent (remote-control protocol 8.4) is the owner on MCP and
+// the harness routes and nothing on REST (AgentToken).
 func tokenScopeOrFull(scope string) string {
-	if scope == domain.TokenScopeSubmit {
-		return domain.TokenScopeSubmit
+	switch scope {
+	case domain.TokenScopeSubmit, domain.TokenScopeAgent:
+		return scope
 	}
 	return domain.TokenScopeFull
 }

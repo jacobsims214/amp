@@ -19,6 +19,15 @@ const apiTokenPrefix = "amp_"
 // IsAPIToken reports whether a bearer token is an AMP API token.
 func IsAPIToken(raw string) bool { return strings.HasPrefix(raw, apiTokenPrefix) }
 
+// agentTokenPrefix starts an agent token (remote-control protocol 8.4.1): the
+// owner's harness credential, stored in api_tokens with scope "agent" and
+// hashed like an API token. The prefix differs from apiTokenPrefix so every
+// verifier tells the two apart without a lookup.
+const agentTokenPrefix = "aat_"
+
+// IsAgentToken reports whether a bearer token is an agent token (aat_...).
+func IsAgentToken(raw string) bool { return strings.HasPrefix(raw, agentTokenPrefix) }
+
 // NewAPIToken generates a token, its hash for storage, and the prefix shown
 // to help people recognise it.
 func NewAPIToken() (token, hash, display string, err error) {

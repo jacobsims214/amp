@@ -115,6 +115,25 @@ type RemoteSession struct {
 	// ProvenAt is when the relay accepted the session's first envelope,
 	// verified with the registered harness key (#6305); nil until then.
 	ProvenAt *time.Time `json:"proven_at,omitempty"`
+	// AgentTokenID is the agent token of the latest register or refresh
+	// (protocol 8.4.3); nil when that was an OAuth token.
+	AgentTokenID *int `json:"-"`
+}
+
+// Credentials a session's latest register or refresh used (protocol 8.3,
+// GET /api/sessions `auth`).
+const (
+	RemoteAuthOAuth      = "oauth"
+	RemoteAuthAgentToken = "agent_token"
+)
+
+// Auth is RemoteAuthAgentToken when the latest register or refresh used an
+// agent token, else RemoteAuthOAuth.
+func (s *RemoteSession) Auth() string {
+	if s.AgentTokenID != nil {
+		return RemoteAuthAgentToken
+	}
+	return RemoteAuthOAuth
 }
 
 // Active reports whether the session hasn't ended.

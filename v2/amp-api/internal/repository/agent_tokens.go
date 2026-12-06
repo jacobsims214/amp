@@ -213,3 +213,16 @@ func (r *Repo) DeleteAgentToken(ctx context.Context, userID, id int) error {
 	_, err := r.db.Exec(ctx, `DELETE FROM api_tokens WHERE id = $1 AND user_id = $2 AND scope = 'agent'`, id, userID)
 	return err
 }
+
+// RelayAgentTokenPrincipal is amp-relay's only way to an agent token
+// (protocol 8.4.3): relay_agent_token_principal answers the owner and the
+// token's id for a live agent token of an active person, and notes its use
+// (at most once a minute). Anything else is ErrNotFound. The relay's role
+// can't read api_tokens, so this is the only lookup it makes.
+func (r *Repo) RelayAgentTokenPrincipal(ctx context.Context, hash string) (userID, tokenID int, err error) {
+	err = r.db.QueryRow(ctx, `SELECT user_id, token_id FROM relay_agent_token_principal($1)`, hash).Scan(&userID, &tokenID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, 0, ErrNotFound
+	}
+	return userID, tokenID, err
+}

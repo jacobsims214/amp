@@ -213,6 +213,9 @@ func (rl *Relay) sessionView(ctx context.Context, sess *domain.RemoteSession, na
 		"model": sess.Model, "ticket": ticket, "devices": devOut,
 		// #6251 (12.6), additive: the registration mode and label.
 		"mode": sessionMode(sess), "label": sess.Label,
+		// #6251 (8.3), additive: the credential of the latest register or
+		// refresh, "oauth" or "agent_token".
+		"auth": sess.Auth(),
 	}
 	if withPub {
 		v["harness_pub"] = sess.HarnessPub

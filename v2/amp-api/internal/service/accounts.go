@@ -284,6 +284,12 @@ func (s *Service) CreateScopedToken(ctx context.Context, p authz.Principal, user
 	if err := p.RequireUnscoped("mint API tokens"); err != nil {
 		return nil, err
 	}
+	// An agent token (remote-control protocol 8.4.1) can't mint credentials
+	// either: a leaked harness token must not turn into a longer-lived one
+	// that revoking it wouldn't stop.
+	if p.AgentToken() {
+		return nil, authz.Coded(403, authz.CodeTokenScopeDenied, "an agent token can't mint API tokens")
+	}
 	scope, err := domain.NormalizeTokenScope(req.Scope)
 	if err != nil {
 		return nil, authz.BadRequest("%s", err.Error())

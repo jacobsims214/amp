@@ -205,15 +205,29 @@ func (r *Repo) UserForAPIToken(ctx context.Context, hash string) (*domain.User, 
 // account this credential carries. The scope comes back with the same row read
 // that already validated the token, so there is no second lookup and nothing
 // that could disagree with api_tokens about what the token may do.
+//
+// An agent-scope row (remote-control protocol 8.4.3) is never an API token:
+// it is ErrNotFound here and only UserAndTokenForAgentToken finds it, so a
+// row can't be used under the other prefix's rules.
 func (r *Repo) UserAndTokenForAPIToken(ctx context.Context, hash string) (*domain.User, *domain.APIToken, error) {
+	return r.userAndToken(ctx, hash, false)
+}
+
+// UserAndTokenForAgentToken is UserAndTokenForAPIToken for an agent token
+// (aat_...): it finds only a row with scope 'agent'.
+func (r *Repo) UserAndTokenForAgentToken(ctx context.Context, hash string) (*domain.User, *domain.APIToken, error) {
+	return r.userAndToken(ctx, hash, true)
+}
+
+func (r *Repo) userAndToken(ctx context.Context, hash string, agent bool) (*domain.User, *domain.APIToken, error) {
 	tok := &domain.APIToken{}
 	u := &domain.User{}
 	err := r.db.QueryRow(ctx, `
 		SELECT t.id, t.user_id, t.name, t.prefix, t.scope, t.scope_team_id, t.created_by, t.created_at,
 		       t.expires_at, t.last_used_at, t.revoked_at, `+prefixed("u", userCols)+`
 		FROM api_tokens t JOIN users u ON u.id = t.user_id
-		WHERE t.token_hash = $1 AND (u.disabled_at IS NOT NULL
-		      OR (t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > NOW())))`, hash,
+		WHERE t.token_hash = $1 AND (t.scope = 'agent') = $2 AND (u.disabled_at IS NOT NULL
+		      OR (t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > NOW())))`, hash, agent,
 	).Scan(append([]any{&tok.ID, &tok.UserID, &tok.Name, &tok.Prefix, &tok.Scope, &tok.ScopeTeamID, &tok.CreatedBy,
 		&tok.CreatedAt, &tok.ExpiresAt, &tok.LastUsedAt, &tok.RevokedAt}, userDest(u)...)...)
 	if err == pgx.ErrNoRows {

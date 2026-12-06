@@ -77,13 +77,13 @@ const remoteSessionCols = `id, owner_user_id, project_id, host, os, harness_vers
 	connect_token_expires_at, model, current_ticket_id,
 	COALESCE(current_ticket_name, (SELECT t.name FROM tasks t
 		WHERE t.id = remote_sessions.current_ticket_id AND t.project_id = remote_sessions.project_id)),
-	mode, label, proven_at`
+	mode, label, proven_at, agent_token_id`
 
 func scanRemoteSession(row rowScanner, s *domain.RemoteSession) error {
 	return row.Scan(&s.ID, &s.OwnerUserID, &s.ProjectID, &s.Host, &s.OS, &s.HarnessVersion, &s.HarnessID, &s.HarnessPub,
 		&s.ProtocolVersion, &s.HolderNode, &s.State, &s.EndReason, &s.StartedAt, &s.HeartbeatAt, &s.LastActivityAt,
 		&s.ExpiresAt, &s.EndedAt, &s.ConnectTokenExpiresAt, &s.Model, &s.CurrentTicketID, &s.CurrentTicketName,
-		&s.Mode, &s.Label, &s.ProvenAt)
+		&s.Mode, &s.Label, &s.ProvenAt, &s.AgentTokenID)
 }
 
 // CreateRemoteSession inserts an active session. ID, OwnerUserID, ProjectID,
@@ -99,10 +99,10 @@ func (r *Repo) CreateRemoteSession(ctx context.Context, s domain.RemoteSession) 
 	var out domain.RemoteSession
 	err := scanRemoteSession(r.db.QueryRow(ctx, `INSERT INTO remote_sessions
 		(id, owner_user_id, project_id, host, os, harness_version, harness_id, harness_pub, protocol_version, holder_node,
-		 expires_at, mode, label)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING `+remoteSessionCols,
+		 expires_at, mode, label, agent_token_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING `+remoteSessionCols,
 		s.ID, s.OwnerUserID, s.ProjectID, s.Host, s.OS, s.HarnessVersion, s.HarnessID, s.HarnessPub, s.ProtocolVersion,
-		s.HolderNode, s.ExpiresAt, s.Mode, s.Label), &out)
+		s.HolderNode, s.ExpiresAt, s.Mode, s.Label, s.AgentTokenID), &out)
 	if err != nil {
 		return nil, fmt.Errorf("create remote session: %w", err)
 	}
@@ -188,6 +188,14 @@ func (r *Repo) CountActiveRemoteSessions(ctx context.Context, ownerUserID int) (
 	err := r.db.QueryRow(ctx, `SELECT COUNT(*) FROM remote_sessions WHERE owner_user_id = $1 AND state = 'active'`,
 		ownerUserID).Scan(&n)
 	return n, err
+}
+
+// SetRemoteSessionAgentToken records the credential of a session's latest
+// refresh (protocol 8.4.3): the agent token's id, or nil for OAuth. Revoking
+// that token then ends the session (EndAgentTokenRemoteSessions).
+func (r *Repo) SetRemoteSessionAgentToken(ctx context.Context, id string, tokenID *int) error {
+	_, err := r.db.Exec(ctx, `UPDATE remote_sessions SET agent_token_id = $2 WHERE id = $1`, id, tokenID)
+	return err
 }
 
 // SetRemoteConnectToken records the hash of a session's new connect token.

@@ -67,6 +67,11 @@ func NormalizeTokenScope(s string) (string, error) {
 	if scope == "" {
 		return TokenScopeFull, nil
 	}
+	if scope == TokenScopeAgent {
+		// Remote-control protocol 8.4.5: agent tokens are minted only on the
+		// UI channel, by POST /api/agent-tokens.
+		return "", fmt.Errorf("make agent tokens in Settings → Remote control")
+	}
 	if !slices.Contains(TokenScopes, scope) {
 		return "", fmt.Errorf("token scope must be one of %s", strings.Join(TokenScopes, ", "))
 	}

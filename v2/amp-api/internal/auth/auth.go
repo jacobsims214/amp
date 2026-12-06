@@ -171,6 +171,8 @@ const (
 	AuthOAuthMCP = "oauth_mcp"
 	// AuthAPIToken: an AMP API token (amp_...).
 	AuthAPIToken = "api_token"
+	// AuthAgentToken: an agent token (aat_..., remote-control protocol 8.4).
+	AuthAgentToken = "agent_token"
 	// AuthLocalDev: auth is disabled (no OIDC_ISSUER_URL).
 	AuthLocalDev = "local_dev"
 )
@@ -184,7 +186,8 @@ const (
 	ChannelUI = "ui"
 	// ChannelMCP: anything on the MCP listener.
 	ChannelMCP = "mcp"
-	// ChannelToken: an AMP API token (amp_...), on either listener.
+	// ChannelToken: an AMP API token (amp_...) or an agent token (aat_...),
+	// on either listener.
 	ChannelToken = "token"
 	// ChannelRESTOther: a Dex token on REST that wasn't issued to the UI
 	// (e.g. an MCP-audience token).
@@ -406,7 +409,7 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 		rawToken := strings.TrimSpace(strings.TrimPrefix(authz, prefix))
 
 		var ident *Identity
-		if IsAPIToken(rawToken) {
+		if IsAPIToken(rawToken) || IsAgentToken(rawToken) {
 			ident = v.identityFromAPIToken(w, r, rawToken)
 		} else {
 			ident = v.identityFromJWT(w, r, rawToken)
@@ -563,28 +566,48 @@ func (v *Verifier) identityFromJWT(w http.ResponseWriter, r *http.Request, rawTo
 	return ident
 }
 
-// identityFromAPIToken looks up an AMP API token. On failure it writes the
-// response and returns nil.
+// identityFromAPIToken looks up an AMP API token (amp_...) or an agent token
+// (aat_..., protocol 8.4.3). On failure it writes the response and returns nil.
+//
+// The prefix and the row's scope must agree: an aat_ token is only ever a
+// scope-agent row and an amp_ token never is, so a row can't be used under the
+// other prefix's rules. An agent token's owner must be a person (users.kind
+// human), as relay_agent_token_principal requires on the relay.
 func (v *Verifier) identityFromAPIToken(w http.ResponseWriter, r *http.Request, rawToken string) *Identity {
 	if v.repo == nil {
 		v.writeUnauthorized(w, "API tokens are not available")
 		return nil
 	}
+	agent := IsAgentToken(rawToken)
 	if v.lookupOnly {
+		if agent {
+			return v.identityFromRelayAgentToken(w, r, rawToken)
+		}
 		// The relay refuses API tokens anyway (remote control is for a
-		// person signed in with amp-harness login); refuse them here, with
-		// the relay's code, without reading api_tokens.
+		// person signed in with amp-harness login, or an agent token);
+		// refuse them here, with the relay's code, without reading
+		// api_tokens.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
-		fmt.Fprint(w, `{"error":"API tokens can't use remote control; sign in with `+"`amp-harness login`"+`","code":"token_not_allowed"}`)
+		fmt.Fprint(w, `{"error":"API tokens can't use remote control; sign in with `+"`amp-harness login`"+` or use an agent token","code":"token_not_allowed"}`)
 		return nil
 	}
-	u, tok, err := v.repo.UserAndTokenForAPIToken(r.Context(), HashAPIToken(rawToken))
+	prefix := rawToken[:min(len(rawToken), tokenPrefixLen)]
+	var (
+		u   *domain.User
+		tok *domain.APIToken
+		err error
+	)
+	if agent {
+		u, tok, err = v.repo.UserAndTokenForAgentToken(r.Context(), HashAPIToken(rawToken))
+	} else {
+		u, tok, err = v.repo.UserAndTokenForAPIToken(r.Context(), HashAPIToken(rawToken))
+	}
 	if err != nil {
 		if !errors.Is(err, repository.ErrNotFound) {
 			slog.Error("API token lookup failed", "err", err)
 		} else {
-			v.emit(r.Context(), Event{Kind: EventTokenFail, TokenPrefix: rawToken[:min(len(rawToken), tokenPrefixLen)],
+			v.emit(r.Context(), Event{Kind: EventTokenFail, TokenPrefix: prefix,
 				Reason: "invalid, expired, or revoked API token"})
 		}
 		v.writeUnauthorized(w, "invalid, expired, or revoked API token")
@@ -594,13 +617,48 @@ func (v *Verifier) identityFromAPIToken(w http.ResponseWriter, r *http.Request, 
 		// A token the Local Dev user made while auth was off (#124): that
 		// user is an admin nobody signs in as, so with auth on its tokens
 		// are refused rather than acting as it.
-		v.emit(r.Context(), Event{Kind: EventTokenFail, TokenPrefix: rawToken[:min(len(rawToken), tokenPrefixLen)],
+		v.emit(r.Context(), Event{Kind: EventTokenFail, TokenPrefix: prefix,
 			Reason: "token of the Local Dev user, made while sign-in was off"})
 		v.writeUnauthorized(w, "this token belongs to the Local Dev user, made while sign-in was off; it can't be used with sign-in on")
 		return nil
 	}
+	if agent && u.Kind != domain.UserKindHuman {
+		// Only a person's agent token acts for them (8.4.1); the mint
+		// refuses everyone else, this is the backstop.
+		v.emit(r.Context(), Event{Kind: EventTokenFail, TokenPrefix: prefix,
+			Reason: "agent token of an account that isn't a person"})
+		v.writeUnauthorized(w, "invalid, expired, or revoked API token")
+		return nil
+	}
 	return &Identity{Subject: u.Subject, Email: u.Email, Name: u.DisplayName, User: u, APIToken: true, TokenID: int64(tok.ID),
 		TokenScope: tok.Scope, TokenScopeTeamID: tok.ScopeTeamID}
+}
+
+// identityFromRelayAgentToken verifies an agent token on the lookup-only
+// verifier (amp-relay), which can't read api_tokens: only the database
+// function relay_agent_token_principal can, and it answers one row for a
+// live agent token of an active person (and notes its use). No row is
+// 401 unauthenticated (protocol 8.4.3).
+func (v *Verifier) identityFromRelayAgentToken(w http.ResponseWriter, r *http.Request, rawToken string) *Identity {
+	prefix := rawToken[:min(len(rawToken), tokenPrefixLen)]
+	userID, tokenID, err := v.repo.RelayAgentTokenPrincipal(r.Context(), HashAPIToken(rawToken))
+	if err != nil {
+		if !errors.Is(err, repository.ErrNotFound) {
+			slog.Error("agent token lookup failed", "listener", v.label, "err", err)
+		} else {
+			slog.Warn("agent token refused: invalid, expired or revoked", "listener", v.label, "prefix", prefix)
+		}
+		v.writeChallengeBody(w, "invalid_token", "unauthenticated", "invalid, expired, or revoked agent token")
+		return nil
+	}
+	u, err := v.repo.GetUserByID(r.Context(), userID)
+	if err != nil {
+		slog.Error("agent token's user lookup failed", "listener", v.label, "user_id", userID, "err", err)
+		v.writeChallengeBody(w, "invalid_token", "unauthenticated", "invalid, expired, or revoked agent token")
+		return nil
+	}
+	return &Identity{Subject: u.Subject, Email: u.Email, Name: u.DisplayName, User: u, APIToken: true,
+		TokenID: int64(tokenID), TokenScope: domain.TokenScopeAgent}
 }
 
 // channelOf decides how a request reached AMP (see the Channel constants).
@@ -632,6 +690,8 @@ func (v *Verifier) authMethodOf(ident *Identity) string {
 	switch {
 	case ident.LocalDev:
 		return AuthLocalDev
+	case ident.APIToken && ident.TokenScope == domain.TokenScopeAgent:
+		return AuthAgentToken
 	case ident.APIToken:
 		return AuthAPIToken
 	case ident.Channel == ChannelUI, v.label == "":
@@ -705,6 +765,12 @@ func (v *Verifier) writeUnauthorized(w http.ResponseWriter, reason string) {
 // selection strategy) let MCP OAuth clients discover the authorization
 // server and what to ask it for directly from the failed request.
 func (v *Verifier) writeChallenge(w http.ResponseWriter, errCode, reason string) {
+	v.writeChallengeBody(w, errCode, "", reason)
+}
+
+// writeChallengeBody is writeChallenge with a stable code in the body when
+// code isn't empty (amp-relay's error shape, protocol 8.1).
+func (v *Verifier) writeChallengeBody(w http.ResponseWriter, errCode, code, reason string) {
 	var params []string
 	if errCode != "" {
 		params = append(params, fmt.Sprintf(`error="%s"`, errCode), fmt.Sprintf(`error_description=%q`, reason))
@@ -722,6 +788,10 @@ func (v *Verifier) writeChallenge(w http.ResponseWriter, errCode, reason string)
 	w.Header().Set("WWW-Authenticate", challenge)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
+	if code != "" {
+		fmt.Fprintf(w, `{"error":%q,"code":%q}`, reason, code)
+		return
+	}
 	fmt.Fprintf(w, `{"error":%q}`, reason)
 }
 

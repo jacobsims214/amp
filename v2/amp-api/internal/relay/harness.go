@@ -42,8 +42,9 @@ func (rl *Relay) HarnessHandler() http.Handler {
 	return mux
 }
 
-// harnessPerson refuses OAuth callers that can't use remote control: agent
-// accounts and amp_ API tokens (protocol 8.1).
+// harnessPerson refuses callers that can't use remote control: agent
+// accounts and amp_ API tokens (protocol 8.1). A person's OAuth token and
+// their agent token (aat_, 8.4) are the two credentials it takes.
 func harnessPerson(r *http.Request) (authz.Principal, error) {
 	p, err := authz.FromContext(r.Context())
 	switch {
@@ -53,11 +54,21 @@ func harnessPerson(r *http.Request) (authz.Principal, error) {
 		return p, errf(404, domain.RemoteCodeNotFound, "remote control isn't available on this AMP server")
 	case p.Agent:
 		return p, errf(403, domain.RemoteCodeAgentNotAllowed, "agent accounts can't use remote control")
-	case p.ViaToken:
+	case p.ViaToken && !p.AgentToken():
 		return p, errf(403, domain.RemoteCodeTokenNotAllowed,
-			"API tokens can't use remote control; sign in with `amp-harness login`")
+			"API tokens can't use remote control; sign in with `amp-harness login` or use an agent token")
 	}
 	return p, nil
+}
+
+// agentTokenOf is the agent token a harness call came with (8.4.3), nil for
+// OAuth: what the session records as its credential.
+func agentTokenOf(p authz.Principal) *int {
+	if !p.AgentToken() || p.TokenID == 0 {
+		return nil
+	}
+	id := int(p.TokenID)
+	return &id
 }
 
 // sessionEnded is the 410 for an ended session, with its reason.
@@ -285,6 +296,14 @@ func (rl *Relay) refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	if !pol.Enabled {
 		writeErr(w, errf(403, domain.RemoteCodeDisabled, "remote control is off for this project's org"))
+		return
+	}
+	// Any valid credential of the owner renews (8.4.3): OAuth or any of
+	// their agent tokens, so a container given a new token keeps its
+	// session. The session records the one used, which is the token whose
+	// revocation ends it.
+	if err := rl.repo.SetRemoteSessionAgentToken(ctx, sess.ID, agentTokenOf(p)); err != nil {
+		writeErr(w, err)
 		return
 	}
 	tok, exp, err := rl.mintToken(ctx, sess)

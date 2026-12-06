@@ -33,6 +33,7 @@ import (
 	"github.com/simstech/amp-api/internal/relay"
 	"github.com/simstech/amp-api/internal/relayctl"
 	"github.com/simstech/amp-api/internal/relayserver"
+	"github.com/simstech/amp-api/internal/repository"
 	"github.com/simstech/amp-api/internal/service"
 )
 
@@ -98,8 +99,38 @@ func newRelayEnvIn(t *testing.T, w *rbacWorld, clock *testClock, tune func(*rela
 		"alice": w.alice, "bob": w.bob, "owner": w.owner, "outsider": w.outsider, "root": w.root, "agent": &agent,
 		"orgadmin": w.orgadmin,
 	}}
+	// Agent tokens (aat_, protocol 8.4.3) go through the real lookup-only
+	// verifier amp-relay runs, as the relay's role: relay_agent_token_principal
+	// is the only way it can resolve one (AMP #6264). Built on first use.
+	var (
+		relayRepo     *repository.Repo
+		agentOnce     sync.Once
+		agentVerifier *auth.Verifier
+	)
+	agentAuth := func(listener string) *auth.Verifier {
+		agentOnce.Do(func() {
+			idp := newTestIdP(t)
+			v, err := auth.NewVerifier(context.Background(), auth.Config{IssuerURL: testIssuer, DiscoveryURL: idp.server.URL,
+				Repo: relayRepo, LookupOnly: true})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			agentVerifier = v
+		})
+		if agentVerifier == nil {
+			return nil
+		}
+		return agentVerifier.WithAudiences(listener, "amp-mcp")
+	}
 	identify := func(listener, defChannel string, next http.Handler) http.Handler {
 		return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer aat_") {
+				if v := agentAuth(listener); v != nil {
+					v.Middleware(next).ServeHTTP(rw, r)
+					return
+				}
+			}
 			who := r.Header.Get("X-Test-As")
 			if who == "" {
 				// The live Rust harness (relay_live_test.go) sends its
@@ -124,7 +155,7 @@ func newRelayEnvIn(t *testing.T, w *rbacWorld, clock *testClock, tune func(*rela
 
 	// amp-relay connects as its own least-privilege role (#2392): every relay
 	// test proves the relay needs no more than repository.GrantRelayRole.
-	relayRepo, _ := relayRole(t, w.s.repo)
+	relayRepo, _ = relayRole(t, w.s.repo)
 	relayToken, err := relayctl.Token(context.Background(), w.s.repo)
 	if err != nil {
 		t.Fatal(err)

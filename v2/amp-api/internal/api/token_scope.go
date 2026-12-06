@@ -78,6 +78,13 @@ func (h *RestHandler) submitScopeGate(fn http.HandlerFunc) http.HandlerFunc {
 			fn(w, r)
 			return
 		}
+		if p.AgentToken() {
+			// An agent token is the harness's credential for MCP and the
+			// relay, never REST (remote-control protocol 8.4.2): refused
+			// before any handler, and audited as access.denied.
+			fail(w, authz.AgentTokenForbidden(), http.StatusForbidden)
+			return
+		}
 		if p.SubmitOnly() {
 			// Exactly one route, and only for the bound team. Anything else —
 			// another route, or the submission route naming another team — is

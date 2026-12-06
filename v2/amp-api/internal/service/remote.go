@@ -325,6 +325,18 @@ func (s *Service) requireRemotePerson(p authz.Principal) error {
 	return nil
 }
 
+// requireRemoteHarness is requireRemotePerson for the harness leg's register
+// and refresh, which also take the person's agent token (protocol 8.4.2).
+func (s *Service) requireRemoteHarness(p authz.Principal) error {
+	if p.AgentToken() && !p.Agent {
+		if !s.Remote.InstanceEnabled || !s.Remote.AuthEnabled || !p.HasUser() {
+			return authz.Coded(404, domain.RemoteCodeNotFound, "remote control isn't available on this AMP server")
+		}
+		return nil
+	}
+	return s.requireRemotePerson(p)
+}
+
 func clip(s string, n int) string {
 	s = strings.TrimSpace(s)
 	for len(s) > n {
@@ -340,7 +352,7 @@ func clip(s string, n int) string {
 // closed: if its audit entry can't be written, the session is removed again
 // and the call fails with 503 audit_unavailable.
 func (s *Service) EnableRemoteSession(ctx context.Context, p authz.Principal, reg RemoteRegistration) (*domain.RemoteSession, error) {
-	if err := s.requireRemotePerson(p); err != nil {
+	if err := s.requireRemoteHarness(p); err != nil {
 		return nil, err
 	}
 	fp, err := RemoteFingerprint(reg.HarnessPub)
@@ -382,6 +394,14 @@ func (s *Service) EnableRemoteSession(ctx context.Context, p authz.Principal, re
 		Mode:      reg.Mode,
 		Label:     clip(reg.Label, 256),
 	}
+	audit := RemoteAudit{Action: domain.AuditRemoteEnable, Op: "register"}
+	if p.AgentToken() && p.TokenID != 0 {
+		// 8.4.3 / 12.4: the session records its agent token, and
+		// remote.enable says it registered with one.
+		id := int(p.TokenID)
+		sess.AgentTokenID = &id
+		audit.Extra = map[string]any{"auth": domain.RemoteAuthAgentToken, "token_id": id}
+	}
 	if reg.Node != "" {
 		sess.HolderNode = &reg.Node
 	}
@@ -389,7 +409,7 @@ func (s *Service) EnableRemoteSession(ctx context.Context, p authz.Principal, re
 	if err != nil {
 		return nil, err
 	}
-	if err := s.recordRemoteStrict(ctx, p, created, RemoteAudit{Action: domain.AuditRemoteEnable, Op: "register"}); err != nil {
+	if err := s.recordRemoteStrict(ctx, p, created, audit); err != nil {
 		if derr := s.Repo.DeleteRemoteSession(context.WithoutCancel(ctx), created.ID); derr != nil {
 			slog.Error("removing a remote session whose audit failed", "session", created.ID, "err", derr)
 		}
