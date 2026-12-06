@@ -10,12 +10,16 @@
 #     --build-arg AMP_HARNESS_BUILD_COMMIT=$(git rev-parse --short HEAD) \
 #     -t amp-agent:local --load .
 #
+# Configuration is environment variables only: agent-container/entrypoint.sh validates them (a
+# missing one fails fast with its name, exit 64), writes config.toml and the workspace's .amp.json,
+# optionally clones GIT_REPO_URL, and execs `amp-harness serve`. Its header has the full table.
+#
 # Run (stop grace: the daemon bounds its own wind-down by AMP_HARNESS_STOP_TIMEOUT, plus ~2 s, so
 # give the container a few seconds more; the image default of 7 fits Docker's default 10 s):
 #
 #   docker run -d --name amp-agent --stop-timeout 30 -e AMP_HARNESS_STOP_TIMEOUT=25 \
-#     -e AMP_MCP_URL=https://amp.example.com/mcp -e AMP_AGENT_TOKEN=aat_... \
-#     -e OPENROUTER_API_KEY=... \
+#     -e AMP_URL=https://amp.example.com -e AMP_AGENT_TOKEN=aat_... -e AMP_PROJECT_ID=2 \
+#     -e OPENROUTER_API_KEY=... -e GIT_REPO_URL=https://github.com/org/repo.git -e GH_TOKEN=... \
 #     -v amp-agent-state:/data/state -v amp-agent-work:/workspace amp-agent:local
 #
 # Corporate / VPN CAs: drop *.pem / *.crt into v2/certs/ (gitignored) before building; they are
@@ -93,6 +97,9 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
 
 COPY --from=builder /out/amp-harness /usr/local/bin/amp-harness
+# Validates the env-only configuration, writes config.toml and execs `amp-harness serve` (#6288).
+# Its header documents every variable.
+COPY --chmod=0755 agent-container/entrypoint.sh /usr/local/bin/amp-agent-entrypoint
 
 # Config and state live under /data; state is a volume so a restart resumes the same chat and
 # remote session (remote-daemon.json). No keychain in a container: credentials go to a file.
@@ -121,7 +128,9 @@ STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD ["amp-harness", "serve", "--health"]
 
-# tini is PID 1: amp-harness as PID 1 would not reap the processes tool calls leave behind.
-# #6288 replaces this with an env-validating entrypoint script.
-ENTRYPOINT ["/usr/bin/tini", "--", "amp-harness"]
+# tini is PID 1: amp-harness as PID 1 would not reap the processes tool calls leave behind. The
+# entrypoint script execs amp-harness, so the daemon is tini's direct child and gets SIGTERM.
+# `docker run IMAGE --version` (any first argument other than `serve`) goes straight to
+# amp-harness without validation.
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/amp-agent-entrypoint"]
 CMD ["serve"]
