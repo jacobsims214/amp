@@ -143,6 +143,25 @@ export interface AgentToken {
   harnesses: { harness_id: string; harness_fp_display: string; host: string; label: string }[]
 }
 
+/**
+ * One device-approval request as GET /api/remote/device-requests lists it (protocol 8.5.2, AMP
+ * #6268): a new browser asking to control one of the caller's harnesses. Times in epoch ms.
+ * `device_fp_display` is the key the new device shows on its waiting screen.
+ */
+export interface DeviceRequest {
+  request_id: string
+  state: 'pending' | 'approved' | 'denied' | 'cancelled' | 'expired' | 'failed' | string
+  harness: { harness_id: string; host: string; label: string }
+  session_id: string | null
+  project: { id: number; name: string } | null
+  device_id: string
+  device_fp_display: string
+  device_name: string
+  user_agent: string
+  created_at_ms: number
+  expires_at_ms: number
+}
+
 /** A cancellable read's option: the signal that aborts it. */
 export interface ReadOpts { signal?: AbortSignal }
 
@@ -560,6 +579,16 @@ export const api = {
     post<{ token: AgentToken; secret: string }>('/agent-tokens', { name, expires_in_days: expiresInDays }),
   revokeAgentToken: (id: number) =>
     del<{ token_id: number; revoked: boolean; sessions_ended: number }>(`/agent-tokens/${id}`),
+
+  // Device approval (protocol 8.5.2, AMP #6268): the pending requests from new browsers to control
+  // the caller's harnesses, and the owner's decision. Approve may answer 403 reauth_required (the
+  // sign-in is too old), 410 request_expired, or 403 amp_approval_disabled (org policy).
+  listDeviceRequests: (signal?: AbortSignal) =>
+    get<{ requests: DeviceRequest[] | null }>('/remote/device-requests', signal).then(r => r.requests ?? []),
+  approveDeviceRequest: (id: string) =>
+    post<{ request_id: string; state: string }>(`/remote/device-requests/${encodeURIComponent(id)}/approve`),
+  denyDeviceRequest: (id: string) =>
+    post<{ request_id: string; state: string }>(`/remote/device-requests/${encodeURIComponent(id)}/deny`),
 
   // Audit log: global admins any; org admins pass orgId; project owners projectId.
   // `q.limit` caps the rows; `opts.signal` cancels the load.

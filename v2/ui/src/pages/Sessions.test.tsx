@@ -68,6 +68,21 @@ function setup(available = true, others: SessionSummary[] = [{ ...other }]) {
 }
 
 describe('Sessions page', () => {
+  it('puts a device waiting for approval above the live sessions (#6275)', async () => {
+    server.use(http.get('*/api/remote/device-requests', () => HttpResponse.json({ requests: [{
+      request_id: 'dr_1', state: 'pending', harness: { harness_id: 'h2', host: 'build-box', label: '' }, session_id: null, project: null,
+      device_id: 'dev1', device_fp_display: '7F3A 91C2 04BE D5E8', device_name: 'Safari on iPhone', user_agent: '',
+      created_at_ms: Date.now() - 30_000, expires_at_ms: Date.now() + 600_000,
+    }] })))
+    setup()
+    const card = await screen.findByTestId('device-request')
+    expect(card).toHaveTextContent('A new device wants to control build-box')
+    expect(within(card).getByTestId('device-key')).toHaveTextContent('7F3A 91C2 04BE D5E8')
+    const rows = await screen.findAllByTestId('session-row')
+    expect(card.compareDocumentPosition(rows[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    server.resetHandlers()
+  })
+
   it('is a top-level nav entry and lists every live session with its state', async () => {
     setup()
     const nav = screen.getByRole('complementary', { name: 'Main' })

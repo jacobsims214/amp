@@ -26,6 +26,7 @@ import type { SessionDevice, SessionSummary } from '../remote/types'
 import { ago, inTime } from '../remote/toolText'
 import { endReasonLabel, endReasonText } from '../remote/session'
 import { projectLink } from '../lib/projectLink'
+import { DeviceApprovalCards } from '../components/remote/DeviceApproval'
 
 const when = (ms: number) => new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
@@ -241,6 +242,8 @@ export function Sessions() {
       <div className="px-3 sm:px-7 py-4 sm:py-5 grid gap-4 max-w-[1100px]">
         {note && <p className="m-0 border-l-[3px] border-success bg-surface px-3 py-2 text-[13px] text-ink-2" role="status">{note}</p>}
         {error && <p className="m-0 border-l-[3px] border-danger bg-surface px-3 py-2 text-[13px] text-danger-ink" role="alert">{error}</p>}
+        {/* New devices waiting for your approval (protocol 7.8, #6275): first, since a phone is waiting on it. */}
+        <DeviceApprovalCards />
         <Panel label="Live" title={live == null ? 'Loading…' : live.length ? `${live.length} session${live.length === 1 ? '' : 's'}` : 'No live sessions'}
           right={live?.length ? <span>{online} online · {live.length - online} offline</span> : undefined}>
           {sessions == null && !error && <div className="flex justify-center py-8"><BandLoader label="Loading sessions" /></div>}

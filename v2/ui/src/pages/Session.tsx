@@ -17,6 +17,7 @@ import { endReasonText, isBusy, type HistoryState, type TranscriptItem } from '.
 import type { SessionDetail, SessionStatus } from '../remote/types'
 import { BandLoader } from '../components/brand/BandLoader'
 import { PairingPanel } from '../components/remote/PairingPanel'
+import { DeviceApprovalCards } from '../components/remote/DeviceApproval'
 import { AnswerCard, NeedsYouStrip, PlanApprovalCard } from '../components/remote/AnswerCard'
 import { needsYou } from '../remote/needsYou'
 import { ConfirmButton } from '../components/ui/ConfirmButton'
@@ -331,6 +332,8 @@ function SessionView({ sessionId }: { sessionId: string }) {
         {!ended && <SessionMenu onDisconnect={() => { disconnect().catch(() => {}) }} />}
       </>}>
       <TicketLine status={status} />
+      {/* A new device asking to control this laptop: a strip under the header (mockup 238, #6275). */}
+      {!ended && <DeviceApprovalCards harnessId={detail.harness_id} bar />}
       {ended && <Banner tone="info">{endReasonText(ended.reason, state.hello?.idle_timeout_s)} The laptop session keeps running locally.</Banner>}
       {state.versionMismatch && <Banner tone="danger">This laptop runs a newer harness; update AMP. Nothing more from it is shown.</Banner>}
       {!ended && state.online === false && <Banner tone="warn">Laptop offline. It may be asleep or off the network; this page catches up when it's back.</Banner>}
