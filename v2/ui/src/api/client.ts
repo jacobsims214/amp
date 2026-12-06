@@ -614,6 +614,14 @@ export const api = {
     post<{ request_id: string; state: string }>(`/remote/device-requests/${encodeURIComponent(id)}/approve`),
   denyDeviceRequest: (id: string) =>
     post<{ request_id: string; state: string }>(`/remote/device-requests/${encodeURIComponent(id)}/deny`),
+  // Every request of the last 7 days with how it was decided (?state=all, protocol 8.5.2): the
+  // recently-approved-devices banner and the Sessions page's list read this.
+  listRecentDeviceRequests: (signal?: AbortSignal) =>
+    get<{ requests: DeviceRequestDetail[] | null }>('/remote/device-requests?state=all', signal).then(r => r.requests ?? []),
+  // Forget one device on every harness of the caller (the relay's DELETE /api/sessions/devices/:id):
+  // live harnesses unpin it now, an offline one when it reconnects.
+  revokeRemoteDevice: (deviceId: string) =>
+    del<{ devices_revoked: number }>(`/sessions/devices/${encodeURIComponent(deviceId)}`),
   // The requesting browser's side of AMP device approval (protocol 7.8.2, 8.5.2).
   listRemoteHarnesses: () =>
     get<{ harnesses: RemoteHarness[] | null }>('/remote/harnesses').then(r => r.harnesses ?? []),

@@ -27,6 +27,7 @@ import { ago, inTime } from '../remote/toolText'
 import { endReasonLabel, endReasonText } from '../remote/session'
 import { projectLink } from '../lib/projectLink'
 import { DeviceApprovalCards } from '../components/remote/DeviceApproval'
+import { RecentDevicesList } from '../components/remote/RecentDevicesBanner'
 
 const when = (ms: number) => new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
@@ -258,6 +259,8 @@ export function Sessions() {
         </Panel>
         {/* Ended sessions never share the live list: a week of history is one folded row (#4898). */}
         {!!ended.length && <EndedSessions sessions={ended} now={now} />}
+        {/* Devices approved through AMP in the last 7 days, with Revoke (#6319). */}
+        <RecentDevicesList />
         <p className="m-0 text-[12px] text-ink-3 max-w-[720px]">
           Ended sessions stay listed for 7 days. Disconnecting ends remote control; the session keeps running on the laptop.
         </p>
