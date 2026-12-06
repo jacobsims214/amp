@@ -1777,6 +1777,12 @@ a different credential that they accept.
   runtime, any thread or any child process, so a later spawn that bypasses the filters still can't inherit it. The
   agent-container README (#6292) states that the token is set for the harness only and that tools and MCP servers
   never see it.
+  One residual remains on Linux: removing the variable does not change `/proc/<pid>/environ`, which still shows the
+  process's initial environment, so a same-user child (a bash call reading `/proc/$PPID/environ`) can still read it.
+  Redaction is the backstop: every redactor (the link's and `serve`'s log) knows the token's value, and any `aat_…`
+  shape is redacted (`redact.rs`). Passing the token in a file instead doesn't close this (the same user can read the
+  file); the fix is to make the harness non-dumpable on Linux (`prctl(PR_SET_DUMPABLE, 0)` at start), which hides
+  `/proc/<pid>/environ` from processes without `CAP_SYS_PTRACE`.
 
 #### 8.4.4 Revocation and expiry
 

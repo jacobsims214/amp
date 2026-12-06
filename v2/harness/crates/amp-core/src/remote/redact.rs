@@ -75,6 +75,8 @@ fn patterns() -> &'static [Regex] {
             r"\bAIza[0-9A-Za-z_\-]{30,}",
             r"\bamp_[A-Za-z0-9_\-]{16,}",
             r"\brct_[A-Za-z0-9_\-]{20,}",
+            // Agent tokens (8.4.3): any `aat_`, not just the harness's own (whose value is added).
+            r"\baat_[A-Za-z0-9_\-]{20,}",
             r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
         ]
         .iter()
@@ -452,6 +454,20 @@ mod tests {
         assert!(out.contains(r#""code":"amp_approval_disabled""#), "{out}");
         assert!(!out.contains("amp_approval_disabledXyz123"), "{out}");
         assert!(!out.contains("amp_AbCdEf0123456789xyz"), "{out}");
+    }
+
+    #[test]
+    fn agent_tokens_are_redacted_by_shape() {
+        let r = Redactor::new();
+        let token = format!(
+            "aat_{}",
+            "Ab3_-x".repeat(8).chars().take(43).collect::<String>()
+        );
+        assert_eq!(token.len(), 47);
+        let out = r.redact(&format!("AMP_AGENT_TOKEN={token}\0HOME=/root"));
+        assert!(!out.contains(&token), "{out}");
+        assert!(!out.contains("aat_Ab3"), "{out}");
+        assert!(out.contains("HOME=/root"), "{out}");
     }
 
     #[test]

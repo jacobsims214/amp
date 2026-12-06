@@ -182,10 +182,14 @@ async fn log_remote(mut rx: watch::Receiver<RemoteState>) {
     }
 }
 
-/// The secrets the log redacts: the environment's and the providers' keys.
+/// The secrets the log redacts: the environment's, the agent token's and the providers' keys.
 fn redactor(rt: &Arc<amp_core::agent::Runtime>) -> Redactor {
     let redactor = Redactor::new();
     redactor.add_env(std::env::vars());
+    // `main` took AMP_AGENT_TOKEN out of the environment (8.4.3), so `vars()` no longer has it.
+    if let Some(token) = amp_mcp::agent_token_env().filter(|t| !t.trim().is_empty()) {
+        redactor.add_values([token.trim()]);
+    }
     let rt = Arc::clone(rt);
     redactor.add_source(Arc::new(move || {
         amp_core::providers::secret_values(
