@@ -30,7 +30,9 @@ export function MySessionsPanel() {
   useEffect(() => {
     let live = true
     transport.listSessions()
-      .then(s => { if (live) { setSessions(s); setError(null) } })
+      // The list also carries sessions that ended in the last 7 days (for the
+      // Sessions page's "ended" section); this panel shows only live ones.
+      .then(s => { if (live) { setSessions(s.filter(x => x.state !== 'ended')); setError(null) } })
       .catch(e => { if (live) setError(e instanceof Error ? e.message : 'Failed to load sessions') })
     return () => { live = false }
   }, [transport, refresh])

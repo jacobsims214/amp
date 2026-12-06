@@ -40,12 +40,49 @@ function renderMyWork(who: Me) {
 }
 
 describe('My Work → My sessions', () => {
+  afterEach(() => server.resetHandlers())
+
   it('lists live sessions with full-page links when remote control is available', async () => {
     renderMyWork(me(true))
     const link = await screen.findByRole('link', { name: /jacobs-mbp/ }, { timeout: 4000 })
     expect(link).toHaveAttribute('href', `/sessions/${MOCK_SESSION_ID}`)
     expect(link).toHaveTextContent('online')
     expect(screen.getByText('My sessions')).toBeInTheDocument()
+  })
+
+  it('counts and lists only live sessions, not ended ones', async () => {
+    const row = (id: string, host: string, state: 'active' | 'ended') => ({
+      session_id: id, host, project: null, harness_fp_display: 'ab:cd', online: state === 'active',
+      viewers: 0, started_at_ms: Date.now() - 60_000, expires_at_ms: null, last_activity_at_ms: Date.now(),
+      protocol_version: 1, state, ...(state === 'ended' ? { end_reason: 'harness_ended', ended_at_ms: Date.now() } : {}),
+    })
+    server.use(http.get('*/api/sessions', () => HttpResponse.json({ sessions: [
+      row('s-live', 'live-host', 'active'), row('s-end1', 'ended-host-1', 'ended'), row('s-end2', 'ended-host-2', 'ended'),
+    ] })))
+    render(
+      <RemoteProvider deps={{ transport: httpTransport, crypto: unpairedCrypto, mock: false }}>
+        <MemoryRouter><MySessionsPanel /></MemoryRouter>
+      </RemoteProvider>,
+    )
+    expect(await screen.findByText('1 live')).toBeInTheDocument()
+    expect(screen.getAllByRole('link', { name: /host/ })).toHaveLength(1)
+    expect(screen.getByRole('link', { name: /live-host/ })).toHaveAttribute('href', '/sessions/s-live')
+    expect(screen.queryByText(/ended-host/)).toBeNull()
+  })
+
+  it('says "No live sessions" when every session has ended', async () => {
+    server.use(http.get('*/api/sessions', () => HttpResponse.json({ sessions: [{
+      session_id: 's-end', host: 'ended-host', project: null, harness_fp_display: 'ab:cd', online: false, viewers: 0,
+      started_at_ms: Date.now(), expires_at_ms: null, last_activity_at_ms: Date.now(), protocol_version: 1, state: 'ended',
+    }] })))
+    render(
+      <RemoteProvider deps={{ transport: httpTransport, crypto: unpairedCrypto, mock: false }}>
+        <MemoryRouter><MySessionsPanel /></MemoryRouter>
+      </RemoteProvider>,
+    )
+    expect(await screen.findByText('0 live')).toBeInTheDocument()
+    expect(screen.getByText('No live sessions')).toBeInTheDocument()
+    expect(screen.queryByText(/ended-host/)).toBeNull()
   })
 
   it('is hidden when the capability flag says unavailable, or the API has no flag', async () => {
