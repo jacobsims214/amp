@@ -1,5 +1,5 @@
 import { PageHeader } from '../components/ui/PageHeader'
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { Loader2, Plus, Trash2, Pencil, UserPlus, Users, Mail, ChevronDown, ChevronRight, X, Check, BookOpen, Inbox, ShieldCheck, ArrowUpRight } from 'lucide-react'
 import { api } from '../api/client'
@@ -442,11 +442,20 @@ function OrgMembers({ org, canManage, canGrantOwner, meId }: { org: Org; canMana
   const [role, setRole] = useState<OrgRole>('member')
   const [adding, setAdding] = useState(false)
 
+  // A load still in flight when the panel unmounts (a tab switch, or a test's
+  // teardown) must not set state afterwards: in a torn-down jsdom React's
+  // dispatchSetState throws `window is not defined` (AMP #6223).
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
   const reload = useCallback(() => {
     return api.listOrgMembers(org.id)
-      .then(setMembers)
-      .catch(e => setError(errMsg(e, 'Failed to load members')))
-      .finally(() => setLoading(false))
+      .then(ms => { if (mounted.current) setMembers(ms) })
+      .catch(e => { if (mounted.current) setError(errMsg(e, 'Failed to load members')) })
+      .finally(() => { if (mounted.current) setLoading(false) })
   }, [org.id])
 
   useEffect(() => { reload() }, [reload])
