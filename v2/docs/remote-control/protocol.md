@@ -151,6 +151,7 @@ The bytes that are signed are a fixed ASCII prefix followed by the JCS canonical
 | Token refresh proof (8.2) | `"amp-rc/1 token\n"` ‖ UTF-8(JCS(proof **without** the `sig` member)) |
 | Device request (7.8.2, #6251) | `"amp-rc/1 device-request\n"` ‖ UTF-8(JCS(request object)) |
 | Harness identity proof (8.5.1, #6251) | `"amp-rc/1 harness\n"` ‖ UTF-8(JCS(proof **without** the `sig` member)) |
+| Keyboard device decision (8.5.3, #6307) | `"amp-rc/1 device-decision\n"` ‖ UTF-8(JCS(proof **without** the `sig` member)) |
 
 The prefixes end in one LF (0x0A) byte. The signer computes ECDSA-SHA256 over the whole signing input. The
 WebCrypto, Go and Rust APIs hash internally, so pass them the signing input, not its hash. Go's `ecdsa.Verify`
@@ -1122,7 +1123,9 @@ key:** the request, the decision and the harness key a browser pins all live in 
 (`remote_harnesses`, `remote_device_requests`), which the relay's database role can neither read nor write, and
 the harness fetches them from amp-api, not from the relay. The relay only passes an unsigned hint (`event:
 device_request`, 8.2) that makes the harness look. A relay that forges, drops or replays hints can delay an
-approval, never cause one (T-R-1 still holds).
+approval, never cause one (T-R-1 still holds). **Approval has exactly two paths:** the owner in the AMP web UI
+(`Channel == ui`, 8.5.2), or the harness's own keyboard, whose decision amp-api accepts only with a proof signed by
+the harness key (8.5.3). No token alone (an agent token, or the owner's MCP OAuth token) can approve or deny.
 
 Mitigations for the wider trust:
 - Both the requesting page and the AMP UI's approval prompt show the **device's display fingerprint** (section 2)
@@ -1197,7 +1200,8 @@ pending ──approve (AMP UI, or keyboard 7.8.4)──▶ approved ──harnes
   while it knows of a request that isn't final. It never acts on the hint itself.
 - **Interactive TUI:** a `pending` request is also shown at the keyboard, with the same sanitising as 7.5 step 13:
   `Allow "Safari on iPhone" (jsims@…) to control this session? device 29CA-E6B5-00C2-66CB [y/N] (or approve in
-  AMP)`. `y` / `N` sends `POST /harness/v1/device-requests/:id/decision` (`approve` / `deny`). A `409
+  AMP)`. `y` / `N` sends `POST /harness/v1/device-requests/:id/decision` (`approve` / `deny`) with a proof
+  signed by the harness key (8.5.3); the harness signs one only for this typed answer, never for a daemon. A `409
   already_decided` means AMP answered first: the harness uses that decision and closes the prompt. A decision
   made in AMP closes the TUI prompt too.
 - **Headless daemon (12.6):** no prompt; the harness waits for the AMP decision.
@@ -1681,7 +1685,9 @@ a different credential that they accept.
 - **It acts for its owner.** The verified identity is the owner (`users.kind = 'person'`, active), with
   `APIToken: true`, `TokenScope: "agent"`, `TokenID`, `AuthMethod: "agent_token"` and `Channel: "token"`. It is
   never `Channel == ui`, so nothing that needs a person in the web UI (approvals, the browser leg, minting tokens,
-  approving devices) can be done with it.
+  approving or denying devices in the AMP UI, 8.5.2) can be done with it. It does reach `/harness/v1/` (8.4.2), but
+  there it can't decide a device request either: the keyboard's decision route (8.5.3) also requires a proof signed
+  by the harness key, which the token doesn't carry. Holding an agent token alone never approves or denies a device.
 - **Who can make one:** a person, in the web UI (`Channel == ui`), for themselves. Not an agent account, not with
   an API token or another agent token (`RequireUnscoped` refuses a scoped principal), not with auth off.
 - Lifetime: `expires_in_days` 0..365, default 90; 0 is "never" (the UI warns). At most 20 live (unrevoked,
@@ -1692,7 +1698,7 @@ a different credential that they accept.
 | Surface | Agent token | Notes |
 |---|---|---|
 | amp-api MCP `/mcp` | **yes**, as the owner | The harness's manager and workers call AMP tools. The owner's authority, except what needs `Channel == ui` |
-| amp-api `/harness/v1/...` (8.5.3) | **yes** | Harness identity and device requests |
+| amp-api `/harness/v1/...` (8.5.3) | **yes** | Harness identity and device requests; a `…/decision` also needs the harness key's proof (8.5.3) |
 | amp-relay `POST /relay/v1/sessions` and `POST …/token` | **yes** | Exactly where an OAuth access token is taken today; every other harness call uses the session's `rct_` connect token |
 | amp-api REST `/api/...` | **no**: `403 token.scope_denied` | The harness doesn't use REST. A harness feature that needs a REST route adds it to this table explicitly |
 | amp-relay browser leg `/api/sessions/...` | **no**: `403 not_ui_channel` | As for every token |
@@ -1899,9 +1905,29 @@ same verifier. With auth disabled the routes don't exist (`404`), as for the rel
 - The requests for this harness that aren't final, plus `denied` ones from the last 10 minutes (so the harness can
   send the `rejected` result), oldest first, at most 20. The harness runs 7.8.5 on each.
 
-`POST /harness/v1/device-requests/:request_id/decision`: `{"decision": "approve" | "deny"}`, the keyboard's answer
-(7.8.4). `200 {"state"}`; `409 already_decided {"state"}`; `410 request_expired`. Audited like the UI's, with
-`via: keyboard`.
+`POST /harness/v1/device-requests/:request_id/decision` (≤ 8 KiB): the keyboard's answer (7.8.4), exactly one
+member (#6307):
+
+```json
+{"proof": {"v": 1, "alg": "ES256", "request_id": "…", "harness_id": "<fp>", "decision": "approve",
+           "ts": 1792948799500, "nonce": "<22 chars>", "sig": "<86 chars>"}}
+```
+
+- `decision` is `"approve"` or `"deny"`. `sig` is the harness key's signature over `"amp-rc/1 device-decision\n"` ‖
+  JCS(proof without `sig`) (3.2). The bearer credential above only says whose request it is; the proof says the
+  harness itself decided, so the route can't be driven by a credential alone (8.4.1). The harness signs a proof
+  only for an answer typed at its keyboard, after steps 1-7 of 7.8.5 passed on the `pending` request.
+- Checks, in order: profile and exactly these 8 members → `400 malformed`; `v`, `alg` → `400
+  unsupported_version`/`unsupported_alg`; `request_id` is the path's → `400 malformed`; the request exists and is
+  the caller's → `404 not_found`; `harness_id` is the request's `harness_id` → `400 wrong_harness`; the signature,
+  verified with `remote_harnesses.harness_pub` of that harness (8.5.4) → `403 bad_signature`; `ts` ±60 s → `400
+  stale_ts` (with `now_ms`); the nonce unused for this harness in 120 s (the same per-harness nonce cache as 8.5.1)
+  → `400 replayed_nonce`. Only then the state: `409 already_decided {"state"}` if it isn't `pending`, `410
+  request_expired` if it has expired.
+- `200 {"state"}`. Audited like the UI's, with `via: keyboard`: approve fail closed (`503 audit_unavailable`), deny
+  best effort; both send the hint (7.8.3).
+- A caller without the harness key (a leaked agent token or MCP OAuth token) gets `403 bad_signature` and can
+  neither approve nor deny, so it can't deny every request either. A headless daemon (12.6) never calls this route.
 
 `POST /harness/v1/device-requests/:request_id/result`:
 `{"result": "pinned" | "failed", "code": string|null, "pinned_until_ms": integer|null}`. Moves `approved` to
@@ -2762,6 +2788,7 @@ only, deterministic). The `README.md` there shows how to load them from Rust, Go
 | `events.json` | Valid hello, deltas, tool_start, message_end, ack, refused and pair_result, plus duplicate, bad signature, fake harness, wrong session, unknown op and unsupported version |
 | `pairing.json` | Link, `pairing_id`, `k_mac`, `k_sas`, MAC, signature and SAS code, plus the pairing rejection cases |
 | `token.json` | Token refresh proofs (8.2): valid (incl. high-S), and every refusal of the relay's proof check |
+| `device_decision.json` | #6307, to be generated with amp-api's 8.5.3: keyboard device-decision proofs, valid `approve` and `deny` (incl. high-S), and every refusal of 8.5.3's proof check (malformed, `request_id` not the path's, `wrong_harness`, signed by another harness's key, `stale_ts`, `replayed_nonce`) |
 
 Each vector's `receiver` holds the state the check needs (`now_ms`, pins, `last_seq`, seen nonces). Signing is
 tested as a round trip, because production ECDSA is randomized. Verification, canonical bytes, fingerprints and
