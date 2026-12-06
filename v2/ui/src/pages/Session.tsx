@@ -28,6 +28,10 @@ import { groupRows, useNow, type Row } from '../remote/transcriptView'
 
 const SESSION_ID = /^rs_[A-Za-z0-9_-]{22}$/
 
+/** Where the visible part of the page is while a soft keyboard covers the rest: its height and how
+ *  far the browser has panned it down. `null` when no keyboard is up. */
+type KeyboardBox = { height: number; top: number } | null
+
 /**
  * Whether a soft keyboard is covering the screen, read the only way a browser reports it:
  * `visualViewport` shrinks while `window.innerHeight` (the layout viewport) does not. A `window`
@@ -35,9 +39,14 @@ const SESSION_ID = /^rs_[A-Za-z0-9_-]{22}$/
  *
  * The layout viewport's width rules it out above 1024px: a desktop has no soft keyboard, so a
  * shrunken visual viewport there can only be a pinch-zoom, which should not cost the status line.
+ *
+ * It also returns the visible box (#6263, keyboard-aware composer): iOS Safari and Chrome's
+ * default `resizes-visual` mode leave the layout viewport — and so `100dvh` — full height under the
+ * keyboard, which would put the composer behind it. The frame sizes itself to this box instead, so
+ * the dock rides on top of the keyboard and the transcript is what gives up the room.
  */
-function useKeyboardOpen() {
-  const [open, setOpen] = useState(false)
+function useKeyboardOpen(): KeyboardBox {
+  const [box, setBox] = useState<KeyboardBox>(null)
   useEffect(() => {
     const vv = window.visualViewport
     if (!vv) return
@@ -45,13 +54,17 @@ function useKeyboardOpen() {
       const layout = window.innerHeight
       // A soft keyboard takes roughly a third of the screen or more; a URL bar or a pinch-zoom by a
       // few percent never crosses this. With no `visualViewport` at all (older browsers), never.
-      setOpen(window.innerWidth <= 1024 && layout > 0 && vv.height < layout * 0.7)
+      const open = window.innerWidth <= 1024 && layout > 0 && vv.height < layout * 0.7
+      const next = open ? { height: Math.round(vv.height), top: Math.max(0, Math.round(vv.offsetTop)) } : null
+      setBox(b => b === next || (b && next && b.height === next.height && b.top === next.top) ? b : next)
     }
     read()
     vv.addEventListener('resize', read)
-    return () => vv.removeEventListener('resize', read)
+    // The browser pans the visual viewport to keep the caret in view; the frame follows it.
+    vv.addEventListener('scroll', read)
+    return () => { vv.removeEventListener('resize', read); vv.removeEventListener('scroll', read) }
   }, [])
-  return open
+  return box
 }
 
 /** The header's ⋯ menu: on a phone it is where Disconnect lives, so the header stays one row
@@ -75,7 +88,7 @@ function SessionMenu({ onDisconnect }: { onDisconnect: () => void }) {
     <div ref={wrap} className="relative shrink-0 sm:hidden">
       <button type="button" onClick={() => setOpen(o => !o)} aria-haspopup="menu" aria-expanded={open}
         aria-label="Session menu" title="More" data-testid="session-menu"
-        className="inline-flex items-center justify-center w-8 h-[30px] border border-line-str bg-surface text-ink-2 hover:bg-surface-3 hover:text-ink focus-visible:outline-2 focus-visible:outline-accent">
+        className="inline-flex items-center justify-center w-9 h-8 border border-line-str bg-surface text-ink-2 hover:bg-surface-3 hover:text-ink focus-visible:outline-2 focus-visible:outline-accent">
         <MoreHorizontal size={15} aria-hidden="true" />
       </button>
       {open && (
@@ -84,14 +97,14 @@ function SessionMenu({ onDisconnect }: { onDisconnect: () => void }) {
           style={{ borderRadius: 3, boxShadow: '0 8px 24px color-mix(in srgb, var(--ink) 16%, transparent)' }}>
           {!confirming ? (
             <button role="menuitem" type="button" onClick={() => setConfirming(true)}
-              className="flex items-center gap-2 w-full text-left px-2.5 py-2 text-[12.5px] text-danger-ink hover:bg-surface-3">
+              className="flex items-center gap-2 w-full min-h-11 text-left px-2.5 py-2 text-[12.5px] text-danger-ink hover:bg-surface-3">
               <Unplug size={13} aria-hidden="true" />Disconnect
             </button>
           ) : (
             <div className="flex gap-1.5 p-1">
-              <button type="button" className="amp-btn amp-btn-sm amp-btn-accent flex-1"
+              <button type="button" className="amp-btn amp-btn-sm amp-btn-accent flex-1 min-h-11"
                 onClick={() => { close(); onDisconnect() }}>Disconnect now</button>
-              <button type="button" className="amp-btn amp-btn-sm amp-btn-ghost" onClick={() => setConfirming(false)}>Cancel</button>
+              <button type="button" className="amp-btn amp-btn-sm amp-btn-ghost min-h-11" onClick={() => setConfirming(false)}>Cancel</button>
             </div>
           )}
         </div>
@@ -107,15 +120,23 @@ function SessionMenu({ onDisconnect }: { onDisconnect: () => void }) {
  * `sm:contents` hands the row's children back to the header's own flex line, so the desktop header
  * keeps its exact markup and wrapping.
  */
-function Frame({ title, children, right, sub, ticket }: {
+function Frame({ title, children, right, sub, ticket, keyboard = null }: {
   title: React.ReactNode; children: React.ReactNode; right?: React.ReactNode; sub?: React.ReactNode; ticket?: React.ReactNode
+  /** The visible box while a phone keyboard is up: the frame takes exactly it (see useKeyboardOpen). */
+  keyboard?: KeyboardBox
 }) {
+  // `data-remote-session` scopes index.css's no-pull-to-refresh rule to this page.
+  const box = keyboard ? { height: keyboard.height, transform: keyboard.top ? `translateY(${keyboard.top}px)` : undefined } : undefined
   return (
-    <div className="flex flex-col h-dvh bg-bg">
-      <header className="bg-surface border-b border-line px-3 sm:px-5 py-1.5 sm:py-2 flex items-center gap-x-3 gap-y-1 flex-wrap">
+    <div className="flex flex-col h-dvh bg-bg" style={box} data-remote-session="">
+      {/* An installed app (standalone, viewport-fit=cover) draws under the status bar and, in
+          landscape, beside the notch: the header pads by the safe-area insets (0 in a browser tab),
+          the approved mockup's PWA rule. Only this page does, which is why the status bar style
+          stays `default` (KB how-to/ui-pwa-manifest-and-installability-check.md). */}
+      <header className="shrink-0 bg-surface border-b border-line px-safe-3 sm:px-safe-5 pt-[calc(0.375rem+env(safe-area-inset-top))] pb-1.5 sm:pt-[calc(0.5rem+env(safe-area-inset-top))] sm:pb-2 flex items-center gap-x-3 gap-y-1 flex-wrap">
         <div className="flex items-center gap-x-2 gap-y-1 min-w-0 w-full sm:contents">
           {/* Full page loads: this page has its own strict CSP, the rest of the app doesn't. */}
-          <a href="/sessions" className="amp-btn amp-btn-ghost amp-btn-sm shrink-0" aria-label="All sessions"><ArrowLeft size={14} /><span className="hidden sm:inline">Sessions</span></a>
+          <a href="/sessions" className="amp-btn amp-btn-ghost amp-btn-sm shrink-0 min-h-8 min-w-9" aria-label="All sessions"><ArrowLeft size={14} /><span className="hidden sm:inline">Sessions</span></a>
           <div className="min-w-0 flex-1 flex items-baseline gap-x-2.5 gap-y-0 flex-nowrap sm:flex-none sm:flex-wrap">
             {/* The host never shrinks; the facts after it give up their room instead (the mockup's
                 priority order): a phone shows the whole laptop name and lets the detail truncate.
@@ -135,7 +156,7 @@ function Frame({ title, children, right, sub, ticket }: {
 function Message({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <Frame title="Remote session">
-      <div className="p-5 sm:p-8 max-w-[560px]">
+      <div className="py-5 px-[calc(1.25rem+env(safe-area-inset-left))] sm:p-8 max-w-[560px]">
         <span className="amp-label">Remote control</span>
         <h2 className="amp-heading m-0 mt-2 text-[20px] text-ink">{title}</h2>
         <div className="text-[13.5px] text-ink-2 mt-2 leading-relaxed grid gap-2">{children}</div>
@@ -283,7 +304,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
   const hasTicket = status?.ticket_id != null && !!(status.ticket_name || status.ticket_state)
 
   return (
-    <Frame title={host} sub={<HeaderFacts status={status} os={state.hello?.harness.os ?? detail.os} />}
+    <Frame title={host} keyboard={keyboard} sub={<HeaderFacts status={status} os={state.hello?.harness.os ?? detail.os} />}
       ticket={hasTicket && !keyboard ? <TicketChip status={status} /> : undefined}
       right={<>
         <AmpConnectionBadge status={status} />
@@ -303,7 +324,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
       {/* The one region that grows and shrinks: every dock row below is `shrink-0`, so the chat takes
           whatever the dock leaves (audit #3026 F2: the transcript was the row that lost every fight). */}
       <div ref={scroller} className="flex-1 min-h-0 overflow-y-auto overscroll-contain" aria-label="Transcript" aria-live="polite" data-testid="transcript">
-        <div className="max-w-[860px] mx-auto px-3 sm:px-5 py-4 grid grid-cols-[minmax(0,1fr)] gap-3.5">
+        <div className="max-w-[860px] mx-auto px-safe-3 sm:px-safe-5 py-4 grid grid-cols-[minmax(0,1fr)] gap-3.5">
           {historyOn && <HistoryTop history={history} host={host} loading={waitingForHistory} canAsk={online && canSign}
             onOlder={() => older.current()} onRetry={retryHistory} />}
           {state.items.length === 0 && visibleOutgoing.length === 0 && !waitingForHistory && !history.error && (
@@ -344,7 +365,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
           composer: the status line is hidden then, and padding on a hidden row is no padding at all
           (audit F6 — the inset used to live only on the status line). */}
       <Composer disabled={composerDisabled} disabledReason={disabledReason} busy={busy} queued={state.queue.length}
-        online={online && canSign} onSend={sendPrompt} onStop={stop} safeArea={keyboard} />
+        online={online && canSign} onSend={sendPrompt} onStop={stop} safeArea={keyboard !== null} />
       {!keyboard && (
         <div className="pb-[env(safe-area-inset-bottom)] bg-surface-2">
           <StatusLine status={status} totals={state.totals} startedAt={state.hello?.started_at_ms ?? detail.started_at_ms} workers={state.workers} now={now} />
@@ -460,7 +481,7 @@ function LinkEntry({ detail, onAccepted }: { detail: SessionDetail; onAccepted: 
       <p className="m-0">On the laptop, run <code className="font-mono">/remote</code> in the harness. Then paste the link it prints here — in an installed app the link can't open by itself.</p>
       <form className="grid gap-1.5" onSubmit={e => { e.preventDefault(); take(text) }}>
         <label htmlFor={inputId} className="amp-label">Pairing link</label>
-        <input id={inputId} className="amp-input amp-num !text-[12.5px]" value={text} onChange={e => setText(e.target.value)}
+        <input id={inputId} className="amp-input amp-num !text-[16px] sm:!text-[12.5px]" value={text} onChange={e => setText(e.target.value)}
           placeholder="https://…/sessions/rs_…#p=…&h=…" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} inputMode="url" />
         {problem && <p role="alert" className="m-0 text-[12.5px] text-danger-ink leading-snug">{problem}</p>}
         {elsewhere && <p className="m-0 text-[12.5px] text-ink-2 leading-snug">That link is for another session. <a className="underline" href={elsewhere.href}>Open that session</a> to pair it.</p>}

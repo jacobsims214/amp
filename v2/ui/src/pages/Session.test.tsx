@@ -430,12 +430,22 @@ describe('Session page', () => {
       // F6: the safe-area inset moves from the (now hidden) status line onto the composer dock, or
       // it slides under the home indicator.
       expect(screen.getByTestId('composer')).toHaveClass('pb-[calc(0.625rem+env(safe-area-inset-bottom))]')
+      // #6263: the frame takes the visible box, so the composer rides on the keyboard rather than
+      // sitting behind it (100dvh doesn't shrink for a keyboard on iOS or in Chrome's default mode).
+      const frame = document.querySelector<HTMLElement>('[data-remote-session]')!
+      expect(frame.style.height).toBe('464px')
+      expect(frame.style.transform).toBe('')
+      // The browser pans the visual viewport to keep the caret in view: the frame follows it.
+      act(() => { viewport.offsetTop = 120; viewport.resize(464) })
+      await waitFor(() => expect(frame.style.transform).toBe('translateY(120px)'))
+      act(() => { viewport.offsetTop = 0 })
 
       // The keyboard goes away and everything comes back.
       act(() => viewport.resize(844))
       await waitFor(() => expect(screen.getByTestId('status-line')).toBeInTheDocument())
       expect(screen.getByTestId('ticket-chip')).toBeInTheDocument()
       expect(screen.getByTestId('composer')).not.toHaveClass('pb-[calc(0.625rem+env(safe-area-inset-bottom))]')
+      expect(frame.style.height).toBe('')
     } finally {
       delete (window as { visualViewport?: unknown }).visualViewport
     }

@@ -183,6 +183,25 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 #root { width: 100%; min-height: 100vh; }
+
+/* The remote session view (#6263, approved mockup #6246): the page itself never scrolls (the
+   transcript does), so a drag that reaches the document must not start the browser's
+   pull-to-refresh or rubber-band the header away. Scoped to that page with :has() so the rest of
+   the app keeps its normal overscroll. */
+html:has([data-remote-session]),
+html:has([data-remote-session]) body { overscroll-behavior: none; }
+
+/* Side padding that clears a notch or rounded corner in landscape / an installed app: the usual
+   12px (phone) or 20px (sm up) plus the safe-area inset (0 everywhere else). Needs
+   viewport-fit=cover, which index.html sets. Utilities, so `sm:` variants and ordering work. */
+@utility px-safe-3 {
+  padding-left: calc(0.75rem + env(safe-area-inset-left, 0px));
+  padding-right: calc(0.75rem + env(safe-area-inset-right, 0px));
+}
+@utility px-safe-5 {
+  padding-left: calc(1.25rem + env(safe-area-inset-left, 0px));
+  padding-right: calc(1.25rem + env(safe-area-inset-right, 0px));
+}
 ::selection { background: color-mix(in srgb, var(--link) 22%, transparent); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 

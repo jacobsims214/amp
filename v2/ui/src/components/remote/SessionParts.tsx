@@ -52,7 +52,7 @@ function UserMessage({ item, myDeviceId }: { item: Extract<TranscriptItem, { kin
           <span className="amp-label !text-[9.5px]">Remote</span>{item.device_name ?? 'a paired device'}{mine ? ' (this device)' : ''}
         </span>
       )}
-      <div className="max-w-[min(85%,680px)] bg-ink text-on-ink px-3 py-2 text-[14px] leading-6 whitespace-pre-wrap break-words">{item.text}</div>
+      <div className="max-w-[min(85%,680px)] bg-ink text-bg px-3 py-2 text-[14px] leading-6 whitespace-pre-wrap break-words">{item.text}</div>
       {!remote && <span className="text-[10.5px] text-ink-3 mt-1">typed on the laptop</span>}
     </div>
   )
@@ -282,7 +282,7 @@ export function QueueStrip({ queue, myDeviceId, online, onClear }: {
   const [armed, setArmed] = useState(false)
   if (!queue.length) return null
   return (
-    <div className="shrink-0 border-t border-line bg-surface-2 px-3 sm:px-5 py-2 grid gap-1.5" aria-label="Queued messages">
+    <div className="shrink-0 border-t border-line bg-surface-2 px-safe-3 sm:px-safe-5 py-2 grid gap-1.5" aria-label="Queued messages">
       <div className="flex items-center gap-2 flex-wrap">
         <span className="amp-label">Queued ({queue.length})</span>
         <span className="text-[11.5px] text-ink-3">Runs when the agent finishes.</span>
@@ -409,7 +409,7 @@ function RosterSheet({ id, workers, now, counts, onClose }: {
             {counts.map(c => `${c.n} ${WORKER_STATE_WORD[c.state]}`).join(' · ')}
           </span>
           <button ref={close} type="button" onClick={onClose} aria-label="Close roster"
-            className="ml-auto shrink-0 inline-flex items-center justify-center w-8 h-8 border border-transparent text-ink-2 hover:bg-surface-3 hover:text-ink">
+            className="ml-auto shrink-0 inline-flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 border border-transparent text-ink-2 hover:bg-surface-3 hover:text-ink">
             <X size={15} aria-hidden="true" />
           </button>
         </div>
@@ -454,7 +454,7 @@ export function WorkerChips({ workers, now }: { workers: WorkerInfo[]; now: numb
     <div className="shrink-0 border-t border-line bg-surface" aria-label="Workers">
       <button type="button" onClick={() => setOpen(true)} aria-expanded={open} aria-controls={sheetId}
         data-testid="roster-summary" data-worst={worst}
-        className={`flex items-center gap-2 w-full min-w-0 px-3 sm:px-5 py-2 text-left hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent ${WORKER_STATE_INK[worst] ?? 'text-ink-2'}`}>
+        className={`flex items-center gap-2 w-full min-w-0 px-safe-3 sm:px-safe-5 py-2 text-left hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent ${WORKER_STATE_INK[worst] ?? 'text-ink-2'}`}>
         {/* The worst state present colours the line: a blocked or failed worker is never hidden
             behind a running one. Each count then keeps its own state's ink, as the mockup's do, so
             `3 running · 1 blocked` shows both at a glance while the line as a whole is alarm-red. */}
@@ -472,7 +472,7 @@ export function WorkerChips({ workers, now }: { workers: WorkerInfo[]; now: numb
         </span>
       </button>
       {live.length > 0 && (
-        <div className="grid gap-1 px-3 sm:px-5 pb-2">
+        <div className="grid gap-1 px-safe-3 sm:px-safe-5 pb-2">
           {live.map(w => <WorkerRow key={w.task_id} w={w} now={now} />)}
         </div>
       )}
@@ -495,7 +495,7 @@ export function WorkingLine({ busy, runStartedAt, retry, compaction = null, now 
     ? `Retrying (${retry.attempt}/${retry.max_retries}) in ${left}s…`
     : `Working…${runStartedAt ? ` ${runningElapsed(now - runStartedAt) || ''}` : ''}`
   return (
-    <div className="shrink-0 flex items-center gap-2 px-3 sm:px-5 py-1.5 border-t border-line bg-surface text-[12.5px] min-w-0" role="status" data-testid="working" data-compaction={compaction ? 'true' : undefined}>
+    <div className="shrink-0 flex items-center gap-2 px-safe-3 sm:px-safe-5 py-1.5 border-t border-line bg-surface text-[12.5px] min-w-0" role="status" data-testid="working" data-compaction={compaction ? 'true' : undefined}>
       <Loader2 size={13} className={`shrink-0 animate-spin ${retry ? 'text-warning-ink' : 'text-st-prog'}`} aria-hidden="true" />
       <span className={retry ? 'text-warning-ink' : 'text-ink-2'}>{text.trim()}</span>
       {retry && !compaction && <span className="truncate min-w-0 text-ink-3">{clean(retry.error)}</span>}
@@ -533,7 +533,7 @@ export function StatusLine({ status, totals, startedAt, workers, now }: {
   const plan = planApprovalText(s?.plan_approval)
   const counts: [keyof NonNullable<SessionStatus['board']>, 'prog' | 'ready' | 'sched'][] = [['in_progress', 'prog'], ['ready', 'ready'], ['scheduled', 'sched']]
   return (
-    <div className="shrink-0 border-t border-line bg-surface-2 px-3 sm:px-5 py-1.5 grid gap-1" data-testid="status-line">
+    <div className="shrink-0 border-t border-line bg-surface-2 px-safe-3 sm:px-safe-5 py-1.5 grid gap-1" data-testid="status-line">
       <dl className="m-0 flex flex-wrap gap-x-4 gap-y-0.5 text-[11.5px]" aria-label="Session status">
         {parts.map(([k, v, title]) => (
           <div key={k} className="flex items-baseline gap-1.5 min-w-0" title={title}>
@@ -599,7 +599,7 @@ export function TicketLine({ status }: { status: SessionStatus | null }) {
   const st = displayStateOf(s.ticket_state)
   const es = epicStory(s.epic, s.story)
   return (
-    <div className="hidden sm:flex bg-surface border-b border-line px-3 sm:px-5 py-1.5 items-center gap-2 min-w-0 text-[12.5px]" data-testid="ticket-line">
+    <div className="hidden sm:flex bg-surface border-b border-line px-safe-3 sm:px-safe-5 py-1.5 items-center gap-2 min-w-0 text-[12.5px]" data-testid="ticket-line">
       {st && <StateTag state={st} />}
       <span className="amp-num font-semibold text-ink shrink-0">#{s.ticket_id}</span>
       {s.ticket_name && <span className="truncate min-w-0 text-ink">{clean(s.ticket_name)}</span>}
@@ -693,7 +693,7 @@ export function Composer({ disabled, disabledReason, busy, queued = 0, online, o
   return (
     // `shrink-0`: the transcript is the dock's only flexible row (audit F2), so a tall dock never
     // squeezes the chat and the chat never squeezes the rows you type and steer with.
-    <div className={`shrink-0 border-t border-line bg-surface px-3 sm:px-5 pt-2 pb-2.5 grid gap-1.5${safeArea ? ' pb-[calc(0.625rem+env(safe-area-inset-bottom))]' : ''}`} data-testid="composer">
+    <div className={`shrink-0 border-t border-line bg-surface px-safe-3 sm:px-safe-5 pt-2 pb-2.5 grid gap-1.5${safeArea ? ' pb-[calc(0.625rem+env(safe-area-inset-bottom))]' : ''}`} data-testid="composer">
       {reason && <p className="m-0 px-0.5 text-[11px] text-ink-3" data-testid="composer-reason">{reason}</p>}
       <form className="flex gap-2 items-end" onSubmit={e => { e.preventDefault(); submit() }}>
         <label htmlFor="remote-message" className="sr-only">Message</label>
@@ -707,7 +707,7 @@ export function Composer({ disabled, disabledReason, busy, queued = 0, online, o
           placeholder={disabled ? '' : 'Message the agent…'}
           onChange={e => setText(e.target.value)}
           onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit() } }}
-          className="amp-input flex-1 min-w-0 resize-none field-sizing-content min-h-[42px] max-h-48 text-[14px] leading-6 py-2" />
+          className="amp-input flex-1 min-w-0 resize-none field-sizing-content min-h-[42px] max-h-48 !text-[16px] sm:!text-[14px] leading-6 py-2" />
         <button type="submit" className="amp-btn amp-btn-primary h-[42px] shrink-0" disabled={disabled}>{busy ? 'Queue' : 'Send'}</button>
         {/* Stop rides in the row, not as a full-width bar under it (audit F3: it was the biggest
             target on the screen, a mis-tap away from Send). Still cheap: enabled whenever the laptop
@@ -727,7 +727,7 @@ export function Composer({ disabled, disabledReason, busy, queued = 0, online, o
 export function Banner({ tone, children }: { tone: 'danger' | 'warn' | 'info'; children: React.ReactNode }) {
   const cls = tone === 'danger' ? 'border-danger text-danger-ink' : tone === 'warn' ? 'border-warning text-warning-ink' : 'border-line-str text-ink-2'
   return (
-    <div className={`flex items-start gap-2 border-l-[3px] bg-surface px-3 py-2 text-[13px] ${cls}`} role="status">
+    <div className={`flex items-start gap-2 shrink-0 border-l-[3px] bg-surface px-safe-3 py-2 text-[13px] ${cls}`} role="status">
       <TriangleAlert size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
       <div className="min-w-0">{children}</div>
     </div>

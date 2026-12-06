@@ -1,8 +1,9 @@
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { AmpConnectionBadge, Composer, WorkerChips } from './SessionParts'
+import { AmpConnectionBadge, Composer, TranscriptRow, WorkerChips } from './SessionParts'
 import type { AmpConnection, SessionStatus, WorkerInfo, WorkerState } from '../../remote/types'
+import type { TranscriptItem } from '../../remote/session'
 
 const NOW = 1_000_000_000_000
 
@@ -256,5 +257,21 @@ describe('AmpConnectionBadge: the phone dot still says what it means (#4960)', (
   it('renders nothing, and announces nothing, when the harness sends no connection', () => {
     const { container } = badge(null)
     expect(container).toBeEmptyDOMElement()
+  })
+})
+
+describe('Mobile layout and colour (#6263)', () => {
+  it('a user bubble is drawn in --bg on --ink, so it inverts with the theme (dark mode was white on white)', () => {
+    const item: TranscriptItem = { kind: 'user', key: 'u1', prompt_id: 'p1', text: 'hello', origin: 'local', device_id: null, device_name: null, at: 0 }
+    render(<TranscriptRow item={item} now={NOW} />)
+    const bubble = screen.getByText('hello')
+    expect(bubble).toHaveClass('bg-ink', 'text-bg')
+    expect(bubble).not.toHaveClass('text-on-ink')
+  })
+
+  it('the message box is 16px on a phone (no iOS focus zoom) and the dock clears the safe-area sides', () => {
+    render(<Composer disabled={false} disabledReason={null} busy={false} online onSend={() => {}} onStop={() => {}} />)
+    expect(screen.getByLabelText('Message')).toHaveClass('!text-[16px]', 'sm:!text-[14px]')
+    expect(screen.getByTestId('composer')).toHaveClass('px-safe-3', 'sm:px-safe-5')
   })
 })
