@@ -500,6 +500,27 @@ struct SecretEntry {
     buf: String,
 }
 
+/// A remote prompt's uploads on their way to the run (5.9.5, AMP #6316), and where the link
+/// hears which images the model got as a path only.
+struct RunAttachments {
+    list: Vec<amp_core::remote::uploads::PromptAttachment>,
+    reply: tokio::sync::oneshot::Sender<amp_core::remote::AttachedStart>,
+}
+
+/// What the transcript shows for a prompt with attachments: its text, then one
+/// `[attached: <name>]` line per file. Names only: the path is the model's (5.9.5).
+fn attached_display(text: &str, list: &[amp_core::remote::uploads::PromptAttachment]) -> String {
+    let lines: Vec<String> = list
+        .iter()
+        .map(|a| format!("[attached: {}]", a.info.name))
+        .collect();
+    if text.is_empty() {
+        lines.join("\n")
+    } else {
+        format!("{text}\n{}", lines.join("\n"))
+    }
+}
+
 /// A finished `prompt_text` call (`Err` also covers a run task that panicked).
 pub type RunDone = Result<RunResult, String>;
 
@@ -1829,11 +1850,37 @@ impl Shell {
         origin: amp_core::chat_event::PromptOrigin,
         prompt_id: Option<String>,
     ) -> bool {
+        self.send_prompt_attached(text, origin, prompt_id, None)
+    }
+
+    /// [`Shell::send_prompt_as`] for a remote prompt naming uploads (5.9.5, AMP #6316). Its text
+    /// may then be empty. The model gets the text, one `[attached: …]` line per file and, when
+    /// it takes image input, the images; the transcript and the feed's `user_message` show the
+    /// text only (the screen adds the file names, never their paths) and the feed lists the
+    /// attachments. False, and `attach.reply` dropped (`started: false`), when nothing starts.
+    fn send_prompt_attached(
+        &mut self,
+        text: &str,
+        origin: amp_core::chat_event::PromptOrigin,
+        prompt_id: Option<String>,
+        attach: Option<RunAttachments>,
+    ) -> bool {
         let text = text.trim();
+        let files = attach.as_ref().map_or(0, |a| a.list.len());
         // AMP #4301: nor while a reload runs (its policy swap would land inside the turn).
-        if text.is_empty() || self.running || self.compacting || self.reloading || self.switching {
+        if (text.is_empty() && files == 0)
+            || self.running
+            || self.compacting
+            || self.reloading
+            || self.switching
+        {
             return false;
         }
+        let shown = match &attach {
+            Some(a) if files > 0 => attached_display(text, &a.list),
+            _ => text.to_owned(),
+        };
+        let shown = shown.as_str();
         // #2376: a prompt from a paired device says so above its bubble. #2391 (L2): its text
         // came over the network, so escape sequences and invisible or bidi characters are
         // dropped from what shows here; the model gets the text as sent.
@@ -1844,11 +1891,11 @@ impl Shell {
                 };
                 let tag = format!("[remote: {}]", sanitize_for_terminal(device_name, 64));
                 self.view
-                    .add_user_tagged(&sanitize_text_for_terminal(text), Some(tag));
+                    .add_user_tagged(&sanitize_text_for_terminal(shown), Some(tag));
             }
-            amp_core::chat_event::PromptOrigin::Local => self.view.add_user_tagged(text, None),
+            amp_core::chat_event::PromptOrigin::Local => self.view.add_user_tagged(shown, None),
         }
-        self.start_run_as(text.to_owned(), origin, prompt_id);
+        self.start_run_with(text.to_owned(), origin, prompt_id, attach);
         true
     }
 
@@ -1912,6 +1959,25 @@ impl Shell {
             } => {
                 let started = self.send_prompt_as(&text, origin, Some(prompt_id));
                 let _ = reply.send(started);
+            }
+            crate::remote::RemoteCall::StartAttached {
+                prompt_id,
+                text,
+                origin,
+                attachments,
+                reply,
+            } => {
+                // The run task replies once it has decided which images the model sees; a
+                // prompt that doesn't start drops `reply` (`started: false`).
+                self.send_prompt_attached(
+                    &text,
+                    origin,
+                    Some(prompt_id),
+                    Some(RunAttachments {
+                        list: attachments,
+                        reply,
+                    }),
+                );
             }
             crate::remote::RemoteCall::Stop { reply } => {
                 // As Esc / `/abort`: the reply stops; what that does to the workers depends on
@@ -4583,6 +4649,16 @@ impl Shell {
         origin: amp_core::chat_event::PromptOrigin,
         prompt_id: Option<String>,
     ) {
+        self.start_run_with(prompt, origin, prompt_id, None);
+    }
+
+    fn start_run_with(
+        &mut self,
+        prompt: String,
+        origin: amp_core::chat_event::PromptOrigin,
+        prompt_id: Option<String>,
+        attach: Option<RunAttachments>,
+    ) {
         self.refresh_pending_plan();
         // A new turn: it says for itself whether it waits for approval when it ends (#2425).
         self.stop_approval_wait(None);
@@ -4598,12 +4674,18 @@ impl Shell {
         // can't cancel them.
         self.turn_live = self.live_tickets();
         self.prompts += 1;
+        // 5.9.5 (AMP #6316): the model gets one `[attached: …]` line per file after the text;
+        // the feed and the transcript don't.
+        let body = match &attach {
+            Some(a) => amp_core::remote::uploads::prompt_with_attachments(&prompt, &a.list),
+            None => prompt.clone(),
+        };
         // R-M16: the model sees where a remote turn came from; the feed shows the plain text.
         let model_text = match &origin {
             amp_core::chat_event::PromptOrigin::Remote { device_name, .. } => {
-                format!("[remote: {device_name}] {prompt}")
+                format!("[remote: {device_name}] {body}")
             }
-            amp_core::chat_event::PromptOrigin::Local => prompt.clone(),
+            amp_core::chat_event::PromptOrigin::Local => body,
         };
         // #2857: workers that ended since the last turn are delivered here, at the top of the turn
         // that starts now — and only here. Draining takes each end out of the supervisor's queue,
@@ -4616,12 +4698,14 @@ impl Shell {
         if self.view.feed().is_some() {
             let prompt_id = prompt_id.unwrap_or_else(|| format!("p_{}", self.prompts));
             let run_id = format!("run_{}", self.prompts);
-            self.view
-                .feed_push(amp_core::chat_event::ChatEvent::user_message(
-                    prompt_id.clone(),
-                    &prompt,
-                    &origin,
-                ));
+            let listed = attach
+                .as_ref()
+                .map(|a| a.list.iter().map(|f| f.info.clone()).collect())
+                .unwrap_or_default();
+            self.view.feed_push(
+                amp_core::chat_event::ChatEvent::user_message(prompt_id.clone(), &prompt, &origin)
+                    .with_attachments(listed),
+            );
             self.view
                 .feed_push(amp_core::chat_event::ChatEvent::RunStart {
                     run_id: run_id.clone(),
@@ -4634,9 +4718,23 @@ impl Shell {
         let harness = Arc::clone(&self.harness);
         let done = self.done_tx.clone();
         tokio::spawn(async move {
+            // 5.9.5 (AMP #6316): the images the model takes, decided against the model the run
+            // uses; the link hears which ones it got as a path only.
+            let images = match attach {
+                Some(RunAttachments { list, reply }) => {
+                    let model = harness.get_model().await.ok();
+                    let (images, not_shown) =
+                        crate::remote::model_images(model.as_ref(), &list).await;
+                    let _ = reply.send(amp_core::remote::AttachedStart {
+                        started: true,
+                        images_not_shown: not_shown,
+                    });
+                    images
+                }
+                None => Vec::new(),
+            };
             // The run gets its own task so a panic in it still reports back here.
-            let run =
-                tokio::spawn(async move { harness.prompt_text(&model_text, Vec::new()).await });
+            let run = tokio::spawn(async move { harness.prompt_text(&model_text, images).await });
             let result = match run.await {
                 Ok(Ok(r)) => Ok(r),
                 Ok(Err(e)) => Err(e.to_string()),

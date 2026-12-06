@@ -43,13 +43,17 @@ pub const PREVIEW_CHARS: usize = 80;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatEvent {
     /// A prompt the person sent, from the laptop or a paired device. `text` carries no
-    /// `[remote: …]` tag: viewers render the origin from the fields.
+    /// `[remote: …]` tag and no `[attached: …]` lines: viewers render the origin and the
+    /// attachments from the fields.
     UserMessage {
         prompt_id: String,
         text: String,
         origin: Origin,
         device_id: Option<String>,
         device_name: Option<String>,
+        /// The uploads the prompt named (5.9.5, AMP #6316); `null` without (and in history).
+        #[serde(default)]
+        attachments: Option<Vec<crate::remote::envelope::AttachmentInfo>>,
     },
     /// The agent started working on a prompt.
     RunStart { run_id: String, prompt_id: String },
@@ -305,6 +309,30 @@ impl ChatEvent {
             origin: origin.origin(),
             device_id: origin.device_id(),
             device_name: origin.device_name(),
+            attachments: None,
+        }
+    }
+
+    /// This `user_message` listing `attachments` (5.9.5); an empty list stays `null`. Any
+    /// other event is returned as is.
+    pub fn with_attachments(self, list: Vec<crate::remote::envelope::AttachmentInfo>) -> Self {
+        match self {
+            Self::UserMessage {
+                prompt_id,
+                text,
+                origin,
+                device_id,
+                device_name,
+                ..
+            } => Self::UserMessage {
+                prompt_id,
+                text,
+                origin,
+                device_id,
+                device_name,
+                attachments: (!list.is_empty()).then_some(list),
+            },
+            other => other,
         }
     }
 
@@ -744,6 +772,7 @@ fn history_ids(event: ChatEvent, index: u64) -> ChatEvent {
                     origin: Origin::Remote,
                     device_id: None,
                     device_name: Some(name.to_owned()),
+                    attachments: None,
                 },
                 None => ChatEvent::user_message(prompt_id, &text, &PromptOrigin::Local),
             }
@@ -880,7 +909,7 @@ mod tests {
         assert_eq!(
             v,
             json!({"type": "user_message", "prompt_id": "p_1", "text": "hi", "origin": "local",
-                   "device_id": null, "device_name": null})
+                   "device_id": null, "device_name": null, "attachments": null})
         );
         let remote = PromptOrigin::Remote {
             device_id: "dev".into(),
@@ -1249,6 +1278,7 @@ mod tests {
                 origin: Origin::Remote,
                 device_id: None,
                 device_name: Some("Safari on iPhone".into()),
+                attachments: None,
             }]
         );
         // c2 has no result yet: its tool_start, and no made-up tool_end.

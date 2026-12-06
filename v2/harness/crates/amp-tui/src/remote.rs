@@ -6,7 +6,14 @@
 use std::sync::{Arc, Mutex};
 
 use amp_core::chat_event::PromptOrigin;
-use amp_core::remote::{HostStatus, RemoteHost, SlashOutcome, envelope::CommandsBody};
+use amp_core::remote::{
+    AttachedStart, HostStatus, RemoteHost, SlashOutcome, envelope::CommandsBody,
+    uploads::PromptAttachment,
+};
+use rpi_ai::{
+    Model,
+    types::{ImageContent, InputModality},
+};
 use tokio::sync::oneshot;
 
 use crate::shell::RemoteSender;
@@ -28,6 +35,17 @@ pub enum RemoteCall {
         text: String,
         origin: PromptOrigin,
         reply: oneshot::Sender<bool>,
+    },
+    /// [`RemoteCall::Start`] for a prompt naming uploads (5.9.5, AMP #6316): the model gets the
+    /// path lines and, when it takes image input, the images; the transcript shows the text
+    /// and lists the attachments. The reply comes once the run has decided which images it
+    /// shows (`started: false` right away when the run can't start).
+    StartAttached {
+        prompt_id: String,
+        text: String,
+        origin: PromptOrigin,
+        attachments: Vec<PromptAttachment>,
+        reply: oneshot::Sender<AttachedStart>,
     },
     /// Stop the running reply, as Esc / `/abort` do: it drops the queued prompts, here and in the
     /// link; what it does to workers depends on the dispatch mode (AMP #2858).
@@ -78,6 +96,29 @@ impl RemoteHost for ShellRemote {
             reply,
         });
         Box::pin(async move { sent && rx.await.unwrap_or(false) })
+    }
+
+    fn start_prompt_with_attachments(
+        &self,
+        prompt_id: String,
+        text: String,
+        origin: PromptOrigin,
+        attachments: Vec<PromptAttachment>,
+    ) -> BoxFuture<'static, AttachedStart> {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.tx.send(RemoteCall::StartAttached {
+            prompt_id,
+            text,
+            origin,
+            attachments,
+            reply,
+        });
+        Box::pin(async move {
+            if !sent {
+                return AttachedStart::default();
+            }
+            rx.await.unwrap_or_default()
+        })
     }
 
     fn stop(&self) -> BoxFuture<'static, ()> {
@@ -158,4 +199,49 @@ impl RemoteHost for ShellRemote {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
+
+/// The images among `attachments` the model gets as images (5.9.5, AMP #6316), and the names of
+/// the image attachments it gets as a path only: all of them when `model` takes no image input;
+/// otherwise those whose file can't be read or decoded, or no longer holds the image type it was
+/// sniffed as. An image past the provider limits is scaled down as rpi's read tool does
+/// ([`rpi_tools::image_processing::prepare_inline_image`]), and is not shown when it can't be.
+/// Non-image attachments are neither: their path line is all they ever get.
+pub async fn model_images(
+    model: Option<&Model>,
+    attachments: &[PromptAttachment],
+) -> (Vec<ImageContent>, Vec<String>) {
+    let takes_images = model.is_some_and(|m| m.input.contains(&InputModality::Image));
+    let mut images = Vec::new();
+    let mut not_shown = Vec::new();
+    for a in attachments.iter().filter(|a| a.info.image) {
+        let shown = match a.image_mime {
+            Some(mime) if takes_images => read_image(a.path.clone(), mime).await,
+            _ => None,
+        };
+        match shown {
+            Some(img) => images.push(img),
+            None => not_shown.push(a.info.name.clone()),
+        }
+    }
+    (images, not_shown)
+}
+
+/// The file at `path` ready for the model, when it still is an image of type `mime`.
+async fn read_image(path: std::path::PathBuf, mime: &'static str) -> Option<ImageContent> {
+    tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(path).ok()?;
+        if amp_core::remote::uploads::sniff_image(&bytes) != Some(mime) {
+            return None;
+        }
+        let ready = rpi_tools::image_processing::prepare_inline_image(&bytes).ok()?;
+        Some(ImageContent {
+            kind: Default::default(),
+            data: ready.data,
+            mime_type: ready.mime_type,
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
