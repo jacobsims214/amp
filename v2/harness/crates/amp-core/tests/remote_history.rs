@@ -1,5 +1,7 @@
 //! #6258 (protocol.md 6.6.4): a viewer attaching mid-session gets the chat so far, then the
-//! live events, with nothing twice. The link, the manager feed and the in-process mock relay;
+//! live events, with nothing twice. #6262 (6.6.5): "load earlier" pages back from the latest
+//! page's cursor to the first message, within the limits, and a cursor this session didn't issue
+//! is refused. The link, the manager feed and the in-process mock relay;
 //! the test plays the laptop's chat (it pushes chat events and writes the session file as the
 //! chat would) and the browser (it pairs a device and sends a signed `history`).
 //!
@@ -206,6 +208,33 @@ impl Transcript {
             _ => {}
         }
     }
+}
+
+/// Sends a signed `history` and waits for the event that answers it (a page or a refusal).
+async fn ask(
+    mock: &MockRelay,
+    device: &KeyPair,
+    (sid, hid): (&str, &str),
+    seq: i64,
+    before: Option<&str>,
+    limit: u32,
+) -> Value {
+    let cmd = envelope::sign_command(
+        device,
+        sid,
+        hid,
+        seq,
+        now_ms(),
+        &crypto::new_nonce(),
+        "history",
+        json!({"before": before, "limit": limit}),
+    );
+    assert!(mock.send_command(&cmd));
+    mock.wait_event(WAIT, |e| {
+        (e["op"] == "history_page" || e["op"] == "refused") && e["body"]["ref"]["seq"] == seq
+    })
+    .await
+    .unwrap_or_else(|| panic!("no answer to history {before:?}: {:?}", mock.events()))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -435,6 +464,75 @@ async fn a_viewer_attaching_mid_session_gets_the_chat_then_live_events_once() {
             .iter()
             .any(|e| is_chat(e, "user_message") && e["seq"].as_i64().unwrap() < seq)
     );
+
+    // "Load earlier" (6.6.5). The run is over, so the file is the whole chat: entries 0-4 from
+    // before /remote, 5-7 of the run. A cursor this session never issued is refused.
+    let ids = (sid.as_str(), hid.as_str());
+    let mut next = cmd_seq;
+    let mut seq_no = || {
+        next += 1;
+        next
+    };
+    let refused = ask(&mock, &device, ids, seq_no(), Some("e_3"), 4).await;
+    assert_eq!(refused["op"], "refused", "{refused}");
+    assert_eq!(refused["body"]["code"], "bad_cursor");
+    assert_eq!(refused["body"]["op"], "history");
+
+    // A small latest page, then older pages one at a time back to the start.
+    let latest = ask(&mock, &device, ids, seq_no(), None, 4).await;
+    assert_eq!(latest["op"], "history_page", "{latest}");
+    let mut pages = vec![latest["body"].clone()];
+    let mut cursor = latest["body"]["cursor"].as_str().map(str::to_owned);
+    assert!(
+        cursor.is_some(),
+        "the latest page doesn't reach the start: {latest}"
+    );
+    while let Some(c) = cursor {
+        let page = ask(&mock, &device, ids, seq_no(), Some(&c), 4).await;
+        assert_eq!(page["op"], "history_page", "{page}");
+        assert_eq!(page["device_id"], dev.as_str());
+        let body = page["body"].clone();
+        assert_eq!(body["before"], c.as_str());
+        assert_eq!(body["through_seq"], Value::Null, "older pages are static");
+        assert!(body["events"].as_array().unwrap().len() <= 4, "{body}");
+        assert!(body["entries"].as_u64().unwrap() >= 1, "{body}");
+        assert_eq!(body["truncated"], false);
+        assert_eq!(body["start_reached"], body["cursor"].is_null());
+        assert!(serde_json::to_string(&page).unwrap().len() <= envelope::MAX_HISTORY_PAGE_BYTES);
+        cursor = body["cursor"].as_str().map(str::to_owned);
+        pages.push(body);
+        assert!(pages.len() <= 8, "paging makes no progress: {pages:?}");
+    }
+    let covered: u64 = pages.iter().map(|p| p["entries"].as_u64().unwrap()).sum();
+    assert_eq!(covered, 8, "every entry once: {pages:?}");
+    assert_eq!(pages.last().unwrap()["start_reached"], true);
+
+    // Prepended above each other, the pages are the whole file, first message first.
+    let mut t = Transcript::default();
+    for page in pages.iter().rev() {
+        for e in page["events"].as_array().unwrap() {
+            t.apply(e);
+        }
+    }
+    let prompts: Vec<&str> = t.prompts.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(prompts, ["hp_0", "hp_2", "hp_5"]);
+    assert_eq!(t.messages, ["hm_1", "hm_3", "hm_6"]);
+    assert_eq!(t.text["hm_1"], "first answer");
+    assert_eq!(t.text["hm_6"], "checking ");
+    assert_eq!(t.tools, ["c1", "c2"]);
+    assert_eq!(t.tool_ends.len(), 2);
+
+    // The first older cursor stays valid for the session: asking again gives the same page.
+    let again = ask(
+        &mock,
+        &device,
+        ids,
+        seq_no(),
+        pages[1]["before"].as_str(),
+        4,
+    )
+    .await;
+    assert_eq!(again["body"]["events"], pages[1]["events"]);
 
     link.disable().await;
     let _ = std::fs::remove_dir_all(&dir);

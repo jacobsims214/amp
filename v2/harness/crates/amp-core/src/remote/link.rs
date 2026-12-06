@@ -50,7 +50,7 @@ use crate::manager_feed::{FeedEntry, ManagerFeed};
 /// At most this many prompts wait in the follow-up queue (section 5.4).
 pub const QUEUE_MAX: usize = 5;
 /// The ops this harness advertises in `hello.ops` and accepts (section 5.6 step 12): M1's, and
-/// `history` (6.6, #6258: the latest page; older pages are #6262's).
+/// `history` (6.6: the latest page, #6258; older pages, #6262).
 pub const OPS: [&str; 4] = ["prompt", "stop", "detach", "history"];
 
 /// Where the session's chat comes from and where remote input goes: the chat's shell.
@@ -1016,6 +1016,9 @@ struct Actor {
     tail: LiveState,
     /// `history` commands per device (6.6.3: at most 20 a minute).
     history_rate: std::collections::HashMap<String, Bucket>,
+    /// The history cursors this remote session issued (6.6.2): any other is `bad_cursor`. At
+    /// most one per position in the session file.
+    cursors: std::collections::HashSet<String>,
     viewers: u32,
     online: bool,
     started_at_ms: i64,
@@ -1086,6 +1089,7 @@ impl Actor {
             guard: DeltaGuard::default(),
             tail: LiveState::default(),
             history_rate: Default::default(),
+            cursors: Default::default(),
             viewers: 0,
             online: false,
             started_at_ms: reg.started_at_ms,
@@ -1923,8 +1927,9 @@ impl Actor {
     }
 
     /// `history` (6.6.3): the latest page for `before: null`, built here between two events so
-    /// the outbox can give it `through_seq` = its seq - 1 (6.6.4). Older pages (a cursor) are
-    /// #6262's: until then they are refused as `history_unavailable`.
+    /// the outbox can give it `through_seq` = its seq - 1 (6.6.4); for a cursor this session
+    /// issued, the static older page ending there (6.6.5, `through_seq: null`), any other cursor
+    /// being `bad_cursor`.
     async fn history(&mut self, device_id: String, seq: i64, before: Option<String>, limit: u32) {
         let refuse = |code| Refusal {
             code,
@@ -1948,10 +1953,16 @@ impl Actor {
             self.refuse(&refuse(Code::RateLimited));
             return;
         }
-        if before.is_some() {
-            self.refuse(&refuse(Code::HistoryUnavailable));
-            return;
-        }
+        let older = match &before {
+            None => None,
+            Some(c) => match history::cursor_index(c).filter(|_| self.cursors.contains(c)) {
+                Some(i) => Some(i),
+                None => {
+                    self.refuse(&refuse(Code::BadCursor));
+                    return;
+                }
+            },
+        };
         let file = self.deps().host.session_file();
         // The actor waits for the read: no event is sent meanwhile, so the page and the tail
         // stay at one place in the stream.
@@ -1968,16 +1979,23 @@ impl Actor {
                 return;
             }
         };
-        // Deltas held back by the redaction guard are not in the tail: they follow the page.
-        let parts = history::latest_page(&entries, &self.tail, limit, history::PAGE_BODY_BUDGET);
+        let parts = match older {
+            // Deltas held back by the redaction guard are not in the tail: they follow the page.
+            None => history::latest_page(&entries, &self.tail, limit, history::PAGE_BODY_BUDGET),
+            Some(i) => history::older_page(&entries, i, limit, history::PAGE_BODY_BUDGET),
+        };
+        if let Some(c) = &parts.cursor {
+            self.cursors.insert(c.clone());
+        }
         let page = envelope::HistoryPage {
             reference: envelope::CommandRef {
                 device_id: device_id.clone(),
                 seq,
             },
-            before: None,
-            // The outbox sets it to the page's own seq - 1 when it signs it.
-            through_seq: Some(0),
+            // The outbox sets a latest page's to its own seq - 1 when it signs it; an older page
+            // is static (null).
+            through_seq: older.map_or(Some(0), |_| None),
+            before,
             events: parts.events,
             cursor: parts.cursor,
             start_reached: false,

@@ -14,7 +14,10 @@
 //!
 //! Nothing of the open run comes from the file, and nothing before it from the link, so a
 //! browser that replaces its transcript with the page and applies the later events sees every
-//! message once. Older pages (`before: <cursor>`) are #6262's.
+//! message once.
+//!
+//! Older pages (`before: <cursor>`, 6.6.5, #6262) are static: [`older_page`] takes the whole
+//! entries strictly before the cursor's entry, with no live tail and no `through_seq`.
 
 use serde_json::Value;
 
@@ -250,8 +253,8 @@ pub fn latest_page(
     let max_events = (limit as usize).clamp(1, PAGE_EVENTS_MAX);
     let mut tail: Vec<Value> = live.tail().iter().map(value).collect();
     let mut truncated = trim_tail(&mut tail, max_events, budget);
-    let mut count = tail.len();
-    let mut bytes = sizes(&tail);
+    let count = tail.len();
+    let bytes = sizes(&tail);
     // The open run's own entries are in the tail with their live ids, never from the file.
     let eligible = match live.run_started_at() {
         Some(t) => {
@@ -263,7 +266,29 @@ pub fn latest_page(
         }
         None => entries,
     };
-    // Newest first.
+    let (taken, cut) = fill(eligible, max_events, budget, count, bytes);
+    truncated |= cut;
+    let cursor = next_cursor(eligible, taken.len());
+    let n_entries = taken.len() as u64;
+    let events = taken.into_iter().rev().flatten().chain(tail).collect();
+    PageParts {
+        events,
+        cursor,
+        entries: n_entries,
+        truncated,
+    }
+}
+
+/// The newest whole entries of `eligible` that fit beside `count` events and `bytes` already
+/// on the page, newest first, and whether the one taken had to be cut: when not even the newest
+/// fits whole, it is cut to fit rather than leaving the page without an entry (6.6.6).
+fn fill(
+    eligible: &[HistoryEntry],
+    max_events: usize,
+    budget: usize,
+    mut count: usize,
+    mut bytes: usize,
+) -> (Vec<Vec<Value>>, bool) {
     let mut taken: Vec<Vec<Value>> = Vec::new();
     for entry in eligible.iter().rev() {
         let vals: Vec<Value> = entry
@@ -281,7 +306,6 @@ pub fn latest_page(
         bytes += b;
         taken.push(vals);
     }
-    // At least one entry when one is left: the newest, cut to fit.
     if taken.is_empty()
         && let Some(newest) = eligible.last()
         && let Some(vals) = cut_entry(
@@ -291,17 +315,44 @@ pub fn latest_page(
         )
     {
         taken.push(vals);
-        truncated = true;
+        return (taken, true);
     }
-    let cursor = (taken.len() < eligible.len()).then(|| match taken.len() {
-        // Nothing of the file fit: the next page ends where the open run starts.
+    (taken, false)
+}
+
+/// The cursor for the page before one that took the newest `taken` entries of `eligible`;
+/// `None` when it reached the first entry.
+fn next_cursor(eligible: &[HistoryEntry], taken: usize) -> Option<String> {
+    (taken < eligible.len()).then(|| match taken {
+        // Nothing fit: the next page ends where this one would have started.
         0 => cursor_before(eligible.last().map_or(0, |e| e.index + 1)),
         n => cursor_before(eligible[eligible.len() - n].index),
-    });
+    })
+}
+
+/// The entry index a cursor names, if it has the shape this harness gives them. Whether this
+/// remote session issued it is the caller's check (6.6.2: `bad_cursor` otherwise).
+pub fn cursor_index(cursor: &str) -> Option<u64> {
+    let digits = cursor.strip_prefix("e_")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// An older page (6.6.5): the newest whole entries strictly before entry `before` that fit
+/// `limit` (at most [`PAGE_EVENTS_MAX`]) and `budget` bytes, at least one when one is left (cut
+/// to fit, with the `history_truncated` notice). Static: completed entries only, no live tail.
+/// `entries` is the session file's, oldest first.
+pub fn older_page(entries: &[HistoryEntry], before: u64, limit: u32, budget: usize) -> PageParts {
+    let max_events = (limit as usize).clamp(1, PAGE_EVENTS_MAX);
+    let end = entries.partition_point(|e| e.index < before);
+    let eligible = &entries[..end];
+    let (taken, truncated) = fill(eligible, max_events, budget, 0, 0);
+    let cursor = next_cursor(eligible, taken.len());
     let n_entries = taken.len() as u64;
-    let events = taken.into_iter().rev().flatten().chain(tail).collect();
     PageParts {
-        events,
+        events: taken.into_iter().rev().flatten().collect(),
         cursor,
         entries: n_entries,
         truncated,
@@ -647,6 +698,98 @@ mod tests {
         assert!(sizes(&page.events) <= PAGE_BODY_BUDGET);
         assert!(page.events.iter().any(|v| v["code"] == TRUNCATED_CODE));
         assert_eq!(page.events.last().unwrap()["type"], "message_end");
+    }
+
+    /// Older pages walk back from the latest page's cursor to the first entry, whole entries
+    /// only, each within the limit, the last one with no cursor.
+    #[test]
+    fn older_pages_walk_back_to_the_first_entry() {
+        let entries = file();
+        let latest = latest_page(&entries, &LiveState::default(), 3, PAGE_BODY_BUDGET);
+        assert_eq!(latest.cursor.as_deref(), Some("e_3"));
+        let mut pages = vec![latest.clone()];
+        let mut cursor = latest.cursor;
+        while let Some(c) = cursor {
+            let page = older_page(&entries, cursor_index(&c).unwrap(), 3, PAGE_BODY_BUDGET);
+            assert!(page.entries >= 1 && page.events.len() <= 3, "{page:?}");
+            assert!(!page.truncated);
+            cursor = page.cursor.clone();
+            pages.push(page);
+            assert!(pages.len() <= 5, "no progress: {pages:?}");
+        }
+        assert_eq!(
+            pages.iter().map(|p| p.entries).collect::<Vec<_>>(),
+            [1, 1, 1, 1]
+        );
+        assert_eq!(pages[1].cursor.as_deref(), Some("e_2"));
+        // Prepended, the pages are the whole file in order, each event once.
+        let all: Vec<Value> = pages.iter().rev().flat_map(|p| p.events.clone()).collect();
+        let whole = latest_page(&entries, &LiveState::default(), 500, PAGE_BODY_BUDGET);
+        assert_eq!(all, whole.events);
+    }
+
+    /// The byte budget bounds an older page like the latest one; an entry over it alone is cut
+    /// with the notice; nothing before the first entry is an empty page at the start.
+    #[test]
+    fn older_pages_keep_the_byte_bound() {
+        let big = "word ".repeat(DELTA_MAX / 5);
+        let reply = |i: u64| {
+            let id = format!("hm_{i}");
+            let mut events = vec![start(&id)];
+            for _ in 0..40 {
+                events.push(text(&id, &big));
+            }
+            events.push(end(&id));
+            entry(i, i as i64, events)
+        };
+        let entries = vec![entry(0, 0, vec![user("hp_0", "go")]), reply(1), reply(2)];
+        let page = older_page(&entries, 3, 500, PAGE_BODY_BUDGET);
+        assert!(page.truncated && page.entries == 1, "{:?}", page.cursor);
+        assert!(sizes(&page.events) <= PAGE_BODY_BUDGET);
+        assert!(page.events.iter().any(|v| v["code"] == TRUNCATED_CODE));
+        assert_eq!(page.events[0]["message_id"], "hm_2");
+        assert_eq!(page.cursor.as_deref(), Some("e_2"));
+        let page = older_page(&entries, 1, 500, PAGE_BODY_BUDGET);
+        assert_eq!((page.entries, page.cursor), (1, None));
+        let page = older_page(&entries, 0, 500, PAGE_BODY_BUDGET);
+        assert_eq!((page.entries, page.cursor, page.events.len()), (0, None, 0));
+        // Small entries that together pass the budget: whole entries only, the rest later.
+        let mid = "x".repeat(DELTA_MAX - 64);
+        let many: Vec<HistoryEntry> = (0..60)
+            .map(|i| {
+                let id = format!("hm_{i}");
+                entry(i, i as i64, vec![start(&id), text(&id, &mid), end(&id)])
+            })
+            .collect();
+        let page = older_page(&many, 60, 500, PAGE_BODY_BUDGET);
+        assert!(!page.truncated && page.entries > 1 && page.entries < 60);
+        assert!(sizes(&page.events) <= PAGE_BODY_BUDGET);
+        assert_eq!(page.events.len() as u64, page.entries * 3);
+        // The 500-event cap holds whatever the limit asks.
+        let tiny: Vec<HistoryEntry> = (0..600)
+            .map(|i| entry(i, i as i64, vec![user(&format!("hp_{i}"), "q")]))
+            .collect();
+        let page = older_page(&tiny, 600, u32::MAX, PAGE_BODY_BUDGET);
+        assert_eq!(
+            (page.events.len(), page.cursor.as_deref()),
+            (500, Some("e_100"))
+        );
+    }
+
+    #[test]
+    fn cursors_name_an_entry_index() {
+        assert_eq!(cursor_index(&cursor_before(412)), Some(412));
+        for bad in [
+            "e_",
+            "e_x",
+            "412",
+            "e_-1",
+            "e_1_2",
+            "x_1",
+            "e_99999999999999999999999",
+        ] {
+            assert_eq!(cursor_index(bad), None, "{bad}");
+        }
     }
 
     /// History entries straight from a file, through the page.
