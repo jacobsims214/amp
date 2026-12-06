@@ -216,6 +216,10 @@ struct Upload {
 /// reaches another device's upload.
 #[derive(Debug)]
 pub struct Uploads {
+    /// `<state>/uploads`.
+    root: PathBuf,
+    /// The chat session's directory in it, where new uploads land. It follows the chat's session
+    /// file ([`Self::set_chat`], #6332): each upload keeps the paths it was started with.
     dir: PathBuf,
     live: HashMap<(String, String), Upload>,
     /// Every (device, upload_id) this remote session has seen: an id is used once.
@@ -230,6 +234,7 @@ impl Uploads {
     pub fn new(root: &Path, chat_session_id: &str) -> Self {
         sweep_old(root);
         Self {
+            root: root.to_path_buf(),
             dir: root.join(session_dir_name(chat_session_id)),
             live: HashMap::new(),
             used: Default::default(),
@@ -240,6 +245,51 @@ impl Uploads {
     /// The chat session's upload directory.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The uploads root, `<state>/uploads`.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The chat now writes another session (a `/sessions` resume, #6332): new uploads land in
+    /// its directory. Uploads already started keep theirs until [`Self::relocate`] moves them.
+    pub fn set_chat(&mut self, chat_session_id: &str) {
+        self.dir = self.root.join(session_dir_name(chat_session_id));
+    }
+
+    /// Moves every claimed file that isn't in the chat's directory now (it was uploaded before a
+    /// `/sessions` resume) into it, so the path the model is told is one its file tools may read
+    /// (the policy's own uploads directory, #6332). An existing file is never replaced: the moved
+    /// one gets a `<n>-` prefix. A file that can't be moved keeps its path.
+    pub fn relocate(&mut self, attachments: &mut [PromptAttachment]) {
+        let dir = absolute(&self.dir);
+        for a in attachments.iter_mut() {
+            if a.path.parent() == Some(dir.as_path()) {
+                continue;
+            }
+            let Some(name) = a.path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if let Err(e) = ensure_private_dir(&dir) {
+                tracing::warn!(error = %e, "remote: the uploads directory couldn't be created");
+                return;
+            }
+            let target = (1..=100)
+                .map(|n| {
+                    if n == 1 {
+                        dir.join(&name)
+                    } else {
+                        dir.join(format!("{n}-{name}"))
+                    }
+                })
+                .find(|t| !t.exists());
+            let Some(target) = target else { continue };
+            match fs::rename(&a.path, &target) {
+                Ok(()) => a.path = target,
+                Err(e) => tracing::warn!(error = %e, "remote: an upload couldn't be moved"),
+            }
+        }
     }
 
     fn ready_count(&self) -> usize {
@@ -534,8 +584,8 @@ fn remove_quietly(p: &Path) {
     }
 }
 
-/// Makes `dir` (and its parent, `<state>/uploads`) 0700 and creates `file` 0600, new.
-fn create_private(dir: &Path, file: &Path) -> std::io::Result<File> {
+/// Makes `dir` (and its parent, `<state>/uploads`) 0700.
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -545,6 +595,12 @@ fn create_private(dir: &Path, file: &Path) -> std::io::Result<File> {
         }
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(())
+}
+
+/// Makes `dir` (and its parent, `<state>/uploads`) 0700 and creates `file` 0600, new.
+fn create_private(dir: &Path, file: &Path) -> std::io::Result<File> {
+    ensure_private_dir(dir)?;
     let mut o = OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]

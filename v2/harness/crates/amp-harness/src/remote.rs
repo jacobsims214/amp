@@ -134,9 +134,14 @@ async fn login_kind(settings: &Settings) -> LoginKind {
 /// The shell's [`RemoteHost`] with the session file the chat writes now (#6258): the source of
 /// the history a paired browser reads (protocol 6.6.1). `file` is the handle a `/sessions`
 /// resume updates, so history follows the conversation being continued.
+///
+/// `policy` is the chat's tool policy (`BuiltAgent::policy`): the link's uploads directory
+/// becomes its uploads fence's own directory (#6332), so the chat can read what it is told was
+/// attached, with or without a session file.
 pub struct WithSessionFile {
     pub host: Arc<dyn RemoteHost>,
     pub file: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    pub policy: Option<Arc<amp_core::policy::ToolPolicy>>,
 }
 
 impl RemoteHost for WithSessionFile {
@@ -159,6 +164,13 @@ impl RemoteHost for WithSessionFile {
 
     fn session_file(&self) -> Option<PathBuf> {
         self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn uploads_dir(&self, root: &std::path::Path, own: &std::path::Path) {
+        if let Some(policy) = &self.policy {
+            policy.set_uploads(root, Some(own.to_path_buf()));
+        }
+        self.host.uploads_dir(root, own);
     }
 
     fn commands(&self) -> amp_core::remote::envelope::CommandsBody {

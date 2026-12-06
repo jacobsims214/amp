@@ -35,7 +35,7 @@
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -220,6 +220,14 @@ pub trait RemoteHost: Send + Sync {
     /// live tail only.
     fn session_file(&self) -> Option<PathBuf> {
         None
+    }
+    /// The link keeps this chat's uploads in `own`, under `root` (`<state>/uploads`), and is about
+    /// to tell the model a path in it (5.9.5: the agent's file tools MUST read it). The host points
+    /// its tool policy's uploads fence there ([`crate::policy::ToolPolicy::set_uploads`]), so
+    /// the directory a remote upload lands in is always the one the fence lets the chat read,
+    /// whatever session file the chat writes now, or none (#6332). Default: nothing to fence.
+    fn uploads_dir(&self, root: &Path, own: &Path) {
+        let _ = (root, own);
     }
     /// The slash commands this chat runs for a remote device, for the `commands` event (5.9.1).
     /// Default: none ([`no_remote_commands`]); a host that runs them returns [`remote_commands`].
@@ -2665,6 +2673,9 @@ impl Actor {
     /// `done`, `cancel` `done`. Any failure is a `refused`, and a refused chunk ends its upload.
     fn attach(&mut self, device_id: String, seq: i64, a: envelope::Attach) {
         let now = now_ms();
+        if matches!(a, envelope::Attach::Start { .. }) {
+            self.follow_chat_uploads();
+        }
         let Some(uploads) = self.uploads.as_mut() else {
             // Not advertised: the command check refused it already.
             return;
@@ -2732,12 +2743,19 @@ impl Actor {
                 .start_prompt(prompt_id.to_owned(), text.to_owned(), origin.clone())
                 .await;
         }
+        // #6332: the paths the model is told are in the directory of the session the chat writes
+        // now, and the policy lets the chat read that one.
+        let mut attachments = attachments.to_vec();
+        self.follow_chat_uploads();
+        if let Some(u) = self.uploads.as_mut() {
+            u.relocate(&mut attachments);
+        }
         let r = host
             .start_prompt_with_attachments(
                 prompt_id.to_owned(),
                 text.to_owned(),
                 origin.clone(),
-                attachments.to_vec(),
+                attachments,
             )
             .await;
         for name in &r.images_not_shown {
@@ -2749,6 +2767,20 @@ impl Actor {
             ));
         }
         r.started
+    }
+
+    /// Points the uploads at the chat's directory now ([`uploads_chat_id`]: the session file the
+    /// chat writes, which a `/sessions` resume changes, else this remote session's id) and has
+    /// the host fence that same directory as the chat's own (#6332). Called before an upload
+    /// starts and before a prompt's paths reach the model.
+    fn follow_chat_uploads(&mut self) {
+        let chat_id = uploads_chat_id(self.deps(), &self.session_id);
+        let Some(u) = self.uploads.as_mut() else {
+            return;
+        };
+        u.set_chat(&chat_id);
+        let (root, dir) = (absolute_path(u.root()), absolute_path(u.dir()));
+        self.deps().host.uploads_dir(&root, &dir);
     }
 
     /// Empties the follow-up queue; the uploads its prompts claimed are deleted (5.9.5: like
@@ -3822,19 +3854,38 @@ impl Actor {
 
 /// The remote session's uploads (5.9.5) under `<state>/uploads`, `<state>` being the pin
 /// file's directory (`<state>/remote-devices.json`); `None` without a pin file (nothing is kept
-/// on disk, so `attach` isn't advertised). The chat session's directory is named after the
-/// session file the chat writes (its id), else the remote session's id.
+/// on disk, so `attach` isn't advertised). The chat session's directory is [`uploads_chat_id`]'s,
+/// followed again before each upload and prompt ([`Actor::follow_chat_uploads`]).
 fn uploads_for(deps: &RemoteDeps, remote_session_id: &str) -> Option<Uploads> {
     let state = deps.pins.as_ref()?.parent()?;
     if state.as_os_str().is_empty() {
         return None;
     }
-    let chat_id = deps
-        .host
+    Some(Uploads::new(
+        &state.join(uploads::UPLOADS_DIR),
+        &uploads_chat_id(deps, remote_session_id),
+    ))
+}
+
+/// The chat's uploads directory name: the stem of the session file the chat writes now (its id;
+/// the policy's own directory is built from the same file, [`uploads::session_uploads_dir`]),
+/// else the remote session's id (`--no-session`: the link tells the host to fence that one).
+fn uploads_chat_id(deps: &RemoteDeps, remote_session_id: &str) -> String {
+    deps.host
         .session_file()
         .and_then(|f| f.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| remote_session_id.to_owned());
-    Some(Uploads::new(&state.join("uploads"), &chat_id))
+        .unwrap_or_else(|| remote_session_id.to_owned())
+}
+
+/// `p` made absolute against the working directory (the pin file's directory normally is).
+fn absolute_path(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_owned()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(p))
+            .unwrap_or_else(|_| p.to_owned())
+    }
 }
 
 /// A device's name for the terminal and the pin (7.5 step 13's sanitising), as link pairing

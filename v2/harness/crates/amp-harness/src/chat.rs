@@ -450,6 +450,7 @@ pub async fn run(args: ChatArgs) -> Result<(), CliError> {
             Arc::new(crate::remote::WithSessionFile {
                 host: shell.remote_host(),
                 file: Arc::clone(&session_file),
+                policy: Some(Arc::clone(&session.agent.policy)),
             }),
         )
         .await;
@@ -905,6 +906,16 @@ fn session_control(
         &session.agent.role.id,
         session.agent.resolved.model_ref(),
         Arc::clone(&current),
+    )
+    // #6332: a resume moves the uploads fence's own directory to the resumed file's, as
+    // `Runtime::build` chose it for the file the chat started with.
+    .with_uploads_fence(
+        session
+            .agent
+            .role
+            .primary
+            .then(|| Arc::clone(&session.agent.policy)),
+        &session.rt.state_dir,
     );
     shell.set_session_control(Arc::new(control) as Arc<dyn amp_tui::SessionControl>);
     current

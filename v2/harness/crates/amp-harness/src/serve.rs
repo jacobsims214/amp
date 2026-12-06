@@ -422,6 +422,7 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
         Arc::new(crate::remote::WithSessionFile {
             host: shell.remote_host(),
             file: Arc::new(std::sync::Mutex::new(session.agent.session_file.clone())),
+            policy: Some(Arc::clone(&session.agent.policy)),
         }),
     )
     .await;
