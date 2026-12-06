@@ -72,9 +72,8 @@ const TICK: Duration = Duration::from_millis(120);
 /// The first wait before turning remote control on again, and its cap (doubling in between).
 const REMOTE_RETRY_FIRST: Duration = Duration::from_secs(5);
 const REMOTE_RETRY_MAX: Duration = Duration::from_secs(300);
-/// The wait after AMP refused the agent token (#6280, 13.1): ±[`REFUSED_JITTER`].
-const REFUSED_RETRY: Duration = Duration::from_secs(600);
-const REFUSED_JITTER: f64 = 0.2;
+/// The wait after AMP refused the agent token (#6280, 13.1), jittered ±20% at each try.
+const REFUSED_RETRY: Duration = amp_core::remote::device_approval::RETRY_EVERY;
 /// At most one `remote_refused` log line this often while the token stays refused.
 const REFUSED_LOG_EVERY: Duration = Duration::from_secs(3600);
 
@@ -474,7 +473,11 @@ async fn drive(
                     if off.is_none() {
                         refused_log = RefusedLog::default();
                     }
-                    if retry.due(off.as_ref().map(Off::refused), now, jitter()) {
+                    if retry.due(
+                        off.as_ref().map(Off::refused),
+                        now,
+                        amp_core::remote::device_approval::jittered(REFUSED_RETRY),
+                    ) {
                         // The chat's own `/remote`: its reply lands in a later `poll`.
                         shell.submit("/remote").await;
                     }
@@ -521,20 +524,6 @@ fn off_kind(reason: Option<&str>) -> Off {
     }
 }
 
-/// A factor in `[1 - REFUSED_JITTER, 1 + REFUSED_JITTER]`, so a fleet of daemons whose token was
-/// revoked at once doesn't retry in step. No RNG dependency: `RandomState` is randomly keyed.
-fn jitter() -> f64 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    let unit = (h.finish() >> 11) as f64 / (1u64 << 53) as f64;
-    1.0 - REFUSED_JITTER + 2.0 * REFUSED_JITTER * unit
-}
-
 /// When to log that the token is refused: at once, then at most every [`REFUSED_LOG_EVERY`].
 #[derive(Default)]
 struct RefusedLog {
@@ -574,9 +563,14 @@ impl RemoteRetry {
     }
 
     /// Whether to try now. `refused` is `None` while the link is on or registering, else whether
-    /// it is off because AMP refused the agent token. `jitter` scales the refused wait drawn for
-    /// the next time (see [`jitter`]).
-    fn due(&mut self, refused: Option<bool>, now: tokio::time::Instant, jitter: f64) -> bool {
+    /// it is off because AMP refused the agent token. `refused_wait` is the (jittered) wait after
+    /// this try should the token be refused.
+    fn due(
+        &mut self,
+        refused: Option<bool>,
+        now: tokio::time::Instant,
+        refused_wait: Duration,
+    ) -> bool {
         let Some(refused) = refused else {
             // On or registering: the next time it goes off, wait the first wait.
             self.wait = REMOTE_RETRY_FIRST;
@@ -591,7 +585,7 @@ impl RemoteRetry {
             return false;
         }
         self.last_try = Some(now);
-        self.refused_wait = REFUSED_RETRY.mul_f64(jitter);
+        self.refused_wait = refused_wait;
         self.next = now + self.wait;
         self.wait = (self.wait * 2).min(REMOTE_RETRY_MAX);
         true
@@ -664,22 +658,27 @@ mod tests {
         );
     }
 
+    /// [`REFUSED_RETRY`] scaled by `f`.
+    fn w(f: f64) -> Duration {
+        REFUSED_RETRY.mul_f64(f)
+    }
+
     #[test]
     fn remote_is_turned_on_at_once_then_with_a_doubling_backoff() {
         let t0 = tokio::time::Instant::now();
         let mut r = RemoteRetry::new(t0);
         let off = Some(false);
-        assert!(r.due(off, t0, 1.0), "at start");
-        assert!(!r.due(off, t0 + Duration::from_secs(4), 1.0));
-        assert!(r.due(off, t0 + Duration::from_secs(5), 1.0));
+        assert!(r.due(off, t0, w(1.0)), "at start");
+        assert!(!r.due(off, t0 + Duration::from_secs(4), w(1.0)));
+        assert!(r.due(off, t0 + Duration::from_secs(5), w(1.0)));
         // Next wait is 10 s from that try.
-        assert!(!r.due(off, t0 + Duration::from_secs(14), 1.0));
-        assert!(r.due(off, t0 + Duration::from_secs(15), 1.0));
+        assert!(!r.due(off, t0 + Duration::from_secs(14), w(1.0)));
+        assert!(r.due(off, t0 + Duration::from_secs(15), w(1.0)));
         // On: the backoff resets; off again waits the first wait.
         let t1 = t0 + Duration::from_secs(100);
-        assert!(!r.due(None, t1, 1.0));
-        assert!(!r.due(off, t1 + Duration::from_secs(1), 1.0));
-        assert!(r.due(off, t1 + REMOTE_RETRY_FIRST, 1.0));
+        assert!(!r.due(None, t1, w(1.0)));
+        assert!(!r.due(off, t1 + Duration::from_secs(1), w(1.0)));
+        assert!(r.due(off, t1 + REMOTE_RETRY_FIRST, w(1.0)));
     }
 
     /// #6280 (13.1): a refused agent token is tried again 10 minutes (±20%) after the last try,
@@ -689,28 +688,20 @@ mod tests {
         let t0 = tokio::time::Instant::now();
         let mut r = RemoteRetry::new(t0);
         // The first try draws a short wait (-20%): 480 s.
-        assert!(r.due(Some(false), t0, 0.8));
+        assert!(r.due(Some(false), t0, w(0.8)));
         let refused = Some(true);
-        assert!(!r.due(refused, t0 + Duration::from_secs(5), 1.2));
-        assert!(!r.due(refused, t0 + Duration::from_secs(479), 1.2));
-        assert!(r.due(refused, t0 + Duration::from_secs(480), 1.2));
+        assert!(!r.due(refused, t0 + Duration::from_secs(5), w(1.2)));
+        assert!(!r.due(refused, t0 + Duration::from_secs(479), w(1.2)));
+        assert!(r.due(refused, t0 + Duration::from_secs(480), w(1.2)));
         // That try drew +20%: 720 s.
         let t1 = t0 + Duration::from_secs(480);
-        assert!(!r.due(refused, t1 + Duration::from_secs(719), 1.0));
-        assert!(r.due(refused, t1 + Duration::from_secs(720), 1.0));
+        assert!(!r.due(refused, t1 + Duration::from_secs(719), w(1.0)));
+        assert!(r.due(refused, t1 + Duration::from_secs(720), w(1.0)));
         // A new token works: on, then off for another reason waits the first wait.
         let t2 = t1 + Duration::from_secs(2000);
-        assert!(!r.due(None, t2, 1.0));
-        assert!(!r.due(Some(false), t2 + Duration::from_secs(4), 1.0));
-        assert!(r.due(Some(false), t2 + REMOTE_RETRY_FIRST, 1.0));
-    }
-
-    #[test]
-    fn jitter_stays_within_twenty_percent() {
-        for _ in 0..1000 {
-            let j = jitter();
-            assert!((0.8..=1.2).contains(&j), "{j}");
-        }
+        assert!(!r.due(None, t2, w(1.0)));
+        assert!(!r.due(Some(false), t2 + Duration::from_secs(4), w(1.0)));
+        assert!(r.due(Some(false), t2 + REMOTE_RETRY_FIRST, w(1.0)));
     }
 
     #[test]

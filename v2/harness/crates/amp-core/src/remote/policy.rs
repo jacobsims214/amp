@@ -31,7 +31,7 @@ pub const ENV_INSECURE_LOOPBACK: &str = "AMP_HARNESS_REMOTE_INSECURE_LOOPBACK";
 /// Turns remote control on when the interactive chat starts (`[remote] at_startup`, #6280).
 pub const ENV_AT_STARTUP: &str = "AMP_HARNESS_REMOTE_AT_STARTUP";
 /// The settings `[remote]` takes.
-pub const REMOTE_KEYS: &[&str] = &["enabled", "at_startup"];
+pub const REMOTE_KEYS: &[&str] = &["enabled", "at_startup", "device_approval"];
 
 fn truthy(v: &str) -> bool {
     matches!(
@@ -247,8 +247,9 @@ fn on_off(v: &str) -> Result<bool, String> {
     }
 }
 
-/// `[remote]` in a parsed config file, checked: a table of [`REMOTE_KEYS`], each a boolean.
-/// `None` when the file has no `[remote]`.
+/// `[remote]` in a parsed config file, checked: a table of [`REMOTE_KEYS`]; `enabled` and
+/// `at_startup` booleans, `device_approval` `"amp"` or `"keyboard"` (#6324). `None` when the file
+/// has no `[remote]`.
 pub fn remote_table(doc: &toml::Table) -> Result<Option<&toml::Table>, String> {
     let Some(remote) = doc.get("remote") else {
         return Ok(None);
@@ -263,7 +264,11 @@ pub fn remote_table(doc: &toml::Table) -> Result<Option<&toml::Table>, String> {
                 REMOTE_KEYS.join(", ")
             ));
         }
-        if !v.is_bool() {
+        if k == "device_approval" {
+            if !matches!(v.as_str().map(str::trim), Some("amp" | "keyboard")) {
+                return Err(format!("[remote] {k}: must be \"amp\" or \"keyboard\""));
+            }
+        } else if !v.is_bool() {
             return Err(format!("[remote] {k}: must be true or false"));
         }
     }
@@ -390,6 +395,13 @@ mod tests {
             resolve_at_startup(&none, Some("[remote]\nat_startup = \"yes\"\n"))
                 .unwrap_err()
                 .contains("[remote] at_startup")
+        );
+        assert_eq!(
+            resolve_at_startup(
+                &none,
+                Some("[remote]\ndevice_approval = \"keyboard\"\nat_startup = true\n")
+            ),
+            Ok(true)
         );
         assert!(
             resolve_at_startup(&none, Some("[remote]\nat_start = true\n"))

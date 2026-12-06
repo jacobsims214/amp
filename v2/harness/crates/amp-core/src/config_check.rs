@@ -558,8 +558,8 @@ fn check_workers(inputs: &Inputs) -> Vec<Problem> {
     }
 }
 
-/// `[remote]` (#6280): `enabled` and `at_startup`, booleans
-/// ([`crate::remote::policy::remote_table`]).
+/// `[remote]` (#6280): `enabled` and `at_startup` booleans, `device_approval` `"amp"` or
+/// `"keyboard"` ([`crate::remote::policy::remote_table`]).
 fn check_remote(inputs: &Inputs) -> Vec<Problem> {
     let Some(text) = &inputs.user_text else {
         return Vec::new();
@@ -893,7 +893,7 @@ mod tests {
         let d = dir("remote-keys");
         let r = run(
             &d,
-            Some("[remote]\nenabled = true\nat_startup = true\n"),
+            Some("[remote]\nenabled = true\nat_startup = true\ndevice_approval = \"keyboard\"\n"),
             None,
         );
         assert!(r.ok && r.problems.is_empty(), "{:?}", r.problems);
@@ -902,6 +902,9 @@ mod tests {
         let m = find(&r, "remote");
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!(m[0].key.as_deref(), Some("remote.at_startup"));
+        let r = run(&d, Some("[remote]\ndevice_approval = \"phone\"\n"), None);
+        let m = find(&r, "remote");
+        assert_eq!(m[0].key.as_deref(), Some("remote.device_approval"), "{m:?}");
         let r = run(&d, Some("[remote]\nat_start = true\n"), None);
         let m = find(&r, "remote");
         assert_eq!(m[0].key.as_deref(), Some("remote"), "{m:?}");
