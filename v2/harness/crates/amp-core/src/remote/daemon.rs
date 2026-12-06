@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
 };
 
@@ -106,7 +106,36 @@ struct SeqFile {
 
 /// Writes `bytes` to `path` atomically and durably: a 0600 temp file next to it, fsync, rename,
 /// fsync the directory.
+///
+/// The directory fsync is best-effort. The rename is what makes the update atomic; the directory
+/// fsync only makes the rename itself survive a power cut. Some filesystems (FUSE, virtiofs, 9p,
+/// grpcfuse bind mounts under Docker Desktop, some NFS) refuse it with EINVAL/ENOTSUP, and failing
+/// there would stop the daemon reserving seqs and saving last_seq for good. So once the rename has
+/// succeeded, a failed directory open or fsync is logged (warn the first time, debug after) and
+/// the write counts as done, as SQLite does. Errors from the temp write, its fsync and the rename
+/// still propagate, and only those leave the temp file to be removed.
 pub fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_durable_with(path, bytes, sync_dir)
+}
+
+/// fsyncs `dir` so a rename inside it is durable. A no-op off unix.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Whether a directory fsync failure has been logged at warn yet in this process.
+static DIR_SYNC_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// [`write_durable`] with the directory-sync step injected, so tests can make it fail.
+fn write_durable_with(
+    path: &Path,
+    bytes: &[u8],
+    sync_dir: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     let name = path
@@ -121,20 +150,25 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         o.mode(0o600);
     }
-    let result = (|| {
+    let replaced = (|| {
         let mut f = o.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
-        Ok(())
+        std::fs::rename(&tmp, path)
     })();
-    if result.is_err() {
+    if let Err(e) = replaced {
         let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    result
+    if let Err(e) = sync_dir(dir) {
+        if DIR_SYNC_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::debug!(error = %e, dir = %dir.display(), "remote: directory fsync failed after a durable write; continuing");
+        } else {
+            tracing::warn!(error = %e, dir = %dir.display(), "remote: this filesystem refused a directory fsync; daemon state is still written atomically but a rename may not survive a power cut (logged once)");
+        }
+    }
+    Ok(())
 }
 
 fn remove(path: &Path) {
@@ -446,6 +480,47 @@ mod tests {
         );
         assert!(blocked.reserve(5000).is_err());
         assert_eq!(blocked.seq_ceiling(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_refused_directory_fsync_after_the_rename_still_counts_as_written() {
+        let d = dir("dirsync");
+        let path = d.join("record.json");
+        write_durable(&path, b"old").unwrap();
+        let refused = || std::io::Error::from_raw_os_error(22); // EINVAL, as FUSE/virtiofs answer
+        write_durable_with(&path, b"new", |_| Err(refused())).unwrap();
+        write_durable_with(&path, b"newer", |_| Err(refused())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "no temp file is left behind");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_rename_still_fails_and_removes_the_temp_file() {
+        let d = dir("renamefail");
+        // A non-empty directory at the target makes the rename fail on every platform.
+        let path = d.join("record.json");
+        std::fs::create_dir_all(path.join("occupied")).unwrap();
+        let mut synced = false;
+        let err = write_durable_with(&path, b"x", |_| {
+            synced = true;
+            Ok(())
+        });
+        assert!(err.is_err());
+        assert!(
+            !synced,
+            "the directory is not synced when the rename failed"
+        );
+        assert!(
+            !d.join(".record.json.".to_string() + &std::process::id().to_string() + ".tmp")
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
