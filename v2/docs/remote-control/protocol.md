@@ -3,7 +3,9 @@
 **Status:** contract for milestone M1 (epic 165, story 402). Ticket #2369. Written 2026-10-25. Session limits
 amended by #2424 (2026-10-26): no idle limit or lifetime by default (section 12.5). The harness's outage cap and
 resync added by #2438 (2026-10-26, section 11). History from the harness (snapshot on attach, `history` /
-`history_page`) added within v1 by #6245 (2026-12-06, section 6.6).
+`history_page`) added within v1 by #6245 (2026-12-06, section 6.6). Remote slash commands, answers to ticket
+questions, attachments (`commands`, `slash`, `answer`, `attach`) and `stop` stopping a compaction added within v1
+by #6249 (2026-12-06, section 5.9).
 **Implemented by:** the Rust harness (`v2/harness`), the Go relay service amp-relay (`v2/amp-api/cmd/relay`,
 its own binary, image and Deployment since #2387; the code is shared in the `v2/amp-api` module) and the
 TypeScript web app (`v2/ui`). All three test suites load the shared vectors in
@@ -212,7 +214,7 @@ top-level member makes it `malformed`.
 | `seq` | integer | Section 5.3 | Section 6.1 |
 | `ts` | integer, ms | The sender's clock when signing | The sender's clock when signing |
 | `nonce` | string | 16 random bytes, b64u | 16 random bytes, b64u |
-| `op` | string | `prompt`, `stop`, `detach` (section 5.1); `history` when advertised (6.6) | `hello`, `status`, `chat_event`, `ack`, `refused`, `pair_result`, `bye` (section 6.2); `history_page` (6.6) |
+| `op` | string | `prompt`, `stop`, `detach` (section 5.1); `history` (6.6), `slash`, `answer`, `attach` (5.9) when advertised | `hello`, `status`, `chat_event`, `ack`, `refused`, `pair_result`, `bye` (section 6.2); `history_page` (6.6); `commands` (5.9.1) |
 | `body` | object | Per op, **unknown fields refused** | Per op, **unknown fields ignored** |
 | `sig` | string | Signed by the device key | Signed by the harness key |
 
@@ -238,18 +240,19 @@ Example (a prompt as the wire may carry it; member order on the wire doesn't mat
 | `op` | `body` (exactly these members) | Harness action | `ack.result` |
 |---|---|---|---|
 | `prompt` | `text`: string, 1..49152 UTF-8 bytes, not whitespace-only. `client_msg_id`: string per section 2. | **Idle:** starts a run with `text` as the user turn. **Busy:** appends it to the follow-up queue (section 5.4). The text is **always literal**: a leading `/` is never a slash command (R-M6, T-H-2). The harness tags the turn `[remote: <device name>]` in its local transcript and in the model context (R-M16). | `started` or `queued` |
-| `stop` | `{}` | Aborts the running turn, as Esc / `/abort` do, and **clears the follow-up queue**. Background (launched) workers keep running (AMP #2858); in await mode the turn's workers stop with it. Always allowed while the session is live, never rate limited below 120/min. | `done` |
+| `stop` | `{}` | Aborts the running turn, or else a compaction in progress, or else the plan-approval wait, as Esc / `/stop` do (5.9.6, #6249), and **clears the follow-up queue**. Background (launched) workers keep running (AMP #2858); in await mode the turn's workers stop with it. Always allowed while the session is live, never rate limited below 120/min. | `done` |
 | `detach` | `{}` | Ends remote control for this session, as `/remote off` does. The local session keeps running. The harness sends `bye {reason: "detached"}` and `DELETE`s the relay session. | `done` |
 
 **Reserved names.** A v1 M1 harness MUST refuse these with `unknown_op`. They are listed so that nobody reuses
-them with another meaning: `stop_worker`, `answer`, `set_model`, `cancel_queued` (M2); `approve_tool` (only if
+them with another meaning: `stop_worker`, `answer` (defined by #6249, 5.9.4), `set_model`, `cancel_queued` (M2); `approve_tool` (only if
 an ask path ever exists, R-S9). Anything not in the table above is refused with `unknown_op`. That includes every
 local-only action: config, providers and keys, MCP and repo trust, `/server`, `/open`, pairing, timeouts,
 policy and plan approval.
 
 A harness that supports more ops later advertises them in `hello.body.ops` (section 6.3). A browser MUST NOT send
 an op that the session's latest `hello.ops` doesn't list. The first such op is `history` (#6245, section 6.6.3):
-read-only, answered by a `history_page` event instead of an `ack`.
+read-only, answered by a `history_page` event instead of an `ack`. Then `slash`, `answer` and `attach` (#6249,
+section 5.9), which also add the `attachments` member to `prompt` when `attach` is advertised (5.9.5).
 
 ### 5.2 Command results
 
@@ -311,7 +314,9 @@ Exactly one refusal code results, the first check that fails. The vectors in `co
 12. `op` isn't on the allowlist → `unknown_op`
 13. `body` doesn't match the op's schema exactly → `invalid_body`
 14. The rate limit is exceeded (section 10) → `rate_limited`; a full queue → `queue_full`
-15. Accept: act, then send an `ack`.
+15. The op's own state checks, in the order its section lists them: `slash` (5.9.2), `answer` (5.9.4),
+    `attach` and `prompt.attachments` (5.9.5), `history` (6.6.3)
+16. Accept: act, then send an `ack` (or, for `history`, a `history_page`; for a middle `attach` chunk, nothing).
 
 For codes from step 2 onwards, the harness sends a `refused` event when it could parse `device_id` and `seq`
 (`ref` is null otherwise). It writes a local log line with no payload. It MAY rate-limit `refused` events to
@@ -346,6 +351,257 @@ It MUST NOT change the command. It forwards the received bytes after `json.Compa
 everything else byte-identical) as one SSE `data:` line. It doesn't check `seq` or `nonce`, and it doesn't check
 the op body beyond the size limits and the per-op rate limits.
 
+### 5.9 Slash commands, answers and attachments (#6249)
+
+Three command ops and one event op that bring the remote page closer to the TUI (KB
+`discoveries/remote-control-tui-input-inventory.md`) and to Claude Code's Remote Control (KB
+`discoveries/remote-control-claude-code-remote-control.md`). They are additive within v1 (section 13), exactly like
+`history` (6.6): a harness that has them lists `slash`, `answer` and `attach` in `hello.ops`, and a browser MUST
+NOT send one the session's latest `hello.ops` doesn't list. With an older harness the page keeps today's
+behaviour: a typed `/…` is sent as prompt text, and there are no answers or attachments.
+
+A harness that supports all of them advertises
+`"ops": ["prompt", "stop", "detach", "history", "slash", "answer", "attach"]`. Each one is advertised on its own;
+a harness MAY ship them one at a time.
+
+#### 5.9.1 The `commands` event: what the browser may run
+
+| `op` | `device_id` | `body` |
+|---|---|---|
+| `commands` | null | `{commands: [{name, usage, summary, args: "none"\|"optional"\|"required"}], local_only: [name]}` |
+
+- `commands`: the slash commands this harness runs for a remote device, a subset of the remote-safe allowlist
+  (5.9.3). `name` is without the `/` (`compact`), `^[a-z][a-z0-9_-]{0,31}$`. `usage` (≤ 80 chars, e.g.
+  `/compact [instructions]`) and `summary` (≤ 120 chars) are display text for the browser's `/` menu and its
+  `/help`. `args` says whether the command takes an argument remotely.
+- `local_only`: the names of the TUI's commands that are local-only (5.9.3), so the browser can say "`/connect`
+  works only at the laptop" instead of sending it. Display only: the harness refuses them anyway.
+- At most 64 entries in each list. Unknown members are ignored as for every event.
+- **When.** The harness sends `commands` right after every `hello` (every connection of the command stream) and
+  again whenever the list changes (for example after `/reload`). A harness that advertises `slash` MUST send it.
+- **The relay keeps the latest `commands` in the snapshot slot**, next to `hello` and `status` (section 11), and
+  sends it in the `snapshot` frame after them (8.3), so an attaching viewer always has it. It is still a normal
+  event in the ring too. The browser treats an older `commands` like an older `status` (ignored, section 15).
+- A browser MUST NOT send `slash` for a name that isn't in its latest `commands.commands`. It runs `/help` itself
+  from the list, and it maps a typed `/stop` or `/abort` to the `stop` op (never `slash`). Anything else that
+  starts with `/` and isn't listed: the browser tells the person it is local-only or unknown, and offers to send
+  the text as a plain prompt instead (a prompt's text is always literal, 5.1).
+
+#### 5.9.2 The `slash` command
+
+| `op` | `body` (exactly these members) | Harness action | `ack.result` |
+|---|---|---|---|
+| `slash` | `name`: string per 5.9.1. `args`: string or `null`, ≤ 4096 UTF-8 bytes; for every command but `compact` ≤ 256 bytes with no line break. | Runs the command through the same handler as typed in the TUI (`Shell::command`), within the rules of 5.9.3, with its text output captured instead of drawn in a panel. | `done` (`output` set for commands that print), or `started` for `compact` |
+
+- **The closed set.** The harness runs only commands that are on the remote-safe allowlist **of this document**
+  (5.9.3) and in its own `commands` event, with the argument forms the table allows. Adding a command to the TUI
+  never makes it remote; adding it here does. Everything else is refused: `local_only` for a command or argument
+  form listed as local-only, `unknown_command` for any other name.
+- **Output.** A command that prints (the TUI shows a panel or notice) answers with `ack {result: "done", output}`,
+  where `output` is the same text as plain text: ≤ 16 KiB (cut on a UTF-8 boundary, ending in `…` when cut),
+  redacted before it is cut (R-M11), rendered as untrusted text (R-M10), no ANSI codes. `ack.output` is a member
+  added to `ack` within v1 (6.2): `null` for every other ack. The browser shows it only to the device the ack is
+  for, under the command it ran.
+- **Effects** show up as the usual events for every viewer: `status` (model, ticket, project), `compaction`
+  chat events, `worker_status`. The harness also tells every viewer and the TUI what ran: a `chat_event`
+  `notice {level: "info", code: "remote_slash", text: "/<name> <args, first 80 chars> (from <device name>)"}`.
+- **Busy.** The commands marked "idle only" in 5.9.3 are refused with `busy` while a run or a compaction is in
+  progress. The browser may offer to retry after the run ends; the harness never queues a slash command.
+- **Failure.** A command that ran but failed (an AMP call refused, a model id that doesn't exist) is still an
+  `ack {result: "done"}`, with the TUI's error text as `output`, as typed. `invalid_args` is only for an argument
+  the table doesn't allow.
+
+#### 5.9.3 The remote-safe allowlist
+
+Picked from the TUI's 25 commands (`amp-tui/src/slash.rs`, inventory section 5). The test for **remote-safe**:
+the command acts on this chat session or reads state, the same as a prompt to the manager could; it doesn't
+change who or what is trusted, doesn't touch secrets or the laptop's own config, and doesn't end or swap the
+local chat.
+
+| Command | Remote argument forms | Remote effect | Idle only |
+|---|---|---|---|
+| `compact` | none, or instructions (≤ 4096 bytes, may hold line breaks) | Summarizes older turns as typed: `compaction {active: true, manual: true}` … `{active: false}`. `ack {result: "started"}` | yes |
+| `usage` | none | `output`: tokens, cost and compaction info, as `/usage` | no |
+| `model` | none; `roles`; `<provider>/<model>` | none: `output` lists the models this chat can switch to (the picker's rows as text). `roles`: `output` lists the role models, read-only. `<provider>/<model>`: switches **this chat's** model, as typed; the next `status` shows it | switch: yes |
+| `ticket` | none; `<id>`; `none` | Shows, switches or clears the current ticket; the next `status` shows it | no |
+| `project` | none; `<id>` | Shows the project, or switches this chat to it, as typed | no |
+| `workers` | none | `output`: the workers panel as text (the chips are `worker_status`) | no |
+| `questions` | none | `output`: the open ticket questions as text. Answering is the `answer` op (5.9.4) | no |
+| `plan` | none | `output`: plan approval state, epics and stories. Approving stays in the AMP web UI | no |
+| `amp` | none | `output`: the AMP connection panel (server, user, MCP health) | no |
+| `mcp` | none | `output`: MCP server health. Every action form (restart, enable, trust …) is local-only | no |
+| `agents`, `skills` | none; `<name>` | `output`: the info panel as text, read-only | no |
+| `reload` | none | Reloads agents, skills, models and MCP config from disk, as typed; then a new `commands` event | yes |
+
+**Local-only** (listed in `commands.local_only`, refused with `local_only`), and why:
+
+| Command / form | Why it stays at the laptop |
+|---|---|
+| `connect` | Provider keys and secrets: hidden entry at the keyboard only; secrets never cross the relay (R-M11) |
+| `remote` (all forms: pair, devices, revoke, off) | Who may drive the session is decided at the laptop or in the AMP web UI, never by a device (R-M2; section 7). `detach` is the device's own way to leave |
+| `server` | Switches the AMP origin the remote link itself is bound to |
+| `config` (incl. `config thinking`) | The laptop's settings. The thinking display is a per-view choice the browser makes itself |
+| `model <role> …` | Writes role models to the harness config (the switch above only changes this chat) |
+| `mcp <action> …` | Starts, enables or trusts MCP servers: code that runs on the laptop, and repo trust (5.1) |
+| `sessions` | Resumes another saved chat under every viewer; history (6.6) assumes one session file per remote session |
+| `quit`, `exit`, `q` | Ends the local chat (and a 24/7 container's daemon). A device leaves with `detach` |
+| `open` | Opens a browser on the laptop; the page opens AMP links itself |
+| `worker`, `close`, `help`, `?` | TUI views. Worker watching from the page is a separate feature; `help` is drawn by the browser from `commands` |
+| `abort`, `stop` | Not commands remotely: the browser sends the `stop` op (5.1, 5.9.6) |
+
+#### 5.9.4 Questions and the `answer` command
+
+**What a device can answer.** Only **ticket questions**: AMP tickets in the chat's project that a worker
+blocked with a question (`amp_block_task`), the ones the TUI's `/questions` lists and answers. The harness
+answers them in AMP as the session's owner, the same call the TUI's `/questions` makes.
+
+**What stays local-only, and why:**
+- **Self-management confirms** (the manager writing agents, skills or MCP config; `amp-core/src/approval.rs`):
+  they widen what the agent itself can do, so they need a person at the keyboard who can read the cut detail
+  (`v`), with the 750 ms arm window against type-ahead. A device signature is weaker than that today: until the
+  per-prompt step-up (R-S3, section 15 "Residual risk") exists, any script on the AMP origin could sign with the
+  device key. With no confirmer at the laptop (headless, or nobody answers in 120 s) the write is denied, as now.
+- **Pairing y/N** (7.5): a device never approves trust for itself or another device. Decision
+  `decisions/remote-control-v2-design-2026-12-06.md` section 3 moves device approval to the AMP web UI, which is
+  a web UI action, not an `answer`.
+- **Plan approval and human-ticket approval**: people approve in the AMP web UI, as for the TUI
+  (`status.plan_approval` is counts only).
+- **The TUI's stop-worker confirm** isn't a question: it confirms the TUI's own key action. A remote
+  `stop_worker` stays reserved (5.1).
+- **Tool-permission prompts** don't exist: the role policy `ask` is a deny (`approval.rs`), so there is nothing to
+  forward.
+
+**The `questions` ChatEvent** (added to 6.4) tells every viewer what is open:
+
+| `type` | Members (besides `type`) |
+|---|---|
+| `questions` | `items: [{question_id, kind: "ticket_question"\|"local_confirm", answerable: boolean, task_id: integer\|null, title: string\|null, text, options: [{label, consequence: string\|null}], recommended: integer\|null, asked_at_ms: integer\|null}]` |
+
+- A snapshot, like `queue`: sent when the set or the content changes (the harness polls AMP as the TUI's board
+  does), and empty (`items: []`) when nothing is open. The latest history page (6.6.4, item 3) carries it when it
+  isn't empty.
+- `question_id`: harness-chosen, `^[A-Za-z0-9_-]{1,64}$`, opaque to the browser (for example `tq_6249`).
+- `ticket_question`: `answerable: true`; `task_id`, `title` (≤ 200 chars) and `text` (≤ 4096 bytes, the
+  question) come from AMP; `options` (≤ 4) and `recommended` (0-based) as the worker gave them, else `[]` and
+  `null`.
+- `local_confirm`: a self-management confirm is waiting at the laptop. `answerable: false`, `task_id`, `title`
+  and `recommended` `null`, `options: []`, and a fixed `text` ("The agent is asking to change its own setup.
+  Answer at the laptop."): the detail stays local, because it can hold config values. The page shows it as
+  "waiting at the laptop" with no buttons, so the person knows why the run is paused.
+- Like every ChatEvent, the texts are untrusted (R-M10). The page draws its own buttons from `options`, never
+  from the text, and says the question is from a worker on the ticket.
+
+**The command:**
+
+| `op` | `body` (exactly these members) | Harness action | `ack.result` |
+|---|---|---|---|
+| `answer` | `question_id`: string. `option`: integer or `null`, the 0-based index into the item's `options`. `text`: string or `null`, 1..4096 UTF-8 bytes. At least one of `option` and `text` is non-null. | Answers the question in AMP as the owner: the chosen option as `Chose: <label>`, the text as the answer, or both (the label first). The TUI shows a notice that the device answered. | `done`, once AMP accepted it |
+
+Refusals (added to 9.2), after the checks of 5.6:
+- `unknown_question`: no open question has that id (also a ticket that has left the question state).
+- `local_only`: the question isn't `answerable` (a `local_confirm`).
+- `invalid_body`: an `option` outside `options`, or both members null.
+- `answer_failed`: AMP refused the answer or couldn't be reached; `message` says which, without the answer.
+  The browser keeps the person's answer so they can send it again.
+
+Each answer is an "other op" (section 10). When AMP accepts it, the next `questions` event drops the item for
+every viewer.
+
+#### 5.9.5 Attachments: the `attach` command
+
+A device uploads a file or image to the **harness**, in chunks, through the signed command path; a later prompt
+names it. The relay forwards the chunks like any command and never stores, buffers or logs their content (D3):
+AMP stays storage-free.
+
+| `op` | `body` (exactly these members, per `phase`) | Harness action | `ack.result` |
+|---|---|---|---|
+| `attach` | `phase: "start"`, `upload_id`, `name`, `mime`, `size`, `sha256` | Checks the limits and opens the upload | `started` |
+| `attach` | `phase: "chunk"`, `upload_id`, `index`, `data` | Appends the chunk; on the last one checks size and hash and completes the upload | none for a middle chunk; `done` for the last one |
+| `attach` | `phase: "cancel"`, `upload_id` | Drops the upload (in progress or completed and not yet sent with a prompt) and deletes its file | `done` |
+
+Fields:
+- `upload_id`: browser-chosen, `^[A-Za-z0-9_-]{1,64}$`, unique per device for the remote session.
+- `name`: the file's name as the person sees it, 1..255 UTF-8 bytes. Display text only (below for the name on disk).
+- `mime`: the browser's media type, `^[a-z0-9.+-]+/[a-z0-9.+-]+$`, ≤ 100 chars. A hint: the harness sniffs the
+  content itself.
+- `size`: integer, 1..10 485 760 (10 MiB).
+- `sha256`: b64u(SHA-256 of the whole file), 43 chars.
+- `index`: integer, 0-based; chunk `i` holds bytes `[i × 40960, …)`.
+- `data`: b64u of the chunk's bytes: **exactly 40 960 bytes** (40 KiB), except the last chunk, which holds the
+  rest (1..40 960 bytes). 40 KiB is 54 614 b64u chars, so a chunk command stays under the 64 KiB command
+  envelope (5.6 step 1) with room for the other members. A file of 10 MiB is 256 chunks.
+
+Rules:
+- **Order.** The browser sends one upload's chunks in order, the next one only after the relay's `202` for the
+  previous one (so they reach the harness in order and pass the seq check of 5.3), and at most one upload's
+  chunks at a time per device. The harness needs `index` to be exactly the next one; anything else
+  (a gap, a repeat, a wrong length) is `bad_chunk`.
+- **Acks.** Middle chunks get no `ack`: a 10 MiB upload would otherwise put 256 acks in the relay's 200-event ring
+  and push the live chat out of it. The `start` and the last chunk are acked. Any failure is a `refused`, and a
+  refused chunk ends the upload: the harness deletes it, later chunks get `unknown_upload`, and the browser
+  starts again with a new `upload_id`.
+- **Completion.** When the bytes received reach `size`, the harness checks `sha256`: a mismatch is
+  `upload_mismatch` (and the upload is dropped); a match makes the upload **ready**, and the last chunk is acked
+  `done`.
+- **Timeouts.** An upload with no chunk for 120 s is dropped. A ready upload that no prompt names within 1 hour,
+  or when the remote session ends, is deleted.
+- **Limits** (also in section 10), checked at `start`: `size` ≤ 10 MiB (`upload_too_large`); at most 1 upload in
+  progress per device, 8 ready-but-unsent uploads per session and 100 MiB of upload files on disk per remote
+  session (`upload_quota`). Rates: `start` and `cancel` are "other ops"; chunks have their own limit of
+  **300 a minute per session, burst 20** (about 200 KiB/s; a 10 MiB file in under a minute), relay and harness.
+- **Where the harness stores it.** In its own state directory, never in the repo (uploads must never land in a
+  commit): `<state>/uploads/<chat session id>/<upload_id>-<safe name>`, the directory 0700, the file 0600, written
+  as `<…>.part` and renamed when ready. `<state>` is the harness's state directory (`$XDG_STATE_HOME/amp-harness`,
+  `~/.local/state/amp-harness` by default; the agent container's state volume). The safe name is the last path
+  component of `name` with every character outside `[A-Za-z0-9._-]` replaced by `_`, no leading `.`, cut to
+  100 bytes (`file` when nothing is left). The harness MUST let the agent's file tools read this directory,
+  read-only, even where they are otherwise confined to the working directory. A file the model has been told
+  about is kept for the chat session's life, and the harness SHOULD delete a chat session's uploads 7 days after
+  its last turn.
+- **Images.** An upload is an **image** when its sniffed content is PNG, JPEG, GIF or WebP, whatever `mime`
+  says; anything else is a file (an SVG is a file).
+
+**Referencing uploads in a prompt.** When `attach` is advertised, `prompt` takes one more member,
+`attachments`: an array of 0..4 `upload_id`s of this device's ready uploads. A browser MUST NOT send the member
+to a harness that doesn't advertise `attach` (that harness would refuse the body), and a harness that advertises
+`attach` accepts `prompt` with or without it. With at least one attachment, `text` may be empty (`""`); without
+any, the rules of 5.1 are unchanged. Refusals: `unknown_upload` for an id that isn't a ready upload of this
+device (in progress, dropped, already sent, another device's), and the whole prompt is refused, so nothing is
+half-sent.
+- The prompt **claims** its uploads at once, also when it is queued (5.4): they can't be named again. The
+  uploads of a queued prompt that `stop` drops are deleted like unsent ones (1 hour, or the end of the remote
+  session).
+- **The user turn** the model gets is the prompt's text (with its `[remote: <device>]` tag, 5.1), followed by
+  one line per attachment: `[attached: <name> (<mime>, <size> bytes) at <absolute path>]`, the model's way to
+  read the file with its tools (as Claude Code passes files as `@` references and saves photos under
+  `~/.claude/uploads/`).
+- **An image** is also given to the model as an image in the same user turn when the chat's model takes image
+  input (the harness's model catalogue says so) and the image is within the provider's image limits (the
+  harness MAY scale it down to fit). Otherwise the model gets the path line only, and the harness sends
+  `notice {level: "info", code: "attachment_not_shown", text: "<name>: the model got the file's path, not the
+  image."}`.
+- **On the wire back**, `user_message` gets the member `attachments: [{upload_id, name, mime, size, image:
+  boolean}]|null` (added to 6.4 within v1; `null` without attachments, and in history unless the harness can read
+  the `[attached: …]` lines back from the session file). `user_message.text` has no `[attached: …]` lines, as it
+  has no `[remote: …]` tag; the page draws the attachments from the member, by name, never by loading the file.
+  Nothing sends a file's content back to the browser.
+- A queued prompt's `queue` item is unchanged; its `preview` is the text.
+
+#### 5.9.6 `stop` also stops a compaction
+
+`stop` (5.1) now does what the local Esc and `/stop` do (inventory section 3; before #6249 it checked only for a
+running reply, so a remote stop didn't stop a `/compact`): in this order, it
+
+1. aborts the running reply, if there is one;
+2. stops a compaction in progress, manual (`/compact`, local or `slash`) or automatic: the context stays as it was
+   before the compaction, and the harness sends `compaction {active: false, manual}` and
+   `notice {level: "info", code: null, text: "Compaction stopped."}`;
+3. otherwise stops the plan-approval wait;
+
+and in every case clears the follow-up queue. It is still `ack {result: "done"}`, always allowed while the session
+is live. A harness that advertises `slash` MUST implement this (a browser offers `/compact` only then); a
+harness that doesn't advertise it SHOULD.
+
 ## 6. Events (harness to browser)
 
 ### 6.1 `seq` for events
@@ -367,11 +623,12 @@ the op body beyond the size limits and the per-op rate limits.
 | `hello` | null | Section 6.3 | On every connection of the commands stream (first connect and reconnect) |
 | `status` | null | The `status` object of section 6.3 | When the status changes, no more than once a second, and at least every 60 s |
 | `chat_event` | null | A ChatEvent (section 6.4) | Transcript activity |
-| `ack` | The command's device | `{ref: {device_id, seq}, op, result: "started"\|"queued"\|"done", prompt_id: string\|null, queue_position: integer\|null}` | A command was accepted |
+| `ack` | The command's device | `{ref: {device_id, seq}, op, result: "started"\|"queued"\|"done", prompt_id: string\|null, queue_position: integer\|null, output: string\|null}` | A command was accepted. `output` (#6249, additive) is a `slash` command's text (5.9.2), else `null` |
 | `refused` | The command's device, or null | `{ref: {device_id, seq}\|null, op: string\|null, code, message, last_seq: integer\|null}` | A command was refused (codes in 9.2) |
 | `pair_result` | The requesting device | `{pairing_id, result: "accepted"\|"rejected"\|"failed"\|"expired"\|"locked", code: string\|null, tries_left: integer\|null, pinned_until_ms: integer\|null}` | Section 7.5 |
 | `bye` | null | `{reason}`. The reasons are in section 12.2. | The harness is ending remote control |
 | `history_page` | The requesting device | Section 6.6.6 | The answer to a `history` command (#6245) |
+| `commands` | null | Section 5.9.1 | After every `hello`, and when the remote slash list changes (#6249) |
 
 **Field presence in event bodies.** Every member listed is always present. A member typed `X|null` is `null`
 when it doesn't apply (never omitted). This keeps the JCS form identical across serde, Go structs and TS. A
@@ -464,7 +721,7 @@ harness keeps `run --json` unchanged (decision section 9).
 
 | `type` | Members (besides `type`) | Source in the harness |
 |---|---|---|
-| `user_message` | `prompt_id`, `text`, `origin: "local"\|"remote"`, `device_id: string\|null`, `device_name: string\|null` | The `Shell` starts a run (local or remote prompt). `text` has no `[remote: …]` tag; the UI renders origin from the fields. |
+| `user_message` | `prompt_id`, `text`, `origin: "local"\|"remote"`, `device_id: string\|null`, `device_name: string\|null`, `attachments: [{upload_id, name, mime, size, image}]\|null` | The `Shell` starts a run (local or remote prompt). `text` has no `[remote: …]` tag and no `[attached: …]` lines; the UI renders origin and attachments from the fields. `attachments` is #6249's (5.9.5, additive). |
 | `run_start` | `run_id`, `prompt_id` | A run starts |
 | `message_start` | `message_id`, `model`, `provider` | `AgentEvent::MessageStart` (assistant) |
 | `text_delta` | `message_id`, `delta` | `MessageUpdate` / `TextDelta`, coalesced about every 100 ms |
@@ -477,6 +734,7 @@ harness keeps `run --json` unchanged (decision section 9).
 | `notice` | `level: "info"\|"warn"\|"error"`, `code: string\|null`, `text` | Notices the TUI shows: MCP hub changes, approval refusals, repeat guard, "Stopped.", offline. Code `events_dropped` (`warn`) marks a gap: the harness dropped events at this point (section 11, #2438) |
 | `queue` | `items: [{prompt_id, origin, device_id: string\|null, preview}]` | The follow-up queue changed. `preview` is the first 80 chars. |
 | `worker_status` | `workers: [{task_id, name, role, state: "running"\|"done"\|"failed"\|"stopped"\|"blocked", model: string\|null, started_at_ms: integer\|null, ended_at_ms: integer\|null, usage: {…}\|null, context_tokens: integer\|null, context_window: integer\|null, epic: string\|null, story: string\|null, ticket_state: string\|null}]` | A snapshot from `Supervisor::workers()` when the roster changes (also when a worker's tokens change). M1 shows read-only chips. The members after `started_at_ms` are #2388's (below). |
+| `questions` | `items: [{question_id, kind, answerable, task_id, title, text, options, recommended, asked_at_ms}]` | #6249, section 5.9.4. The open ticket questions, and a self-management confirm waiting at the laptop; a snapshot, like `queue` |
 | `compaction` | `active: boolean`, `manual: boolean` | #2388. The harness started (`active: true`) or finished (`false`) compacting the context; `manual` when the person asked for it, else automatic (the context crossed its threshold). The TUI shows `Auto-compacting…` / `Compacting context…` in its status slot meanwhile; the UI shows the same while the latest compaction is active. |
 
 A browser that receives an unknown `type` ignores it (it may log it in development). It is not an error.
@@ -603,7 +861,7 @@ What it holds, in chronological order:
    `tool_end` hasn't been sent yet. Live events after the page then continue these ids seamlessly. (The
    harness has this tail from its chat feed; the file only has the run's finished messages.)
 3. The current live state, each as its latest value: `queue` (when not empty), `worker_status` (when there are
-   chips), `compaction {active: true}` (only while one runs).
+   chips), `questions` (when not empty, 5.9.4), `compaction {active: true}` (only while one runs).
 
 **How the browser applies it** (5.7 step 10 for this op): events are applied in seq order anyway, so when the
 page's seq comes up the browser **replaces the transcript** built from `chat_event`s with seq ≤ `through_seq`
@@ -984,7 +1242,8 @@ Auth: the connect token. Body `{"events": [envelope, …]}`: 1-64 envelopes, ≤
 The relay checks each envelope in order:
 
 - section 5.7 steps 1-7, with the registered harness key
-- `device_id` is null except on `ack`, `refused`, `pair_result` and `history_page`
+- `device_id` is null except on `ack`, `refused`, `pair_result` and `history_page` (`commands` is null, like
+  `status`)
 - the seq is contiguous
 
 Responses:
@@ -1000,7 +1259,7 @@ Responses:
 - `410 session_ended`
 
 The relay appends accepted envelopes to the buffer (section 11) and fans them out to viewers. It keeps the
-latest `hello` and `status` in the snapshot slot. A `history_page` is the exception: it is fanned out to the
+latest `hello`, `status` and `commands` (#6249, 5.9.1) in the snapshot slot. A `history_page` is the exception: it is fanned out to the
 attached viewers only, never buffered (section 6.6.6).
 
 #### `POST /relay/v1/sessions/:id/heartbeat`
@@ -1107,7 +1366,8 @@ Frames, in this order:
 
 1. `retry: 3000`
 2. `event: relay` with `{"type": "attached", "online": bool, "oldest_seq": n|null, "latest_seq": n|null}`
-3. `event: snapshot` with the latest `hello` envelope, then the latest `status` envelope, when the relay has them
+3. `event: snapshot` with the latest `hello` envelope, then the latest `status` envelope, then the latest
+   `commands` envelope (#6249), when the relay has them
 4. If the requested start is below `oldest_seq`: `event: relay` with
    `{"type": "gap", "requested_seq": n, "oldest_seq": m}`. The UI shows "Earlier messages aren't available."
 5. Buffered events: `id: <seq>`, `event: envelope`, `data: <envelope>`
@@ -1134,7 +1394,13 @@ The body is one envelope, ≤ 64 KiB.
 - `410 session_ended`
 
 Audit: `remote.prompt` (`{len, sha256}` of the text, never the text), `remote.stop`, `remote.detach`, and
-`remote.refused` for refusals, sampled at 1 per minute per session and code.
+`remote.refused` for refusals, sampled at 1 per minute per session and code. #6249 (5.9): `remote.slash`
+(`{name}`, never the args), `remote.answer` (`{len}` of the text, never the text or the question id), and
+`remote.attach` once per upload, on `start` (`{size}`, never the name or content; chunks are not audited).
+
+Rate limits (#6249): `slash`, `answer`, `attach` `start` and `cancel` count as other ops; `attach` chunks have
+their own bucket (section 10). The relay reads `body.phase` for that and nothing else of the body. A chunk command
+is ≤ 64 KiB like any other, and the relay keeps nothing of it after forwarding.
 
 #### `POST /api/sessions/:id/pair`
 
@@ -1233,7 +1499,10 @@ so the flag is a new member there:
 `too_large`, `malformed`, `unsupported_version`, `unsupported_alg`, `wrong_session`, `wrong_harness`,
 `unknown_device`, `device_expired`, `bad_signature`, `stale_ts`, `replayed_nonce`, `seq_not_increasing`,
 `unknown_op`, `invalid_body`, `rate_limited`, `queue_full`, `internal_error`; for `history` (#6245, 6.6.3):
-`bad_cursor`, `history_unavailable`.
+`bad_cursor`, `history_unavailable`; for `slash` (#6249, 5.9.2): `unknown_command`, `local_only`,
+`invalid_args`, `busy`; for `answer` (5.9.4): `unknown_question`, `local_only`, `answer_failed`; for `attach`
+and `prompt.attachments` (5.9.5): `upload_too_large`, `upload_quota`, `unknown_upload`, `bad_chunk`,
+`upload_mismatch`.
 
 ### 9.3 Pairing (`pair_result.code`)
 
@@ -1281,6 +1550,16 @@ Clients MUST treat an unknown `code` as a generic failure of that HTTP status. N
 | `history` command | `limit` 1..500 ChatEvents; ≤ 20/min per device (harness MAY refuse more); counts as an "other op" | harness, relay |
 | `history_page` event | ≤ 512 KiB envelope; ≤ `limit` and ≤ 500 ChatEvents; at least one whole entry; never buffered by the relay | harness, relay |
 | History cursor | `^[A-Za-z0-9_-]{1,128}$`, opaque, valid for the remote session's life | harness |
+| `slash` args | ≤ 4096 bytes for `compact`; ≤ 256 bytes, one line, for the others (#6249) | harness |
+| `slash` output (`ack.output`) | ≤ 16 KiB plain text | harness |
+| `commands` event | ≤ 64 commands and ≤ 64 local-only names; kept in the relay's snapshot slot | harness, relay |
+| `answer` text | 1..4096 bytes; ≥ one of `option`, `text` | harness |
+| `questions` ChatEvent | `title` ≤ 200 chars, `text` ≤ 4096 bytes, ≤ 4 options | harness |
+| Attachment file | ≤ 10 MiB (10 485 760 bytes); images are sniffed PNG/JPEG/GIF/WebP | harness |
+| `attach` chunk | exactly 40 960 bytes before b64u (the last one 1..40 960), in order, one in flight per device | browser, harness |
+| `attach` chunk rate | 300/min per session, burst 20 (own bucket; `start`/`cancel` are other ops) | relay, harness |
+| Uploads | 1 in progress per device; 8 ready-but-unsent per session; 100 MiB on disk per remote session; ≤ 4 per prompt | harness |
+| Upload timeouts | 120 s without a chunk drops it; a ready upload no prompt names is deleted after 1 h or at the session's end | harness |
 | Envoy `/relay/` | The command stream: `timeout: 0s`, `idle_timeout: 120s` (`relay.streamIdleTimeout`), `max_stream_duration: 12h` (`relay.maxStreamDuration`, per stream: the harness reopens it); the other calls `timeout: 30s` (`relay.requestTimeout`) | Helm |
 | Envoy `/api/sessions/` | `…/events` as the command stream; the other calls `timeout: 30s` | Helm |
 
@@ -1298,7 +1577,8 @@ streams, so a deployment that puts Traefik in front of AMP sets it to 0 (KB how-
 ## 11. Buffering, resume and presence
 
 - The relay keeps one ring per session: the newest events within **200 events / 2 MiB / 10 minutes**, evicting
-  the oldest first. The latest `hello` and `status` are kept outside the ring (the snapshot slot).
+  the oldest first. The latest `hello` and `status`, and since #6249 the latest `commands` (5.9.1), are kept
+  outside the ring (the snapshot slot).
 - **Which service serves what (#2387).** The relay is its own service, **amp-relay** (`cmd/relay`, image
   `amp-relay`, Deployment `amp-relay`), sharing the database and the Go packages with amp-api:
 
@@ -1439,13 +1719,18 @@ harness_host, op}`. **No prompt text, tool output or secrets.**
 | `remote.stop` | Forwarded stop | Best effort |
 | `remote.refused` | Relay refusal (sampled) | Best effort |
 | `remote.policy.set` | Org PUT | Best effort |
+| `remote.slash` | Forwarded `slash` (`{name}`, #6249) | Best effort |
+| `remote.answer` | Forwarded `answer` (`{len}`) | Best effort |
+| `remote.attach` | Forwarded `attach` `start` (`{size}`) | Best effort |
 
 amp-relay writes these rows only through the database function `relay_record_audit` (#2399): it accepts only the
 actions above that the relay records (not `remote.policy.set` or `remote.kill`), about a session the actor owns,
 with the detail members above (`len`, `sha256`, `reason`, `code`, `channel`, `devices`, `sessions` too) as
 short scalars, and fills the email, org, project, target and summary itself. The relay's database role can't
 insert into `audit_log` or the webhook outbox. amp-api's webhook dispatcher takes the relay's rows from
-`relay_audit_outbox` and renders and signs their deliveries from the stored row.
+`relay_audit_outbox` and renders and signs their deliveries from the stored row. #6249's `remote.slash`,
+`remote.answer` and `remote.attach` (with the detail members `name` and `size`) must be added to the actions
+the function accepts.
 
 The harness also keeps a local log of remote ops (op, device, time, result), with no payloads.
 
@@ -1495,6 +1780,9 @@ before the restart keep working without pairing again, because pins belong to th
   - new HTTP response members
   - new error codes (treated generically)
   - new command ops, **only** when the harness advertises them in `hello.ops`
+  - a new member in an existing command's body, **only** under an advertised op that defines it: `prompt`'s
+    `attachments` exists only when `attach` is in `hello.ops` (#6249, 5.9.5), so a harness that predates it
+    never receives it
 - **Breaking** (needs `v: 2`): any change to the signing input, canonicalization, the envelope members, the
   meaning of an existing field, or the strictness of command bodies.
 - **Harness leg URL versioning:** `/relay/v1/`. A future `/relay/v2/` may live alongside it. Register negotiates
@@ -1622,6 +1910,36 @@ sequenceDiagram
   B->>B: prepend, keep the scroll position
 ```
 
+### 14.3b Slash command, answer and attachment (#6249)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant R as Relay
+  participant H as Harness
+  R-->>B: snapshot(hello{ops: [..., slash, answer, attach]}, status, commands{commands, local_only})
+  B->>R: POST commands {op: slash, body: {name: "usage", args: null}}
+  R->>H: event: command
+  H->>H: 5.6 checks; "usage" is on the allowlist and in commands; run it, capture the text
+  H->>R: events [chat_event notice{code: remote_slash}, ack done {output: "..."}]
+  R-->>B: event: envelope ... (the page shows the output under the command)
+  H->>R: events [chat_event questions{items: [{question_id: "tq_6249", answerable: true, options}]}]
+  B->>R: POST commands {op: answer, body: {question_id: "tq_6249", option: 0, text: null}}
+  H->>H: answer in AMP as the owner ("Chose: <label>")
+  H->>R: events [ack done, chat_event questions{items: []}]
+  B->>R: POST commands {op: attach, body: {phase: start, upload_id: "u1", name, mime, size, sha256}}
+  H->>R: events [ack started]
+  loop chunks 0..n-1, each after the previous one's 202
+    B->>R: POST commands {op: attach, body: {phase: chunk, upload_id: "u1", index, data}}
+    R->>H: event: command (middle chunks get no ack)
+  end
+  H->>H: size and sha256 match, the file is ready in <state>/uploads/...
+  H->>R: events [ack done (the last chunk)]
+  B->>R: POST commands {op: prompt, body: {text: "what is this?", client_msg_id, attachments: ["u1"]}}
+  H->>R: events [ack started, user_message{attachments: [{upload_id: "u1", image: true}]}, run_start, ...]
+```
+
 ### 14.4 Stop
 
 ```mermaid
@@ -1636,6 +1954,7 @@ sequenceDiagram
   H->>R: events [ack done, chat_event queue{items: []}, notice "Stopped.", run_end aborted, status busy=false]
   R-->>B: event: envelope ...
   Note over B,H: A local Esc / /abort sends the same events, so every viewer sees the stop.
+  Note over B,H: With no reply running, stop stops a compaction instead (5.9.6) and sends compaction{active: false} and the notice Compaction stopped.
 ```
 
 ### 14.5 Reconnect (laptop sleep, network loss, browser reload)
@@ -1723,6 +2042,8 @@ sequenceDiagram
   every integer fits ±(2^53−1).
 - The amp-core tee emitter turns rpi `AgentEvent`s into ChatEvents (section 6.4). Coalesce deltas **before**
   assigning a seq. Never replace an event that has been sent (unlike `WorkerFeed`).
+- Remote `slash` commands (5.9) are checked against this document's allowlist in the harness (a fixed list in
+  the code, not derived from `slash.rs`), and their output is captured as text, never drawn in a TUI panel.
 - Remote prompt text goes to the agent as a user turn, **never** through `Shell::submit`'s slash-command
   routing.
 - Sanitize `device_name`, `email` and `user_agent` before printing them in the y/N prompt (section 7.5).
