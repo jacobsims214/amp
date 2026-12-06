@@ -13,6 +13,7 @@
 //! - [`live`]: running sessions' records, and the ones a killed chat left behind (#2424).
 //! - [`history`]: the latest history page, the snapshot a paired browser asks for on attach (6.6).
 //! - [`outbox`]: the events waiting for the relay, capped, with a gap notice and resync (#2438).
+//! - [`uploads`]: remote attachments in the harness state dir (5.9.5, #6274).
 //! - [`link`]: [`link::RemoteLink`], the outbound link the chat turns on with `/remote`.
 //! - `mock_relay` (feature `mock-relay`): an in-process relay for end-to-end tests.
 
@@ -31,11 +32,12 @@ pub mod policy;
 pub mod redact;
 pub mod relay;
 pub mod token;
+pub mod uploads;
 
 pub use link::{
-    AmpConnection, BoardCounts, Enabled, FixedToken, HostStatus, LinkTuning, LocalEvent,
-    PairingPrompt, RemoteDeps, RemoteError, RemoteHost, RemoteLink, RemoteOn, RemoteSetup,
-    RemoteState, SessionTokens, SlashOutcome, TokenSource, cwd_basename, no_remote_commands,
-    remote_commands,
+    AmpConnection, AttachedStart, BoardCounts, Enabled, FixedToken, HostStatus, LinkTuning,
+    LocalEvent, PairingPrompt, RemoteDeps, RemoteError, RemoteHost, RemoteLink, RemoteOn,
+    RemoteSetup, RemoteState, SessionTokens, SlashOutcome, TokenSource, cwd_basename,
+    no_remote_commands, remote_commands,
 };
 pub use outbox::{OutboxLimits, OutboxStats};

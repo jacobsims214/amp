@@ -44,6 +44,7 @@ use super::pairing::{
 use super::pending::{self as pending_ends, PendingEnd, PendingStore};
 use super::redact::{DeltaGuard, Redactor};
 use super::relay::{ConnectToken, Frame, RelayClient, RelayError, now_ms};
+use super::uploads::{self, ChunkOutcome, PromptAttachment, Uploads};
 use crate::chat_event::{ChatEvent, NoticeLevel, PromptOrigin, QueueItem, RunOutcome};
 use crate::manager_feed::{FeedEntry, ManagerFeed};
 
@@ -51,8 +52,24 @@ use crate::manager_feed::{FeedEntry, ManagerFeed};
 pub const QUEUE_MAX: usize = 5;
 /// The ops this harness advertises in `hello.ops` and accepts (section 5.6 step 12): M1's,
 /// `history` (6.6: the latest page, #6258; older pages, #6262), `slash` (5.9.2, #6266) and
-/// `answer` (5.9.4, #6272).
-pub const OPS: [&str; 6] = ["prompt", "stop", "detach", "history", "slash", "answer"];
+/// `answer` (5.9.4, #6272) and `attach` (5.9.5, #6274). `attach` (and `prompt.attachments`) only
+/// when the link has a state directory to keep uploads in ([`OPS_NO_ATTACH`] otherwise).
+pub const OPS: [&str; 7] = [
+    "prompt", "stop", "detach", "history", "slash", "answer", "attach",
+];
+/// [`OPS`] without `attach`: the link keeps no files (no pin file, so no state directory).
+pub const OPS_NO_ATTACH: [&str; 6] = ["prompt", "stop", "detach", "history", "slash", "answer"];
+
+/// What the host did with a prompt that names attachments (5.9.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachedStart {
+    /// As [`RemoteHost::start_prompt`]'s `bool`.
+    pub started: bool,
+    /// The names of image attachments the model got as a path only (the model takes no image
+    /// input, or the image is past the provider's limits): the link sends
+    /// `notice {code: "attachment_not_shown"}` for each.
+    pub images_not_shown: Vec<String>,
+}
 
 /// What the host did with a remote `slash` command (5.9.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +232,41 @@ pub trait RemoteHost: Send + Sync {
     ) -> BoxFuture<'static, Result<(), String>> {
         let _ = (task_id, answer, device_name);
         Box::pin(async { Err("this chat has no AMP connection to answer with".into()) })
+    }
+    /// [`Self::start_prompt`] for a prompt that names uploads (5.9.5). The model's user turn is
+    /// the text followed by one `[attached: <name> (<mime>, <size> bytes) at <path>]` line per
+    /// attachment ([`uploads::prompt_with_attachments`]), and an image is also given as an image
+    /// when the chat's model takes image input. `user_message.text` carries neither the lines
+    /// nor the tag; its `attachments` member lists `attachment.info`. Default: the text with the
+    /// path lines through [`Self::start_prompt`], no image shown.
+    fn start_prompt_with_attachments(
+        &self,
+        prompt_id: String,
+        text: String,
+        origin: PromptOrigin,
+        attachments: Vec<PromptAttachment>,
+    ) -> BoxFuture<'static, AttachedStart> {
+        let images_not_shown: Vec<String> = attachments
+            .iter()
+            .filter(|a| a.info.image)
+            .map(|a| a.info.name.clone())
+            .collect();
+        let start = self.start_prompt(
+            prompt_id,
+            uploads::prompt_with_attachments(&text, &attachments),
+            origin,
+        );
+        Box::pin(async move {
+            let started = start.await;
+            AttachedStart {
+                started,
+                images_not_shown: if started {
+                    images_not_shown
+                } else {
+                    Vec::new()
+                },
+            }
+        })
     }
 }
 
@@ -1101,6 +1153,8 @@ struct Queued {
     prompt_id: String,
     text: String,
     origin: PromptOrigin,
+    /// Claimed when the prompt arrived (5.9.5); deleted if `stop` drops the prompt.
+    attachments: Vec<PromptAttachment>,
 }
 
 /// A token bucket.
@@ -1164,6 +1218,11 @@ struct Actor {
     queued_ids: u64,
     prompts: Bucket,
     ops: Bucket,
+    /// `attach` chunks: 300 a minute, burst 20 (5.9.5).
+    chunks: Bucket,
+    /// This remote session's uploads (5.9.5); `None`: no state directory, `attach` isn't
+    /// advertised.
+    uploads: Option<Uploads>,
     refused_at: std::collections::HashMap<String, i64>,
     /// A manager reply is running, as this link saw it: set when it starts a prompt and on
     /// `RunStart`, cleared on `RunEnd` (the shell's reply events; workers send none).
@@ -1249,6 +1308,8 @@ impl Actor {
             queued_ids: 0,
             prompts: Bucket::new(20.0, 5.0),
             ops: Bucket::new(120.0, 120.0),
+            chunks: Bucket::new(300.0, 20.0),
+            uploads: uploads_for(&link.shared.deps, &reg.session_id),
             refused_at: Default::default(),
             busy: false,
             feed_seen: link.shared.deps.feed.last_seq(),
@@ -1404,7 +1465,7 @@ impl Actor {
                 "host": cap(&setup.host, 64), "os": setup.os, "version": cap(&setup.version, 64),
             },
             "user_id": self.user_id,
-            "ops": OPS,
+            "ops": self.ops(),
             "started_at_ms": self.started_at_ms,
             // null: no lifetime / no idle limit (#2424).
             "expires_at_ms": self.expires_at_ms,
@@ -1753,6 +1814,9 @@ impl Actor {
         if !self.queue.is_empty() && !reply_busy(&self.deps().host.status(), self.busy) {
             self.start_next().await;
         }
+        if let Some(u) = self.uploads.as_mut() {
+            u.sweep(now);
+        }
         self.maybe_status(false);
         if self.last_commands.is_some() {
             self.maybe_commands();
@@ -2016,7 +2080,8 @@ impl Actor {
             harness_id: self.key.id(),
             pins: &pins,
         };
-        let cmd = match envelope::check_command_with_ops(text, &ctx, &mut self.replay, &OPS) {
+        let ops = self.ops();
+        let cmd = match envelope::check_command_with_ops(text, &ctx, &mut self.replay, ops) {
             Ok(c) => c,
             Err(r) => {
                 self.refuse(&r);
@@ -2027,10 +2092,17 @@ impl Actor {
         let now = now_ms();
         let allowed = match cmd.command.rate_class() {
             envelope::RateClass::Prompt => self.prompts.take(now),
-            // `history` is an "other op" (6.6.3); `attach` isn't advertised yet (#6249).
-            envelope::RateClass::Other | envelope::RateClass::Chunk => self.ops.take(now),
+            // `history`, attach `start` and `cancel` are "other ops" (6.6.3, 5.9.5).
+            envelope::RateClass::Other => self.ops.take(now),
+            envelope::RateClass::Chunk => self.chunks.take(now),
         };
         if !allowed {
+            // A refused chunk ends its upload (5.9.5).
+            if let (Command::Attach(envelope::Attach::Chunk { upload_id, .. }), Some(u)) =
+                (&cmd.command, self.uploads.as_mut())
+            {
+                u.cancel(&cmd.device_id, upload_id);
+            }
             self.refuse(&Refusal {
                 code: Code::RateLimited,
                 device_id: Some(cmd.device_id.clone()),
@@ -2052,7 +2124,9 @@ impl Actor {
             command,
         } = cmd;
         match command {
-            Command::Prompt { text, .. } => {
+            Command::Prompt {
+                text, attachments, ..
+            } => {
                 let origin = PromptOrigin::Remote {
                     device_id: device_id.clone(),
                     device_name,
@@ -2067,14 +2141,34 @@ impl Actor {
                     });
                     return None;
                 }
+                // The prompt claims its uploads at once, all or none (5.9.5).
+                let attachments = if attachments.is_empty() {
+                    Vec::new()
+                } else {
+                    let claimed = match self.uploads.as_mut() {
+                        Some(u) => u.claim(&device_id, &attachments),
+                        None => Err(Code::UnknownUpload),
+                    };
+                    match claimed {
+                        Ok(c) => c,
+                        Err(code) => {
+                            self.refuse(&Refusal {
+                                code,
+                                device_id: Some(device_id),
+                                seq: Some(seq),
+                                op: Some("prompt".into()),
+                                last_seq: None,
+                            });
+                            return None;
+                        }
+                    }
+                };
                 self.queued_ids += 1;
                 let prompt_id = format!("r_{}", self.queued_ids);
                 let started = self.queue.is_empty()
                     && !self.busy
                     && self
-                        .deps()
-                        .host
-                        .start_prompt(prompt_id.clone(), text.clone(), origin.clone())
+                        .start_on_host(&prompt_id, &text, &origin, &attachments)
                         .await;
                 if started {
                     self.busy = true;
@@ -2096,6 +2190,7 @@ impl Actor {
                         prompt_id: prompt_id.clone(),
                         text,
                         origin,
+                        attachments,
                     });
                     let pos = self.queue.len();
                     self.send(
@@ -2118,7 +2213,7 @@ impl Actor {
             Command::Stop => {
                 self.deps().host.stop().await;
                 let had = !self.queue.is_empty();
-                self.queue.clear();
+                self.clear_queue();
                 self.send(
                     "ack",
                     Some(&device_id),
@@ -2153,18 +2248,118 @@ impl Actor {
                 self.answer(device_id, device_name, seq, question_id, option, text)
                     .await;
             }
-            // Not advertised in `hello.ops` yet, so the command check refuses them first.
-            other => {
-                self.refuse(&Refusal {
-                    code: Code::UnknownOp,
-                    device_id: Some(device_id),
-                    seq: Some(seq),
-                    op: Some(other.op().into()),
-                    last_seq: None,
-                });
-            }
+            Command::Attach(a) => self.attach(device_id, seq, a),
         }
         None
+    }
+
+    /// The ops `hello` advertises and the command check accepts.
+    fn ops(&self) -> &'static [&'static str] {
+        if self.uploads.is_some() {
+            &OPS
+        } else {
+            &OPS_NO_ATTACH
+        }
+    }
+
+    /// `attach` (5.9.5): `start` is acked `started`, a middle chunk gets no ack, the last one
+    /// `done`, `cancel` `done`. Any failure is a `refused`, and a refused chunk ends its upload.
+    fn attach(&mut self, device_id: String, seq: i64, a: envelope::Attach) {
+        let now = now_ms();
+        let Some(uploads) = self.uploads.as_mut() else {
+            // Not advertised: the command check refused it already.
+            return;
+        };
+        let result = match &a {
+            envelope::Attach::Start {
+                upload_id,
+                name,
+                mime,
+                size,
+                sha256,
+            } => uploads
+                .start(&device_id, upload_id, name, mime, *size, *sha256, now)
+                .map(|()| Some("started")),
+            envelope::Attach::Chunk {
+                upload_id,
+                index,
+                data,
+            } => uploads
+                .chunk(&device_id, upload_id, *index, data, now)
+                .map(|o| (o == ChunkOutcome::Ready).then_some("done")),
+            envelope::Attach::Cancel { upload_id } => {
+                uploads.cancel(&device_id, upload_id);
+                Ok(Some("done"))
+            }
+        };
+        let phase = match &a {
+            envelope::Attach::Start { .. } => "start",
+            envelope::Attach::Chunk { .. } => "chunk",
+            envelope::Attach::Cancel { .. } => "cancel",
+        };
+        match result {
+            Ok(Some(r)) => {
+                self.send(
+                    "ack",
+                    Some(&device_id),
+                    envelope::ack_body(&device_id, seq, "attach", r, None, None),
+                );
+                self.log_action(&format!("attach_{phase}"), Some(&device_id), r);
+            }
+            Ok(None) => {}
+            Err(code) => self.refuse(&Refusal {
+                code,
+                device_id: Some(device_id),
+                seq: Some(seq),
+                op: Some("attach".into()),
+                last_seq: None,
+            }),
+        }
+    }
+
+    /// Starts a prompt on the host now: with its attachments through
+    /// [`RemoteHost::start_prompt_with_attachments`], and an `attachment_not_shown` notice for
+    /// each image the model got as a path only.
+    async fn start_on_host(
+        &mut self,
+        prompt_id: &str,
+        text: &str,
+        origin: &PromptOrigin,
+        attachments: &[PromptAttachment],
+    ) -> bool {
+        let host = Arc::clone(&self.deps().host);
+        if attachments.is_empty() {
+            return host
+                .start_prompt(prompt_id.to_owned(), text.to_owned(), origin.clone())
+                .await;
+        }
+        let r = host
+            .start_prompt_with_attachments(
+                prompt_id.to_owned(),
+                text.to_owned(),
+                origin.clone(),
+                attachments.to_vec(),
+            )
+            .await;
+        for name in &r.images_not_shown {
+            let notice = envelope::attachment_not_shown_notice(name);
+            self.deps().feed.push(ChatEvent::notice(
+                NoticeLevel::Info,
+                Some("attachment_not_shown"),
+                notice["text"].as_str().unwrap_or_default(),
+            ));
+        }
+        r.started
+    }
+
+    /// Empties the follow-up queue; the uploads its prompts claimed are deleted (5.9.5: like
+    /// unsent ones), since the model never heard of them.
+    fn clear_queue(&mut self) {
+        for q in self.queue.drain(..) {
+            if let Some(u) = self.uploads.as_mut() {
+                u.discard(&q.attachments);
+            }
+        }
     }
 
     /// `slash` (5.9.2): step 15's checks in order (the 5.9.3 argument forms, the host's own
@@ -2414,13 +2609,7 @@ impl Actor {
             return;
         };
         let started = self
-            .deps()
-            .host
-            .start_prompt(
-                next.prompt_id.clone(),
-                next.text.clone(),
-                next.origin.clone(),
-            )
+            .start_on_host(&next.prompt_id, &next.text, &next.origin, &next.attachments)
             .await;
         if started {
             self.busy = true;
@@ -2501,7 +2690,7 @@ impl Actor {
             // A stop (remote or local Esc / /abort) clears the queue (section 5.4).
             Some(RunOutcome::Aborted) => {
                 if !self.queue.is_empty() {
-                    self.queue.clear();
+                    self.clear_queue();
                     self.push_queue_event();
                     self.publish_state();
                 }
@@ -2712,8 +2901,12 @@ impl Actor {
             record.release();
         }
         if !self.queue.is_empty() {
-            self.queue.clear();
+            self.clear_queue();
             self.push_queue_event();
+        }
+        // Uploads in progress or ready and unsent go with the remote session (5.9.5).
+        if let Some(u) = self.uploads.as_mut() {
+            u.end();
         }
         if let Ok(mut pins) = self.link.pins()
             && let Some(p) = pins.as_mut()
@@ -2743,6 +2936,23 @@ impl Actor {
             self.link.retry_pending_ends();
         }
     }
+}
+
+/// The remote session's uploads (5.9.5) under `<state>/uploads`, `<state>` being the pin
+/// file's directory (`<state>/remote-devices.json`); `None` without a pin file (nothing is kept
+/// on disk, so `attach` isn't advertised). The chat session's directory is named after the
+/// session file the chat writes (its id), else the remote session's id.
+fn uploads_for(deps: &RemoteDeps, remote_session_id: &str) -> Option<Uploads> {
+    let state = deps.pins.as_ref()?.parent()?;
+    if state.as_os_str().is_empty() {
+        return None;
+    }
+    let chat_id = deps
+        .host
+        .session_file()
+        .and_then(|f| f.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| remote_session_id.to_owned());
+    Some(Uploads::new(&state.join("uploads"), &chat_id))
 }
 
 /// How long a missed end is retried when the session has no limit (#2424): the relay never ends

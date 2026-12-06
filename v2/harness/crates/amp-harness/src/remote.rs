@@ -171,6 +171,17 @@ impl RemoteHost for WithSessionFile {
     ) -> BoxFuture<'static, Result<(), String>> {
         self.host.answer(task_id, answer, device_name)
     }
+
+    fn start_prompt_with_attachments(
+        &self,
+        prompt_id: String,
+        text: String,
+        origin: amp_core::chat_event::PromptOrigin,
+        attachments: Vec<amp_core::remote::uploads::PromptAttachment>,
+    ) -> BoxFuture<'static, amp_core::remote::AttachedStart> {
+        self.host
+            .start_prompt_with_attachments(prompt_id, text, origin, attachments)
+    }
 }
 
 /// Keychain accounts of MCP servers' secrets (`mcp:[repo:<id>:]<server>:…`).
