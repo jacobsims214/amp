@@ -749,7 +749,7 @@ harness keeps `run --json` unchanged (decision section 9).
 | `message_end` | `message_id`, `stop_reason`, `error: string\|null`, `model`, `provider`, `usage`, `error_summary: string\|null` | `MessageEnd` (assistant). `usage` = `{input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd_micros}`, all integers. `cost_usd_micros = round(cost_usd × 1e6)`. `error` is the provider's raw text (the detail); `error_summary` (#2388) is the one sentence the TUI shows for it (`provider_error::summarize`), `null` without an error. |
 | `retry` | `attempt`, `max_retries`, `delay_ms`, `error` | `RetryScheduled` (the error text already goes through `provider_error::redact`) |
 | `run_end` | `run_id`, `outcome: "completed"\|"aborted"\|"failed"\|"suspended"`, `error: string\|null` | `finish_run` in the shell |
-| `notice` | `level: "info"\|"warn"\|"error"`, `code: string\|null`, `text` | Notices the TUI shows: MCP hub changes, approval refusals, repeat guard, "Stopped.", offline. Code `events_dropped` (`warn`) marks a gap: the harness dropped events at this point (section 11, #2438). Code `harness_restarted` (`info`, #6251) marks a daemon restart: events signed before it may be missing (12.6) |
+| `notice` | `level: "info"\|"warn"\|"error"`, `code: string\|null`, `text` | Notices the TUI shows: MCP hub changes, approval refusals, repeat guard, "Stopped.", offline. Code `events_dropped` (`warn`) marks a gap: the harness dropped events at this point (section 11, #2438). Code `harness_restarted` (`info`, #6251) marks a daemon restart: events signed before it may be missing (12.6). Code `device_added` (`warn`, #6308) says a device was just pinned through AMP approval (7.8.5); the UI shows it prominently, with a link to the AMP UI's revoke |
 | `queue` | `items: [{prompt_id, origin, device_id: string\|null, preview}]` | The follow-up queue changed. `preview` is the first 80 chars. |
 | `worker_status` | `workers: [{task_id, name, role, state: "running"\|"done"\|"failed"\|"stopped"\|"blocked", model: string\|null, started_at_ms: integer\|null, ended_at_ms: integer\|null, usage: {…}\|null, context_tokens: integer\|null, context_window: integer\|null, epic: string\|null, story: string\|null, ticket_state: string\|null}]` | A snapshot from `Supervisor::workers()` when the roster changes (also when a worker's tokens change). M1 shows read-only chips. The members after `started_at_ms` are #2388's (below). |
 | `questions` | `items: [{question_id, kind, answerable, task_id, title, text, options, recommended, asked_at_ms}]` | #6249, section 5.9.4. The open ticket questions, and a self-management confirm waiting at the laptop; a snapshot, like `queue` |
@@ -1134,8 +1134,20 @@ Mitigations for the wider trust:
   closed on creation and on approval (12.4).
 - An org can turn AMP approval off (`device_approval: "keyboard"`, 8.3 "Org policy"); a harness can too (`[remote]
   device_approval = "keyboard"` in its config, which only ever narrows the org's setting). Then only link pairing
-  pins devices, and a daemon only accepts devices that were pinned before.
+  pins devices, and a daemon only accepts devices that were pinned before. Orgs that run no headless daemons
+  should choose this (section 15, "Residual risk (AMP device approval)").
+- **Approve needs a recent sign-in** (#6308, 8.5.2): the owner's AMP sign-in must be at most 12 h old, else `403
+  reauth_required` and the UI sends the person to sign in again. A cookie stolen from an older sign-in can't
+  approve. Deny isn't gated.
+- **Every AMP-approved pin is announced** (#6308): the harness emits a `device_added` notice to the TUI and to
+  every viewer (7.8.5), and the AMP UI shows each device approved in AMP in the last 24 h, on every page, with a
+  one-click **Revoke** (8.3 `DELETE /api/sessions/devices/:device_id`). An approval the owner didn't make is
+  seen, not just audited.
 - Pins keep their 30-day limit (7.7). Revoke-all and per-harness unpinning work as before.
+
+The fingerprint check doesn't help when the attacker approves their own device, and the mitigations above narrow
+the window and detect the approval; they don't close it. Section 15 records what remains and the planned step-up
+(R-S3).
 
 #### 7.8.2 The device request
 
@@ -1237,6 +1249,16 @@ follows 7.7. The `pair_result` has `pairing_id` = the `request_id`, `tries_left:
 `via: "link" | "amp"` (a link pairing's `pair_result` says `"link"`; an older harness omits it). The relay treats
 it as any accepted `pair_result` (7.6: it upserts `remote_devices`). A harness that is offline when a request is
 approved handles it when it reconnects, if it is still within its 10 minutes.
+
+**The `device_added` notice (#6308).** Right after it makes a pin with `via: "amp"` whose request this harness's
+own keyboard didn't approve (and after the `pair_result`), the harness emits a `chat_event` `notice` (6.4) with `level: "warn"`, `code: "device_added"` and `text:
+"\"<device_name>\" (<display fingerprint>) was approved in AMP. Revoke it in AMP or with /remote devices if this
+wasn't you."`. `device_name` is sanitised as in 7.5 step 13; the fingerprint is the device's display fingerprint
+(section 2), the same one the AMP prompt showed. It goes to every attached viewer like any event, and the
+interactive TUI shows the same line in its transcript (a daemon has no TUI; its viewers and the AMP UI's banner,
+8.5.2, are where it is seen). A pin made by link pairing or approved by the keyboard (7.8.4) emits no notice: a
+person was at the keyboard. History (6.6) doesn't replay the notice (it isn't a session-file entry); a viewer that
+attaches later sees the approval in the AMP UI's list instead.
 
 The browser, on `accepted` for its `request_id`: verifies the envelope with the `harness_pub` from amp-api (step 1
 of 7.8.2), then pins `{harness_id, harness_pub, host, pinned_until_ms}` as in 7.5. A browser pin made this way is
@@ -1623,7 +1645,20 @@ evidence, and then call this endpoint.
 - Response `200 {"ended": n, "devices_revoked": m}`.
 - Audited as `remote.device.revoke` and `remote.disable`.
 
-The per-device `DELETE /api/sessions/devices/:device_id` and the device list are M2.
+#### `DELETE /api/sessions/devices/:device_id`
+
+Revoke one device (#6308; pulled forward from M2 for the AMP UI's **Revoke** on a recently approved device, 8.5.2).
+
+- It sends `device_revoked {"device_id"}` to every live harness of the caller (through `ctl/device-revoked` for
+  sessions held by another replica, section 11) and deletes the caller's `remote_devices` rows for that device.
+  Sessions stay up; the harness unpins (7.7), so the device's next command is refused `unknown_device`.
+- A harness with no live session gets no `device_revoked`. The deleted rows still make the relay refuse that
+  device's commands early (5.8, `unknown_device`) when the harness is back, and the UI says "This laptop is
+  offline: revoke again once it's back, or unpin with /remote devices there" so the harness's own pin goes too.
+- Response `200 {"devices_revoked": m}` (`0` when the device wasn't paired; not an error).
+- Audited as `remote.device.revoke` (`device_id`), best effort.
+
+The full device list (all pins, not only recent AMP approvals) is M2.
 
 #### Org policy (org admins, `Channel == ui`)
 
@@ -1635,7 +1670,8 @@ The per-device `DELETE /api/sessions/devices/:device_id` and the device list are
 
 - `device_approval` (#6251): `"amp"` (the default: devices may be approved in the AMP web UI and at the keyboard,
   7.8) or `"keyboard"` (link pairing at the laptop only; amp-api refuses device requests with `403
-  amp_approval_disabled`). Left out of a `PUT`, it keeps its value.
+  amp_approval_disabled`). Left out of a `PUT`, it keeps its value. The org settings page recommends `"keyboard"`
+  to orgs that run no headless harnesses, because `"amp"` widens T-UI-4 (section 15, #6308).
 
 - Defaults: `enabled: false`; `idle_timeout_min` 0 (no idle limit) or 5..240, default 0; `max_lifetime_hours` 0
   (no lifetime) or 1..720, default 0; `device_pin_days` 0..30, default 30. Members left out of a `PUT` keep their
@@ -1876,6 +1912,29 @@ null), `decided_at_ms`, and `result_code` (the harness's `failed` code, else nul
 
 - `200 {"request_id", "state": "approved" | "denied"}`; `409 already_decided {"state"}`; `410 request_expired`;
   `404 not_found` (not the caller's).
+- **Approve requires a recent sign-in (#6308).** After `404` and before the state checks, amp-api finds when the
+  caller's AMP sign-in happened, and refuses with `403 reauth_required {"max_auth_age_s": 43200}` when it is more
+  than **12 h** ago (a deployment setting, `REMOTE_APPROVE_MAX_AUTH_AGE`, at most 18 h). The sign-in time is, in
+  order:
+  1. the `auth_time` claim of the caller's Dex ID token, when Dex sets it (newer Dex versions);
+  2. otherwise the `created_at` of the `auth.login` audit row for the caller's Dex session id
+     (`Identity.SessionID`, `DexSessionID` in `internal/auth`). That id follows the sign-in's nonce across
+     oauth2-proxy's hourly refresh (`--cookie-refresh=1h`), and amp-api writes `auth.login` once per sign-in
+     (#2440, migration 032), so its row is the sign-in time. Dex v2.42.0, the chart's version, takes this path.
+  3. Neither (a session id derived only from `iat`, or no `auth.login` row because that best-effort write was
+     lost): `403 reauth_required`. It fails closed; the chart makes oauth2-proxy send a nonce, so this needs a
+     misconfiguration.
+
+  A clock comparison only: no new table and no new claim. The UI answers `reauth_required` with "Sign in again
+  to approve a device", signs the person out (`/oauth2/sign_out`) and back in, and returns to the prompt; the
+  request's 10 minutes are enough. **Deny** isn't gated (it only reduces access), nor is the keyboard path (8.5.3,
+  it needs the harness key).
+- `GET /api/remote/device-requests?state=all` also feeds the **recently approved** list (#6308; with `state=all`
+  each object also carries `decided_via` and `decided_at_ms`, as below): the AMP-wide
+  banner shows every request of the caller that became `approved` or `pinned` with `decided_via: "ui"` in the last
+  24 h ("Safari on iPhone, X5PP-2GXB-…, approved in AMP 14:02 for homelab"), with a one-click **Revoke** (8.3
+  `DELETE /api/sessions/devices/:device_id`), until the person dismisses it. The Sessions page lists the same for 7
+  days.
 - Approve writes `remote.device.approve` fail closed (`503 audit_unavailable`); deny writes `remote.device.deny`
   best effort. Both send the hint.
 
@@ -1962,7 +2021,7 @@ already final.
 | 400 | `unsupported_alg` | `alg` isn't `ES256` |
 | 400 | `wrong_session` / `wrong_harness` | The envelope doesn't match the session in the path |
 | 400 | `stale_ts` | Outside ±60 s |
-| 400 | `replayed_nonce` | A token refresh proof whose nonce was already used (8.2) |
+| 400 | `replayed_nonce` | A signed proof whose nonce was already used: the token refresh proof (8.2), the harness-identity publish proof (8.5.1) or the keyboard device-decision proof (8.5.3) |
 | 401 | `unauthenticated` | No credential, or an invalid one |
 | 401 | `token_expired` | The connect token has expired; refresh it |
 | 403 | `token_not_allowed` | An `amp_` API token on the harness leg |
@@ -1982,6 +2041,7 @@ already final.
 | 503 | `audit_unavailable` | A fail-closed audit write failed (enable, pair; #6251: agent token create, device request, device approve) |
 | 403 | `token.scope_denied` | #6251: an agent token on amp-api's REST `/api/...` (8.4.2) |
 | 403 | `amp_approval_disabled` | #6251: the org allows only keyboard pairing (7.8) |
+| 403 | `reauth_required` | #6308: approving a device needs an AMP sign-in at most `max_auth_age_s` old (8.5.2) |
 | 409 | `token_limit` | #6251: 20 live agent tokens already |
 | 409 | `harness_unknown` / `harness_owned_elsewhere` | #6251: no harness record for a device request; a harness id registered to another person (8.5) |
 | 409 | `duplicate_request` / `already_decided` | #6251: a reused `request_id`; a decision on a request that isn't pending |
@@ -2220,7 +2280,7 @@ harness_host, op}`. **No prompt text, tool output or secrets.**
 | `remote.expire` | Idle or max lifetime | Best effort |
 | `remote.pair` | Pair request forwarded | **Fail closed** (`503`) |
 | `remote.pair.reject` | A `pair_result` of `rejected`, `failed` or `locked` | Best effort |
-| `remote.device.revoke` | Revoke-all (M2: per device) | Best effort |
+| `remote.device.revoke` | Revoke-all; per device (#6308, `DELETE /api/sessions/devices/:device_id`) | Best effort |
 | `remote.attach` / `remote.detach` | Event stream opened / Disconnect or `detach` | Best effort |
 | `remote.prompt` | Forwarded prompt (`{len, sha256}`) | Best effort |
 | `remote.stop` | Forwarded stop | Best effort |
@@ -2773,6 +2833,25 @@ sequenceDiagram
   The baseline CSP is what keeps such script from running. The real fix is a step-up for prompts (R-S3:
   WebAuthn user verification per prompt or per short window, so a signature needs the person's presence),
   planned for a later milestone. Serving the session page from its own origin would also isolate the key.
+- **Residual risk (AMP device approval, #6251/#6308): T-UI-4 is wider with `device_approval: "amp"`.** The key
+  gate guards the existing device key, not the making of a new one. With AMP approval on (the org default, 8.3),
+  a stolen AMP session cookie, or script injected on **any** AMP page, can generate a fresh WebCrypto key, post a
+  device request (8.5.2) and approve it, and so gain command execution on every live harness of the owner,
+  interactive TUIs included, with nobody at the laptop. Before #6251 the same attacker needed a device key that a
+  person had already paired at the keyboard. The user's decision keeps AMP approval (decision doc section 3), so
+  the spec narrows and exposes this rather than removing it:
+  - the fingerprint comparison doesn't help (the attacker approves their own device) and the fail-closed audit
+    row tells nobody, so they aren't counted as mitigations here;
+  - approve needs a sign-in at most 12 h old (8.5.2): a cookie from an older sign-in can't approve, but a cookie
+    or an injected script inside a fresh sign-in still can;
+  - every AMP-approved pin raises a `device_added` notice in the TUI and to every viewer (7.8.5), and the AMP UI
+    shows it for 24 h with a one-click revoke (8.5.2, 8.3), so an approval the owner didn't make is seen and can
+    be undone. Commands sent before the revoke have run;
+  - **Planned (R-S3):** WebAuthn user verification on approve (a step-up that needs the person's presence, not
+    just their cookie), which closes the injected-script and stolen-cookie cases. Not in epic 258.
+  - **Recommendation:** an org that runs no headless or 24/7 harnesses (12.6) should set `device_approval:
+    "keyboard"` (8.3 "Org policy"), which removes this path entirely; link pairing then needs a person at the
+    laptop, as before #6251. A harness can narrow it for itself in `[remote] device_approval`.
 
 ## 16. Test vectors
 
