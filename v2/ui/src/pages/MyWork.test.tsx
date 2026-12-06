@@ -574,3 +574,57 @@ describe('top-level My work: team inbox panels (#3983)', () => {
     expect(screen.getByRole('heading', { name: 'AMP v2', level: 2 })).toBeInTheDocument()
   })
 })
+
+describe('top-level My work: device approval (#6320)', () => {
+  const remoteMe: Me = { subject: 's', email: 'jo@example.com', name: 'Jo', roles: [], user_id: 7,
+    capabilities: { remote_control: { available: true, org_ids: [3], reason: null } } } as Me
+  const request = (id: string) => ({
+    request_id: id, state: 'pending', harness: { harness_id: 'h1', host: 'jacob-mbp', label: '' },
+    session_id: 'rs_AAAAAAAAAAAAAAAAAAAAAA', project: { id: 2, name: 'AMP' }, device_id: 'dev1',
+    device_fp_display: '7F3A 91C2 04BE D5E8', device_name: 'Chrome on Android', user_agent: '',
+    created_at_ms: Date.now() - 60_000, expires_at_ms: Date.now() + 9 * 60_000,
+  })
+  let pendingIds: string[] = []
+  const decided: string[] = []
+  const useDeviceRequests = () => server.use(
+    http.get('*/api/sessions', () => HttpResponse.json({ sessions: [] })),
+    http.get('*/api/remote/device-requests', () => HttpResponse.json({ requests: pendingIds.map(request) })),
+    http.post('*/api/remote/device-requests/:id/:verb', ({ params }) => {
+      decided.push(`${params.verb} ${params.id}`)
+      pendingIds = pendingIds.filter(id => id !== params.id)
+      return HttpResponse.json({ ok: true })
+    }),
+  )
+  afterEach(() => { server.resetHandlers(); pendingIds = []; decided.length = 0 })
+
+  it('shows a pending request and approves it', async () => {
+    pendingIds = ['dr_pixel']
+    useDeviceRequests()
+    renderMyWork(remoteMe)
+    const card = await screen.findByTestId('device-request')
+    expect(within(card).getByRole('heading', { name: /A new device wants to control jacob-mbp/ })).toBeInTheDocument()
+    expect(within(card).getByTestId('device-key')).toHaveTextContent('7F3A 91C2 04BE D5E8')
+    await userEvent.click(within(card).getByRole('button', { name: /Approve device/ }))
+    await waitFor(() => expect(decided).toEqual(['approve dr_pixel']))
+    expect(await within(card).findByText(/Approved by you\. Chrome on Android can now open jacob-mbp's sessions\./)).toBeInTheDocument()
+  })
+
+  it('denies a pending request', async () => {
+    pendingIds = ['dr_pixel']
+    useDeviceRequests()
+    renderMyWork(remoteMe)
+    const card = await screen.findByTestId('device-request')
+    await userEvent.click(within(card).getByRole('button', { name: 'Deny' }))
+    await waitFor(() => expect(decided).toEqual(['deny dr_pixel']))
+    expect(await within(card).findByText(/Denied\. Chrome on Android can't control jacob-mbp\./)).toBeInTheDocument()
+  })
+
+  it('is not shown without remote control', async () => {
+    let reads = 0
+    server.use(http.get('*/api/remote/device-requests', () => { reads++; return HttpResponse.json({ requests: [request('dr_pixel')] }) }))
+    renderMyWork()
+    await screen.findAllByText('Your agents')
+    expect(reads).toBe(0)
+    expect(screen.queryByTestId('device-request')).toBeNull()
+  })
+})

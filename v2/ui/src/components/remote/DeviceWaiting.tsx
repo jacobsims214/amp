@@ -46,8 +46,8 @@ export function DeviceWaiting({ detail, onPaired, keyboardPairing }: {
           <div className="text-[13.5px] text-ink-2 mt-2 leading-relaxed grid gap-3">
             <p className="m-0">This device isn't paired with <b className="text-ink">{host}</b> yet. It only takes messages from devices its owner approves.</p>
             <p className="m-0">
-              Approve it from AMP on a device you already use (it shows up on <a className="underline" href="/sessions">Sessions</a> and
-              on any open session of {host}){daemon ? '.' : <>, or press <code className="font-mono">y</code> in the harness on the laptop.</>}
+              Approve it from AMP on a device you already use (it shows up on <a className="underline" href="/">My work</a>,
+              on <a className="underline" href="/sessions">Sessions</a> and on any open session of {host}){daemon ? '.' : <>, or press <code className="font-mono">y</code> in the harness on the laptop.</>}
             </p>
             <div>
               <span className="amp-label">This device's key</span>
