@@ -395,3 +395,67 @@ fn token_proof_vectors() {
     );
     assert_eq!(got, "ok");
 }
+
+/// #6276: device_decision.json (8.5.3, amp-api's #6268 vectors) through the proof check, and the
+/// harness's own keyboard proof ([`envelope::device_decision_body`]) accepted by the same check.
+#[test]
+fn device_decision_vectors() {
+    let file = load("device_decision.json");
+    let vectors = file["vectors"].as_array().unwrap();
+    assert!(vectors.len() >= 19);
+    for v in vectors {
+        let rx = &v["receiver"];
+        let harness_pub = crypto::b64u_decode(rx["harness_pub"].as_str().unwrap()).unwrap();
+        let seen: Vec<String> = rx["seen_nonces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_owned())
+            .collect();
+        let got = envelope::check_device_decision(
+            v["body"].as_str().unwrap().as_bytes(),
+            envelope::DecisionReceiver {
+                now_ms: rx["now_ms"].as_i64().unwrap(),
+                path_request_id: rx["path_request_id"].as_str().unwrap(),
+                request_harness_id: rx["harness_id"].as_str().unwrap(),
+                harness_pub: &harness_pub,
+                seen: &mut |n: &str| seen.iter().any(|s| s == n),
+            },
+        );
+        assert_eq!(got, v["expect"], "{}", v["name"]);
+    }
+    // The signing input of the valid proof is the documented one (prefix included).
+    let valid = &vectors[0];
+    let body: Value = serde_json::from_str(valid["body"].as_str().unwrap()).unwrap();
+    let input =
+        envelope::prefixed_signing_input(envelope::DEVICE_DECISION_PREFIX, &body["proof"]).unwrap();
+    assert_eq!(
+        String::from_utf8(input).unwrap(),
+        file["signing_input"].as_str().unwrap()
+    );
+    // The harness's keyboard proof, signed with the vectors' harness key, passes the check.
+    let rx = &valid["receiver"];
+    let key = load("keys.json")["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| KeyPair::from_scalar(&hex(k["private_scalar_hex"].as_str().unwrap())).unwrap())
+        .find(|k| k.id() == rx["harness_id"])
+        .expect("the vectors' harness key");
+    for decision in [envelope::Decision::Approve, envelope::Decision::Deny] {
+        let now = rx["now_ms"].as_i64().unwrap();
+        let rid = rx["path_request_id"].as_str().unwrap();
+        let ours = envelope::device_decision_body(&key, rid, decision, now);
+        let got = envelope::check_device_decision(
+            ours.to_string().as_bytes(),
+            envelope::DecisionReceiver {
+                now_ms: now,
+                path_request_id: rid,
+                request_harness_id: key.id(),
+                harness_pub: key.public_raw(),
+                seen: &mut |_| false,
+            },
+        );
+        assert_eq!(got, "ok", "{decision:?}");
+    }
+}

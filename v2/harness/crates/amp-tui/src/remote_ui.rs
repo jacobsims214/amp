@@ -16,6 +16,10 @@
 //! - The pairing question: `Allow "Safari on iPhone" (jsims@…) to control this session? code
 //!   1234-5678 [y/N]`. Only this keyboard answers it ([`crate::Shell::key`]); `y` allows, any
 //!   other key (Enter too) refuses, and so does no answer before it expires.
+//! - A device request made in AMP (#6276, protocol 7.8.4) is asked the same way, with the
+//!   device's fingerprint and "(or approve in AMP)": `y`/`N` there is signed as the keyboard's
+//!   decision, and a decision made in AMP first closes the question. Unanswered, it is left to
+//!   AMP (never refused on the person's behalf).
 //! - The link's notices (timeouts, Disconnect, revoke, login problems) go in the transcript as
 //!   they come. Losing and regaining the connection only changes the badge (#6088): no chat
 //!   line, so a long session's reconnects don't fill the transcript.
@@ -29,6 +33,7 @@ use amp_core::{
     manager_feed::FeedEntry,
     remote::{
         LocalEvent, PairingPrompt, RemoteLink, RemoteState,
+        envelope::PairVia,
         pairing::{StoredPin, sanitize_for_terminal},
     },
 };
@@ -126,15 +131,22 @@ impl RemoteUi {
                     LocalEvent::Notice { level, text } => out.push(UiEvent::Line(level, text)),
                     LocalEvent::Pairing(prompt) => {
                         if let Some(old) = self.pending.take() {
-                            // A newer request replaces it; the older one is refused.
-                            let _ = old.answer.send(false);
-                            out.push(UiEvent::Line(
-                                NoticeLevel::Info,
-                                format!(
+                            // A newer request replaces it; the older one is refused (a link
+                            // pairing) or left to AMP (a device request, 7.8.4: only a typed
+                            // answer is ever signed).
+                            let text = match old.via {
+                                PairVia::Link => format!(
                                     "Pairing request from \"{}\" refused: a newer one came in.",
                                     old.device_name
                                 ),
-                            ));
+                                PairVia::Amp => format!(
+                                    "Device request from \"{}\" left to AMP: a newer request \
+                                     came in.",
+                                    old.device_name
+                                ),
+                            };
+                            close_unanswered(old);
+                            out.push(UiEvent::Line(NoticeLevel::Info, text));
                         }
                         self.pending = Some(prompt);
                         out.push(UiEvent::Pairing);
@@ -146,11 +158,30 @@ impl RemoteUi {
             && now_ms >= p.expires_at_ms
             && let Some(p) = self.pending.take()
         {
-            let _ = p.answer.send(false);
+            let text = match p.via {
+                PairVia::Link => format!(
+                    "Pairing request from \"{}\" expired without an answer: refused.",
+                    p.device_name
+                ),
+                PairVia::Amp => format!(
+                    "Device request from \"{}\" expired without an answer.",
+                    p.device_name
+                ),
+            };
+            close_unanswered(p);
+            out.push(UiEvent::Line(NoticeLevel::Info, text));
+        }
+        // A device request AMP decided first (or that ended): the link let go of it (7.8.4).
+        if let Some(p) = &self.pending
+            && p.via == PairVia::Amp
+            && p.answer.is_closed()
+            && let Some(p) = self.pending.take()
+        {
             out.push(UiEvent::Line(
                 NoticeLevel::Info,
                 format!(
-                    "Pairing request from \"{}\" expired without an answer: refused.",
+                    "The question about \"{}\" is closed: it was answered in AMP, or the request \
+                     ended.",
                     p.device_name
                 ),
             ));
@@ -187,9 +218,17 @@ impl RemoteUi {
             self.queue_rx = None;
             self.queued.clear();
             if let Some(p) = self.pending.take() {
-                let _ = p.answer.send(false);
+                close_unanswered(p);
             }
         }
+    }
+}
+
+/// Closes a question nobody answered: a link pairing is refused, and a device request from AMP
+/// is only let go (no decision is signed for it: AMP can still answer, 7.8.4).
+fn close_unanswered(p: PairingPrompt) {
+    if p.via == PairVia::Link {
+        let _ = p.answer.send(false);
     }
 }
 
@@ -304,8 +343,14 @@ pub fn device_lines(devices: &[StoredPin], now_ms: i64) -> Vec<String> {
         } else {
             format!("trusted until {}", clock(d.pinned_until_ms, now_ms))
         };
+        // 7.7: a pin made through AMP approval says so in the list.
+        let how = if d.via == Some(PairVia::Amp) {
+            " (approved in AMP)"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "  {}. {} · paired {} · {} · {}",
+            "  {}. {} · paired {}{how} · {} · {}",
             i + 1,
             d.name,
             clock(d.paired_at_ms, now_ms),
@@ -537,6 +582,7 @@ mod tests {
             paired_at_ms: 1,
             pinned_until_ms: 2,
             session_only: false,
+            via: None,
         };
         let item = QueueItem {
             prompt_id: "p_1".into(),
@@ -675,6 +721,7 @@ mod tests {
             paired_at_ms: at,
             pinned_until_ms: at + 1000,
             session_only: false,
+            via: None,
         };
         let pins = sorted(&[pin("dv_aaa", 1), pin("dv_bbb", 2)]);
         assert_eq!(pins[0].device_id, "dv_bbb", "newest first");

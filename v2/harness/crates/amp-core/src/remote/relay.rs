@@ -131,6 +131,15 @@ fn is_relay_answer(status: u16, value: &Value) -> bool {
             || (status == 204 && value.is_null()))
 }
 
+/// Whether an answer on a `/harness/v1/` call means this AMP doesn't serve it (protocol 13.1):
+/// any `404`, any redirect, or a body that isn't a JSON object, whatever the status (the web
+/// app's HTML catch-all, a sign-in page, a proxy's text `401`). Only amp-api's JSON error is its
+/// own answer. A call that got no answer at all (status 0) isn't one: AMP may be out of reach.
+pub fn harness_v1_missing(e: &RelayError) -> bool {
+    e.status != 0
+        && (e.status == 404 || e.code.as_deref() == Some(NOT_RELAY) || !e.body.is_object())
+}
+
 /// `POST /relay/v1/sessions`'s answer (201).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Registered {
@@ -199,6 +208,9 @@ pub enum Frame {
         all: bool,
     },
     End(String),
+    /// `device_request {request_id}` (#6251, 8.2): unsigned, only a hint to read the device
+    /// requests from amp-api (7.8.4); the harness never acts on its content.
+    DeviceRequest,
     /// An event the harness doesn't know (ignored).
     Other(String),
 }
@@ -254,10 +266,31 @@ impl RelayClient {
         bearer: &str,
         body: Option<Value>,
     ) -> Result<Value, RelayError> {
-        let mut req = self
-            .http
-            .request(method, self.url(path))
-            .bearer_auth(bearer);
+        self.call_url(method, self.url(path), bearer, body).await
+    }
+
+    /// One call to amp-api's harness routes (`/harness/v1/<path>`, protocol 8.5), with the same
+    /// rules as the relay's: the harness's own credential, no redirect followed, and an answer
+    /// that isn't a JSON object reads as [`NOT_RELAY`] (see [`harness_v1_missing`]).
+    pub async fn harness_call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        bearer: &str,
+        body: Option<Value>,
+    ) -> Result<Value, RelayError> {
+        let url = format!("{}/harness/v1/{}", self.base, path.trim_start_matches('/'));
+        self.call_url(method, url, bearer, body).await
+    }
+
+    async fn call_url(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        bearer: &str,
+        body: Option<Value>,
+    ) -> Result<Value, RelayError> {
+        let mut req = self.http.request(method, url).bearer_auth(bearer);
         if let Some(body) = body {
             req = req
                 .header(
@@ -488,6 +521,7 @@ impl RelayClient {
                         all: v.get("all").and_then(Value::as_bool).unwrap_or(false),
                     }
                 }
+                Some("device_request") => Frame::DeviceRequest,
                 Some("end") => Frame::End(
                     serde_json::from_str::<Value>(&data)
                         .ok()

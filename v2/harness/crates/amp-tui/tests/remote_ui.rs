@@ -788,3 +788,62 @@ async fn without_mouse_capture_the_hint_says_select_it() {
     assert!(screen.contains("or select it with the mouse"), "{screen}");
     assert!(!screen.contains("Option-drag"), "{screen}");
 }
+
+/// #6276 (protocol 7.8.4): a device request made in AMP is asked at the keyboard too; an armed
+/// `y` there is the decision, signed with the harness key, and pins the device with no
+/// `device_added` notice. A second request decided in AMP first closes its question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_amp_device_request_is_answered_at_the_keyboard_or_closed_by_amp() {
+    let mut r = rig("devreq", MockOptions::default(), (160, 40)).await;
+    r.shell.submit("/remote").await;
+    r.until("https://amp.local/sessions/").await;
+    r.wait_hello().await;
+    let sid = r.mock.session_id().unwrap();
+    let hid = r.hello()["harness_id"].as_str().unwrap().to_owned();
+    let request = |mock: &MockRelay, device: &KeyPair, name: &str| {
+        let signed = envelope::sign_device_request(
+            device,
+            &crypto::new_nonce(),
+            &sid,
+            &hid,
+            name,
+            now_ms(),
+            &crypto::new_nonce(),
+        );
+        mock.add_device_request(&signed, USER, "jsims@example.test")
+    };
+
+    let device = KeyPair::generate();
+    let rid = request(&r.mock, &device, "Safari on iPhone");
+    let fp = crypto::fingerprint_display(device.public_raw());
+    r.until(&format!("device {fp} [y/N] (or approve in AMP)"))
+        .await;
+    assert!(r.shell.pairing_pending());
+    r.arm_pairing();
+    assert!(r.typed('y').await);
+    let res = r.pair_result(1).await;
+    assert_eq!(res["body"]["result"], "accepted", "{res}\n{}", r.screen());
+    assert_eq!(res["body"]["pairing_id"], rid.as_str());
+    assert_eq!(res["body"]["via"], "amp");
+    let row = r.mock.device_request(&rid).unwrap();
+    assert_eq!(row["decided_via"], "keyboard", "{row}");
+    r.shell.submit("/remote devices").await;
+    r.until("(approved in AMP)").await;
+    assert!(!r.screen().contains("was approved in AMP. Revoke it"));
+
+    // Decided in AMP before anyone typed: the question goes, and the notice says who approved.
+    let other = KeyPair::generate();
+    let rid2 = request(&r.mock, &other, "Chrome on macOS");
+    r.until(&format!(
+        "device {} [y/N]",
+        crypto::fingerprint_display(other.public_raw())
+    ))
+    .await;
+    r.mock.decide_device_request(&rid2, true).unwrap();
+    r.until("\"Chrome on macOS\" (").await;
+    r.until("was approved in AMP. Revoke it").await;
+    r.until("The question about \"Chrome on macOS\" is closed")
+        .await;
+    assert!(!r.shell.pairing_pending());
+    assert_eq!(r.mock.device_request(&rid2).unwrap()["decided_via"], "ui");
+}

@@ -433,6 +433,10 @@ pub struct StoredPin {
     /// A pin for this session only (org pin days 0): never written to disk.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_only: bool,
+    /// How it was pinned (7.7, #6251): `amp` for a device approved through AMP (7.8), `link`
+    /// for link pairing; `None` in a pin file written before #6276 (a link pairing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<super::envelope::PairVia>,
 }
 
 impl StoredPin {

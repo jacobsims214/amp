@@ -16,6 +16,15 @@
 //! oldest; a poster task numbers and signs them on one seq counter (section 6.1) as it batches
 //! them (~100 ms), resends what the relay hasn't accepted, and marks a gap with a notice, after
 //! which the actor sends a fresh snapshot. A heartbeat task beats every 20 s.
+//!
+//! Device approval through AMP (protocol 7.8, #6276, [`super::device_approval`]): the actor
+//! publishes the harness identity to amp-api's `/harness/v1/` when it starts (daily after that,
+//! every 10 min ±20% against an AMP without it, said once), reads the device requests on the
+//! relay's `device_request` hint, after every stream connection and every 30 s while one is open,
+//! pins approved devices (`via: amp`, a `device_added` notice unless this keyboard approved them)
+//! and reports `pinned`/`failed`. An interactive chat asks at the keyboard too
+//! ([`PairingPrompt`] with `via: Amp`); only a typed answer is signed as a decision, and a daemon
+//! ([`RemoteLink::set_mode`]) never asks or signs.
 
 use std::{
     collections::VecDeque,
@@ -32,8 +41,10 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::crypto::{KeyPair, KeyStore};
+use super::device_approval::{self as approval, ApiOutcome, Decided, DeviceRequestRow};
 use super::envelope::{
-    self, Code, Command, CommandContext, EventSigner, Refusal, ReplayState, VerifiedCommand,
+    self, Code, Command, CommandContext, Decision, EventSigner, HarnessMode, PairVia, Refusal,
+    ReplayState, VerifiedCommand,
 };
 use super::history::{self, LiveState};
 use super::live::{self, LiveEntry, LiveRecord};
@@ -493,7 +504,8 @@ pub struct RemoteOn {
     pub fingerprint: String,
 }
 
-/// A pairing request that passed every check: show it and answer `y`/`N` locally.
+/// A pairing request that passed every check: show it and answer `y`/`N` locally. Also a
+/// device request from AMP (7.8.4, `via: Amp`) in an interactive chat, which AMP can answer too.
 #[derive(Debug)]
 pub struct PairingPrompt {
     pub device_id: String,
@@ -501,26 +513,38 @@ pub struct PairingPrompt {
     pub device_name: String,
     pub email: String,
     pub user_agent: String,
-    /// `NNNN-NNNN`: must match the code the browser shows.
+    /// Link pairing: `NNNN-NNNN`, which must match the code the browser shows. AMP request: the
+    /// device's display fingerprint (`29CA-E6B5-00C2-66CB`), as the AMP prompt shows it.
     pub code: String,
-    /// The prompt times out (answer N) at this time.
+    /// The prompt times out at this time: link pairing answers N; an AMP request stays open for
+    /// AMP until amp-api expires it.
     pub expires_at_ms: i64,
-    /// Send `true` for y. Dropping it answers N.
+    /// Send `true` for y, `false` for N. Link pairing: dropping it answers N. AMP request:
+    /// dropping it answers nothing (AMP still can), and the link drops its end when AMP decided
+    /// first, so [`oneshot::Sender::is_closed`] says the prompt is over.
     pub answer: oneshot::Sender<bool>,
+    /// `Link`: a pairing link's request (7.5). `Amp`: a device request from AMP (7.8.4).
+    pub via: PairVia,
 }
 
 impl PairingPrompt {
-    /// The prompt line of section 7.5.
+    /// The prompt line of section 7.5, or of 7.8.4 for a device request from AMP.
     pub fn question(&self) -> String {
         let who = if self.email.is_empty() {
             String::new()
         } else {
             format!(" ({})", self.email)
         };
-        format!(
-            "Allow \"{}\"{who} to control this session? code {} [y/N]",
-            self.device_name, self.code
-        )
+        match self.via {
+            PairVia::Link => format!(
+                "Allow \"{}\"{who} to control this session? code {} [y/N]",
+                self.device_name, self.code
+            ),
+            PairVia::Amp => format!(
+                "Allow \"{}\"{who} to control this session? device {} [y/N] (or approve in AMP)",
+                self.device_name, self.code
+            ),
+        }
     }
 }
 
@@ -587,6 +611,11 @@ struct Shared {
     retrying: std::sync::atomic::AtomicBool,
     /// The current session's outbox, as numbers (#2438).
     outbox_stats: Arc<Mutex<OutboxStats>>,
+    /// Interactive (a TUI) or a daemon (12.6): a daemon never asks at a keyboard and never signs
+    /// a device decision (7.8.4).
+    mode: Mutex<HarnessMode>,
+    /// Device requests from AMP this harness handled, and when (7.8.5 step 7: 24 h).
+    amp_handled: Mutex<std::collections::HashMap<String, i64>>,
 }
 
 /// The remote link of one chat. Cheap to clone.
@@ -614,6 +643,8 @@ impl RemoteLink {
                 sending_pending: tokio::sync::Mutex::new(()),
                 retrying: std::sync::atomic::AtomicBool::new(false),
                 outbox_stats: Arc::new(Mutex::new(OutboxStats::default())),
+                mode: Mutex::new(HarnessMode::Interactive),
+                amp_handled: Mutex::new(Default::default()),
                 deps,
                 state,
                 local_tx,
@@ -623,6 +654,17 @@ impl RemoteLink {
                 key: Mutex::new(None),
             }),
         }
+    }
+
+    /// Marks this link a headless daemon's (12.6): it publishes its identity with `mode:
+    /// "daemon"`, never asks at a keyboard about a device request and never signs a device
+    /// decision: AMP is the only way a new device is approved (7.8.4). Interactive by default.
+    pub fn set_mode(&self, mode: HarnessMode) {
+        *lock(&self.shared.mode) = mode;
+    }
+
+    pub fn mode(&self) -> HarnessMode {
+        *lock(&self.shared.mode)
     }
 
     /// The badge's state; changes are sent as they happen.
@@ -1145,6 +1187,37 @@ enum Inbound {
     Viewers(u32),
     /// The poster sent a gap notice: send a fresh snapshot (#2438).
     Resync,
+    /// The identity publish's answer (8.5.1).
+    Published(ApiOutcome<()>),
+    /// amp-api's open device requests (8.5.3).
+    DeviceRequests(ApiOutcome<Vec<DeviceRequestRow>>),
+    /// amp-api's answer to the keyboard's decision on `request_id` (8.5.3).
+    Decided(String, Decided),
+}
+
+/// The link's side of device approval through AMP (7.8, #6276).
+#[derive(Default)]
+struct AmpApproval {
+    /// Whether amp-api serves `/harness/v1/`: `None` until the first publish answered.
+    available: Option<bool>,
+    /// The "too old" line was said (13.1: once, again only when the state changes).
+    told_missing: bool,
+    publishing: bool,
+    /// The next identity publish (ms).
+    publish_at_ms: i64,
+    polling: bool,
+    /// A read was asked for while one ran, or before the publish answered.
+    poll_again: bool,
+    /// The next 30 s read while a request isn't final (7.8.4).
+    poll_at_ms: Option<i64>,
+    /// The keyboard prompts open in the TUI, by `request_id`.
+    prompts: std::collections::HashMap<String, oneshot::Receiver<bool>>,
+    /// Requests asked about at the keyboard once (not asked again).
+    prompted: std::collections::HashSet<String>,
+    /// Keyboard decisions on their way to amp-api: the device's name.
+    deciding: std::collections::HashMap<String, String>,
+    /// Requests this keyboard approved: their pin gets no `device_added` notice (7.8.5).
+    keyboard_approved: std::collections::HashSet<String>,
 }
 
 /// A prompt waiting in the follow-up queue.
@@ -1267,6 +1340,8 @@ struct Actor {
     poster_rx: Option<mpsc::UnboundedReceiver<PosterMsg>>,
     control: mpsc::UnboundedReceiver<Control>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Device approval through AMP (7.8).
+    amp: AmpApproval,
 }
 
 impl Actor {
@@ -1341,6 +1416,7 @@ impl Actor {
             poster_rx: Some(poster_rx),
             control,
             tasks: Vec::new(),
+            amp: AmpApproval::default(),
             link,
         }
     }
@@ -1613,6 +1689,8 @@ impl Actor {
 
     async fn run(mut self) {
         self.start_tasks();
+        // 8.5.1: a TUI publishes its identity when /remote is enabled, a daemon when it starts.
+        self.spawn_publish();
         self.publish_state();
         let feed = Arc::clone(&self.deps().feed);
         self.seed_tail(&feed);
@@ -1817,6 +1895,7 @@ impl Actor {
         if let Some(u) = self.uploads.as_mut() {
             u.sweep(now);
         }
+        self.amp_tick(now);
         self.maybe_status(false);
         if self.last_commands.is_some() {
             self.maybe_commands();
@@ -1944,6 +2023,8 @@ impl Actor {
                 self.backoff = self.tuning().backoff_base;
                 self.send_hello();
                 self.publish_state();
+                // 7.8.4: the device requests are read after every connection of the stream.
+                self.want_device_requests();
             }
             Inbound::StreamDown(g, err) if g == self.stream_gen => {
                 if let Some(reason) = err.as_ref().and_then(RelayError::ended_reason) {
@@ -1972,6 +2053,9 @@ impl Actor {
             Inbound::TokenExpired => self.refresh_token().await,
             Inbound::Viewers(n) => self.set_viewers(n),
             Inbound::Resync => self.resync(),
+            Inbound::Published(out) => self.on_published(out),
+            Inbound::DeviceRequests(out) => self.on_device_requests(out),
+            Inbound::Decided(request_id, out) => self.on_decided(request_id, out),
         }
         None
     }
@@ -2038,6 +2122,8 @@ impl Actor {
             // replaces it back, since only the connect token's holder can open one).
             Frame::End(reason) if reason == "replaced" => self.stream_down(None),
             Frame::End(reason) => return Some((reason, false)),
+            // Only a hint (7.8.1): read the requests from amp-api, never act on the frame.
+            Frame::DeviceRequest => self.want_device_requests(),
             Frame::Other(_) => {}
         }
         None
@@ -2741,6 +2827,7 @@ impl Actor {
                     code: cand.code.clone(),
                     expires_at_ms: window.expires_at_ms(),
                     answer,
+                    via: PairVia::Link,
                 };
                 // Nobody to ask: dropping the prompt answers N.
                 let _ = self.link.shared.local_tx.send(LocalEvent::Pairing(prompt));
@@ -2750,8 +2837,17 @@ impl Actor {
     }
 
     fn send_pair_result(&mut self, r: PairResult) {
+        self.send_pair_result_via(r, PairVia::Link);
+    }
+
+    /// `pair_result` with its `via` (7.8.5: `"link"` for link pairing, `"amp"` for AMP).
+    fn send_pair_result_via(&mut self, r: PairResult, via: PairVia) {
         let dev = r.device_id.clone();
-        self.send("pair_result", dev.as_deref(), r.body());
+        self.send(
+            "pair_result",
+            dev.as_deref(),
+            envelope::pair_result_body(&r, via),
+        );
     }
 
     fn on_pair_answer(&mut self, yes: bool) {
@@ -2775,30 +2871,13 @@ impl Actor {
             return;
         }
         let now = now_ms();
-        // A session-only pin lasts the session: its lifetime, or the longest pin without one.
-        let session_end = self
-            .expires_at_ms
-            .unwrap_or(now + pairing::MAX_PIN_DAYS * pairing::DAY_MS);
-        let until = pairing::pin_until(now, self.pin_days, session_end);
-        let pin = StoredPin {
-            device_id: cand.device_id.clone(),
-            device_pub: crate::remote::crypto::b64u(&cand.device_pub),
-            name: cand.device_name.clone(),
-            user_id: self.user_id,
-            paired_at_ms: now,
-            pinned_until_ms: until,
-            session_only: self.pin_days <= 0,
-        };
-        let saved = self
-            .link
-            .pins()
-            .and_then(|mut p| p.as_mut().map(|p| p.pin(pin, now)).unwrap_or(Ok(())));
-        if let Err(e) = saved {
-            self.link.notice(
-                NoticeLevel::Error,
-                format!("remote: the paired device could not be saved: {e}"),
-            );
-        }
+        let until = self.pin_device(
+            &cand.device_id,
+            &cand.device_pub,
+            &cand.device_name,
+            PairVia::Link,
+            now,
+        );
         self.send_pair_result(PairResult {
             pairing_id: cand.pairing_id,
             device_id: Some(cand.device_id.clone()),
@@ -2811,6 +2890,451 @@ impl Actor {
         self.last_activity_ms = now;
         self.maybe_status(true);
         self.publish_state();
+    }
+
+    /// Pins a device for this user (7.7) and says so in the status: `pinned_until_ms`. A pin the
+    /// file can't keep is still used for this session (the person is told).
+    fn pin_device(
+        &mut self,
+        device_id: &str,
+        device_pub: &[u8],
+        name: &str,
+        via: PairVia,
+        now: i64,
+    ) -> i64 {
+        // A session-only pin lasts the session: its lifetime, or the longest pin without one.
+        let session_end = self
+            .expires_at_ms
+            .unwrap_or(now + pairing::MAX_PIN_DAYS * pairing::DAY_MS);
+        let until = pairing::pin_until(now, self.pin_days, session_end);
+        let pin = StoredPin {
+            device_id: device_id.to_owned(),
+            device_pub: crate::remote::crypto::b64u(device_pub),
+            name: name.to_owned(),
+            user_id: self.user_id,
+            paired_at_ms: now,
+            pinned_until_ms: until,
+            session_only: self.pin_days <= 0,
+            via: Some(via),
+        };
+        let saved = self
+            .link
+            .pins()
+            .and_then(|mut p| p.as_mut().map(|p| p.pin(pin, now)).unwrap_or(Ok(())));
+        if let Err(e) = saved {
+            self.link.notice(
+                NoticeLevel::Error,
+                format!("remote: the paired device could not be saved: {e}"),
+            );
+        }
+        until
+    }
+
+    // -- Device approval through AMP (7.8, 8.5; #6276) ----------------------------------------
+
+    fn spawn_amp(&mut self, f: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(f));
+    }
+
+    /// The harness's own credential for `/harness/v1/` (the OAuth login; agent tokens are #6278).
+    fn bearer_source(&self) -> Arc<dyn TokenSource> {
+        Arc::clone(&self.deps().tokens)
+    }
+
+    /// `PUT /harness/v1/harnesses/:harness_id` with a fresh signed proof (8.5.1).
+    fn spawn_publish(&mut self) {
+        if self.amp.publishing {
+            return;
+        }
+        self.amp.publishing = true;
+        let setup = &self.deps().setup;
+        let body = approval::identity_body(
+            &self.key,
+            &setup.host,
+            &setup.os,
+            self.link.mode(),
+            now_ms(),
+        );
+        let (client, tokens, tx) = (
+            self.client.clone(),
+            self.bearer_source(),
+            self.inbound_tx.clone(),
+        );
+        let harness_id = self.key.id().to_owned();
+        self.spawn_amp(async move {
+            let out = match tokens.oauth_token().await {
+                Ok(t) => approval::publish(&client, &t, &harness_id, body).await,
+                Err(e) => ApiOutcome::Failed(no_login(e)),
+            };
+            let _ = tx.send(Inbound::Published(out));
+        });
+    }
+
+    /// Reads the device requests now, or as soon as the current read (or the first publish)
+    /// answered. Nothing while this AMP has no `/harness/v1/`.
+    fn want_device_requests(&mut self) {
+        match self.amp.available {
+            Some(true) if !self.amp.polling => self.spawn_poll(),
+            Some(true) | None => self.amp.poll_again = true,
+            Some(false) => {}
+        }
+    }
+
+    fn spawn_poll(&mut self) {
+        self.amp.polling = true;
+        self.amp.poll_again = false;
+        self.amp.poll_at_ms = None;
+        let (client, tokens, tx) = (
+            self.client.clone(),
+            self.bearer_source(),
+            self.inbound_tx.clone(),
+        );
+        let harness_id = self.key.id().to_owned();
+        self.spawn_amp(async move {
+            let out = match tokens.oauth_token().await {
+                Ok(t) => approval::device_requests(&client, &t, &harness_id).await,
+                Err(e) => ApiOutcome::Failed(no_login(e)),
+            };
+            let _ = tx.send(Inbound::DeviceRequests(out));
+        });
+    }
+
+    /// Says once that this AMP has no `/harness/v1/` (13.1) and retries the publish slowly.
+    fn amp_missing(&mut self) {
+        let was = self.amp.available;
+        self.amp.available = Some(false);
+        self.amp.poll_again = false;
+        self.amp.poll_at_ms = None;
+        if !self.amp.told_missing || was == Some(true) {
+            self.amp.told_missing = true;
+            let text = approval::too_old_text(&self.deps().setup.api_base);
+            tracing::warn!("{text}");
+            self.link.notice(NoticeLevel::Warn, text);
+        }
+        self.amp.publish_at_ms =
+            now_ms() + approval::jittered(approval::RETRY_EVERY).as_millis() as i64;
+    }
+
+    fn on_published(&mut self, out: ApiOutcome<()>) {
+        self.amp.publishing = false;
+        match out {
+            ApiOutcome::Ok(()) => {
+                self.amp.available = Some(true);
+                self.amp.told_missing = false;
+                self.amp.publish_at_ms = now_ms() + approval::PUBLISH_EVERY.as_millis() as i64;
+                // The requests made while the identity wasn't there yet (or before this start).
+                self.want_device_requests();
+                if self.amp.poll_again && !self.amp.polling {
+                    self.spawn_poll();
+                }
+            }
+            ApiOutcome::Missing => self.amp_missing(),
+            ApiOutcome::Failed(e) => {
+                // AMP approval waits; nothing else does (8.5.1: best effort for a TUI, a daemon
+                // retries). Paired devices and link pairing keep working.
+                tracing::warn!(error = %e, "remote: the harness identity wasn't published to AMP");
+                self.amp.publish_at_ms =
+                    now_ms() + approval::jittered(approval::RETRY_EVERY).as_millis() as i64;
+            }
+        }
+    }
+
+    fn on_device_requests(&mut self, out: ApiOutcome<Vec<DeviceRequestRow>>) {
+        self.amp.polling = false;
+        match out {
+            ApiOutcome::Ok(rows) => self.on_device_rows(rows),
+            ApiOutcome::Missing => {
+                self.amp_missing();
+                return;
+            }
+            ApiOutcome::Failed(e) => {
+                tracing::debug!(error = %e, "remote: the device requests couldn't be read");
+                self.amp.poll_at_ms = Some(now_ms() + approval::POLL_EVERY.as_millis() as i64);
+            }
+        }
+        if self.amp.poll_again {
+            self.spawn_poll();
+        }
+    }
+
+    /// Runs 7.8.5 on every request amp-api listed (oldest first).
+    fn on_device_rows(&mut self, rows: Vec<DeviceRequestRow>) {
+        let now = now_ms();
+        let handled: std::collections::HashSet<String> = {
+            let mut h = lock(&self.link.shared.amp_handled);
+            h.retain(|_, at| now - *at < approval::HANDLED_FOR_MS);
+            h.keys().cloned().collect()
+        };
+        let mut open = false;
+        let mut listed = std::collections::HashSet::new();
+        for row in rows {
+            listed.insert(row.request_id.clone());
+            if handled.contains(&row.request_id) {
+                continue;
+            }
+            let sid = self.session_id.clone();
+            let live = [sid.as_str()];
+            let ctx = envelope::DeviceRequestContext {
+                now_ms: now,
+                live_session_ids: &live,
+                harness_id: self.key.id(),
+                harness_user_id: self.user_id,
+                row_user_id: row.user_id,
+                expires_at_ms: row.expires_at_ms,
+                already_handled: false,
+            };
+            let checked = envelope::check_device_request(&row.request, &row.sig, &ctx);
+            match (row.state.as_str(), checked) {
+                ("denied", Ok(_) | Err(Code::RequestExpired)) => self.amp_denied(&row),
+                // A denied row that isn't this session's (or isn't sound) needs nothing.
+                ("denied", Err(_)) => self.amp_handled(&row.request_id),
+                ("pending" | "approved", Err(code)) => self.amp_failed(&row, code),
+                ("pending", Ok(req)) => {
+                    open = true;
+                    self.amp_prompt(&row, &req);
+                }
+                ("approved", Ok(req)) => self.amp_approved(&row, &req),
+                _ => {}
+            }
+        }
+        // A prompt whose request amp-api no longer lists (expired, cancelled) or that this link
+        // handled is over: dropping its end closes it in the TUI.
+        let handled_now = lock(&self.link.shared.amp_handled).clone();
+        self.amp
+            .prompts
+            .retain(|id, _| listed.contains(id) && !handled_now.contains_key(id));
+        self.amp.poll_at_ms = (open || !self.amp.deciding.is_empty())
+            .then(|| now + approval::POLL_EVERY.as_millis() as i64);
+    }
+
+    fn amp_handled(&mut self, request_id: &str) {
+        lock(&self.link.shared.amp_handled).insert(request_id.to_owned(), now_ms());
+        self.amp.prompts.remove(request_id);
+        self.amp.prompted.remove(request_id);
+    }
+
+    /// Reports `result` to amp-api in the background (`…/result`, best effort: logged).
+    fn amp_report(
+        &mut self,
+        request_id: &str,
+        result: &'static str,
+        code: Option<Code>,
+        until: Option<i64>,
+    ) {
+        let (client, tokens) = (self.client.clone(), self.bearer_source());
+        let rid = request_id.to_owned();
+        self.spawn_amp(async move {
+            let r = match tokens.oauth_token().await {
+                Ok(t) => {
+                    approval::report(&client, &t, &rid, result, code.map(Code::as_str), until)
+                        .await
+                }
+                Err(e) => Err(no_login(e)),
+            };
+            if let Err(e) = r {
+                tracing::warn!(error = %e, result, "remote: a device request's result wasn't recorded in AMP");
+            }
+        });
+    }
+
+    /// Steps 1-7 failed: `failed` to amp-api and to the device.
+    fn amp_failed(&mut self, row: &DeviceRequestRow, code: Code) {
+        let device = row.member("device_id").map(str::to_owned);
+        self.amp_handled(&row.request_id);
+        self.amp_report(&row.request_id, "failed", Some(code), None);
+        self.send_pair_result_via(
+            PairResult {
+                pairing_id: row.request_id.clone(),
+                device_id: device.clone(),
+                result: "failed",
+                code: Some(code),
+                tries_left: None,
+                pinned_until_ms: None,
+            },
+            PairVia::Amp,
+        );
+        self.log_action("device_request", device.as_deref(), code.as_str());
+    }
+
+    /// Denied (in AMP or at this keyboard): `rejected` to the device; amp-api is already final.
+    fn amp_denied(&mut self, row: &DeviceRequestRow) {
+        let device = row.member("device_id").map(str::to_owned);
+        let asked = self.amp.prompts.contains_key(&row.request_id);
+        self.amp_handled(&row.request_id);
+        self.send_pair_result_via(
+            PairResult {
+                pairing_id: row.request_id.clone(),
+                device_id: device.clone(),
+                result: "rejected",
+                code: Some(Code::Rejected),
+                tries_left: None,
+                pinned_until_ms: None,
+            },
+            PairVia::Amp,
+        );
+        if asked {
+            let name = sanitize_name(row.member("device_name").unwrap_or_default());
+            self.link.notice(
+                NoticeLevel::Info,
+                format!("The device request from \"{name}\" was denied in AMP."),
+            );
+        }
+        self.log_action("device_request", device.as_deref(), "rejected");
+    }
+
+    /// Approved (in AMP or at this keyboard), steps 1-7 passed: pin it (`via: amp`), report
+    /// `pinned`, `pair_result accepted`, and the `device_added` notice unless this keyboard
+    /// approved it (7.8.5).
+    fn amp_approved(&mut self, row: &DeviceRequestRow, req: &envelope::DeviceRequest) {
+        let now = now_ms();
+        let Some(device_pub) = crate::remote::crypto::b64u_decode(&req.device_pub) else {
+            // check_device_request decoded it already.
+            return self.amp_failed(row, Code::DeviceIdMismatch);
+        };
+        let name = sanitize_name(&req.device_name);
+        let by_keyboard = self.amp.keyboard_approved.remove(&row.request_id);
+        self.amp_handled(&row.request_id);
+        let until = self.pin_device(&req.device_id, &device_pub, &name, PairVia::Amp, now);
+        self.amp_report(&row.request_id, "pinned", None, Some(until));
+        self.send_pair_result_via(
+            PairResult {
+                pairing_id: row.request_id.clone(),
+                device_id: Some(req.device_id.clone()),
+                result: "accepted",
+                code: None,
+                tries_left: None,
+                pinned_until_ms: Some(until),
+            },
+            PairVia::Amp,
+        );
+        // The keyboard's own `y` was said in the chat already; anything else is announced.
+        if !by_keyboard {
+            let body = envelope::device_added_notice(&req.device_name, &device_pub);
+            if let Some(text) = body.get("text").and_then(Value::as_str) {
+                self.link.notice(NoticeLevel::Warn, text.to_owned());
+            }
+            self.send("chat_event", None, body);
+        }
+        self.log_action("device_request", Some(&req.device_id), "accepted");
+        self.last_activity_ms = now;
+        self.maybe_status(true);
+        self.publish_state();
+    }
+
+    /// A pending request that passed steps 1-7: in an interactive chat, ask at the keyboard once
+    /// (7.8.4). A daemon only waits for AMP.
+    fn amp_prompt(&mut self, row: &DeviceRequestRow, req: &envelope::DeviceRequest) {
+        if self.link.mode() != HarnessMode::Interactive
+            || self.amp.prompted.contains(&row.request_id)
+            || self.amp.deciding.contains_key(&row.request_id)
+        {
+            return;
+        }
+        let fp = crate::remote::crypto::b64u_decode(&req.device_pub)
+            .map(|raw| crate::remote::crypto::fingerprint_display(&raw))
+            .unwrap_or_default();
+        let (answer, rx) = oneshot::channel();
+        let prompt = PairingPrompt {
+            device_id: req.device_id.clone(),
+            device_name: sanitize_name(&req.device_name),
+            email: pairing::sanitize_for_terminal(&row.user_email, 254),
+            user_agent: pairing::sanitize_for_terminal(&row.user_agent, 200),
+            code: fp,
+            expires_at_ms: row.expires_at_ms,
+            answer,
+            via: PairVia::Amp,
+        };
+        if self
+            .link
+            .shared
+            .local_tx
+            .send(LocalEvent::Pairing(prompt))
+            .is_ok()
+        {
+            self.amp.prompted.insert(row.request_id.clone());
+            self.amp.prompts.insert(row.request_id.clone(), rx);
+        }
+    }
+
+    /// The keyboard's answers to AMP requests, and the slow timers (publish, 30 s read).
+    fn amp_tick(&mut self, now: i64) {
+        let mut answers = Vec::new();
+        self.amp.prompts.retain(|id, rx| match rx.try_recv() {
+            Ok(yes) => {
+                answers.push((id.clone(), yes));
+                false
+            }
+            Err(oneshot::error::TryRecvError::Empty) => true,
+            // The TUI closed it unanswered (replaced, expired, remote off): AMP still can.
+            Err(oneshot::error::TryRecvError::Closed) => false,
+        });
+        for (request_id, yes) in answers {
+            self.keyboard_decision(request_id, yes);
+        }
+        if !self.amp.publishing && self.amp.publish_at_ms > 0 && now >= self.amp.publish_at_ms {
+            self.spawn_publish();
+        }
+        if self.amp.poll_at_ms.is_some_and(|at| now >= at) {
+            self.amp.poll_at_ms = None;
+            self.want_device_requests();
+        }
+    }
+
+    /// Sends the decision typed at this keyboard, signed with the harness key (8.5.3). Never for
+    /// a daemon, and only for a request that passed steps 1-7 when it was asked.
+    fn keyboard_decision(&mut self, request_id: String, yes: bool) {
+        if self.link.mode() != HarnessMode::Interactive {
+            return;
+        }
+        let decision = if yes {
+            Decision::Approve
+        } else {
+            Decision::Deny
+        };
+        let proof = envelope::device_decision_body(&self.key, &request_id, decision, now_ms());
+        self.amp.deciding.insert(request_id.clone(), String::new());
+        let (client, tokens, tx) = (
+            self.client.clone(),
+            self.bearer_source(),
+            self.inbound_tx.clone(),
+        );
+        self.spawn_amp(async move {
+            let out = match tokens.oauth_token().await {
+                Ok(t) => approval::decide(&client, &t, &request_id, decision, proof).await,
+                Err(e) => Decided::Refused(no_login(e).message),
+            };
+            let _ = tx.send(Inbound::Decided(request_id, out));
+        });
+    }
+
+    fn on_decided(&mut self, request_id: String, out: Decided) {
+        self.amp.deciding.remove(&request_id);
+        match out {
+            Decided::Taken(Decision::Approve) => {
+                self.amp.keyboard_approved.insert(request_id.clone());
+            }
+            Decided::Taken(Decision::Deny) => {}
+            Decided::AlreadyDecided(state) => {
+                // First decision wins (7.8.3): AMP's answer stands.
+                self.link.notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "AMP had already answered that device request ({state}); its answer stands."
+                    ),
+                );
+            }
+            Decided::Refused(code) => {
+                self.link.notice(
+                    NoticeLevel::Warn,
+                    format!(
+                        "AMP didn't take the keyboard's answer to that device request ({code})."
+                    ),
+                );
+            }
+        }
+        // The pin (or the rejection) follows from amp-api's state.
+        self.want_device_requests();
     }
 
     async fn new_window(&mut self) -> Result<(String, i64), String> {
@@ -2953,6 +3477,22 @@ fn uploads_for(deps: &RemoteDeps, remote_session_id: &str) -> Option<Uploads> {
         .and_then(|f| f.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| remote_session_id.to_owned());
     Some(Uploads::new(&state.join("uploads"), &chat_id))
+}
+
+/// A device's name for the terminal and the pin (7.5 step 13's sanitising), as link pairing
+/// keeps it.
+fn sanitize_name(name: &str) -> String {
+    pairing::sanitize_for_terminal(name, 64)
+}
+
+/// An error for a `/harness/v1/` call made without a login.
+fn no_login(e: String) -> RelayError {
+    RelayError {
+        status: 0,
+        code: None,
+        message: e,
+        body: Box::new(Value::Null),
+    }
 }
 
 /// How long a missed end is retried when the session has no limit (#2424): the relay never ends

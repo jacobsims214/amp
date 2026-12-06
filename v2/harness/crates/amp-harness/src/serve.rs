@@ -35,6 +35,8 @@
 //!
 //! Pairing a new device needs an approval this daemon can't give from a keyboard: a pairing
 //! request expires refused (logged as a `chat_event` notice); devices paired before keep working.
+//! A device is approved in AMP instead (protocol 7.8, #6276): the link runs in daemon mode, so it
+//! never asks at a keyboard and never signs a device decision.
 
 use std::{
     io::Write,
@@ -338,6 +340,9 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
     .await;
     let (link, remote_log) = match &remote {
         Ok((link, warning)) => {
+            // AMP is the only way a new device is approved here: no keyboard question, and no
+            // decision is ever signed (protocol 7.8.4, #6276).
+            link.set_mode(amp_core::remote::envelope::HarnessMode::Daemon);
             link.retry_pending_ends();
             shell.set_remote(Ok(link.clone()), warning.clone());
             (
