@@ -364,6 +364,16 @@ describe('Session page', () => {
     expect(within(row1).getByRole('link', { name: 'All sessions' })).toBeInTheDocument()
     expect(within(row1).getByRole('heading', { level: 1 })).toHaveTextContent('jacobs-mbp')
     expect(within(row1).getByText('Laptop online')).toBeInTheDocument()
+    // A long laptop name ellipsizes on a phone instead of running under the status pill (#6336):
+    // the host can shrink (last, after the facts) and its name truncates; from `sm` up it keeps
+    // the desktop header's no-shrink, and the right cluster never shrinks on a phone.
+    const h1 = within(row1).getByRole('heading', { level: 1 })
+    expect(h1).toHaveClass('min-w-0', 'overflow-hidden', 'sm:shrink-0')
+    expect(h1).not.toHaveClass('shrink-0')
+    expect(within(h1).getByText('jacobs-mbp')).toHaveClass('truncate', 'min-w-0')
+    // ...and the facts give up their room before the host does; from `sm` up their box is `contents`.
+    expect(within(row1).getByTestId('header-facts-short').parentElement).toHaveClass('min-w-0', 'shrink-[100]', 'sm:contents')
+    expect(within(row1).getByText('Laptop online').closest('.ml-auto')).toHaveClass('shrink-0')
 
     // Disconnect is reachable from the overflow menu (the phone's only way to it: the desktop
     // button is `hidden sm:block`, so it is not on a phone's header), and it still takes two steps:

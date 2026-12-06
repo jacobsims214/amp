@@ -143,11 +143,14 @@ function Frame({ title, children, right, sub, ticket, keyboard = null }: {
           {/* Full page loads: this page has its own strict CSP, the rest of the app doesn't. */}
           <a href="/sessions" className="amp-btn amp-btn-ghost amp-btn-sm shrink-0 min-h-8 min-w-9" aria-label="All sessions"><ArrowLeft size={14} /><span className="hidden sm:inline">Sessions</span></a>
           <div className="min-w-0 flex-1 flex items-baseline gap-x-2.5 gap-y-0 flex-nowrap sm:flex-none sm:flex-wrap">
-            {/* The host never shrinks; the facts after it give up their room instead (the mockup's
-                priority order): a phone shows the whole laptop name and lets the detail truncate.
-                `min-w-0` on the host wrapper lets the facts below it shrink to nothing. */}
-            <h1 className="amp-heading m-0 text-[15px] sm:text-[17px] text-ink shrink-0 truncate inline-flex items-center gap-1.5"><MonitorSmartphone size={15} className="shrink-0 self-center" aria-hidden="true" />{title}</h1>
-            {sub}
+            {/* The facts after the host give up their room first (the mockup's priority order):
+                on a phone they sit in a box with a large shrink factor, so they shrink to nothing
+                before the host loses a pixel. Only then does the host shrink, and its name
+                ellipsizes instead of running under the status pill (#6336: a long laptop name at
+                390px). From `sm` up the host keeps `shrink-0` and the facts box is `contents`, so
+                the desktop header is laid out exactly as before. */}
+            <h1 className="amp-heading m-0 text-[15px] sm:text-[17px] text-ink min-w-0 shrink sm:shrink-0 overflow-hidden inline-flex items-center gap-1.5"><MonitorSmartphone size={15} className="shrink-0 self-center" aria-hidden="true" /><span className="truncate min-w-0">{title}</span></h1>
+            {sub && <div className="flex items-baseline min-w-0 shrink-[100] empty:hidden sm:contents">{sub}</div>}
           </div>
           {right && <div className="ml-auto flex items-center gap-1.5 sm:gap-2 flex-nowrap shrink-0 sm:flex-wrap sm:shrink">{right}</div>}
         </div>
