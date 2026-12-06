@@ -35,6 +35,10 @@ func newRelayReplica(t *testing.T, w *rbacWorld, clock *testClock, name string) 
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	go e.rl.Run(ctx)
+	// newRelayEnvIn's cleanup only cancels the cluster node; without this the
+	// relay's 50ms sweep loop outlives the test (14 were still running when
+	// cmd/server hit its timeout in CI, AMP #6224).
+	t.Cleanup(cancel)
 	stopNode := e.stop
 	e.stop = func() { cancel(); stopNode() }
 	return &relayReplica{relayEnv: e}

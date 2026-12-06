@@ -1085,13 +1085,108 @@ impl WorkerSessionInfo {
     }
 }
 
+/// How many finished workers keep their feed in memory (AMP #6181). Each feed holds up to
+/// [`worker_session::WORKER_FEED_MAX_ENTRIES`] events, so a multi-day session with hundreds of
+/// finished tickets would otherwise hold all of them. Older finished workers keep their
+/// [`WorkerSessionInfo`] (status, outcome, dispatch token) but drop the feed; their session is
+/// read back from its session file ([`Supervisor::feed_or_replay`], or amp-tui's replay when
+/// [`Supervisor::feed`] is `None`).
+pub const FINISHED_FEEDS_KEPT: usize = 32;
+
 /// A worker that finished in this process: its feed stays viewable.
 struct FinishedWorker {
     info: WorkerSessionInfo,
-    feed: Arc<WorkerFeed>,
+    /// `None` once evicted ([`FINISHED_FEEDS_KEPT`]): read the session file instead.
+    feed: Option<Arc<WorkerFeed>>,
     /// The dispatch token the run worked under ("" before a dispatch, or on an old server): what
     /// [`Supervisor::ticket_hold`] compares AMP's current dispatch with (#4304).
     dispatch_id: String,
+    /// When it finished, as an insertion counter: the smallest feeds are evicted first.
+    order: u64,
+}
+
+/// The finished workers of this process, by ticket (the latest run of each), holding at most
+/// `keep` feeds (AMP #6181).
+struct FinishedWorkers {
+    by_task: BTreeMap<i64, FinishedWorker>,
+    next: u64,
+    keep: usize,
+}
+
+impl FinishedWorkers {
+    fn new(keep: usize) -> Self {
+        Self {
+            by_task: BTreeMap::new(),
+            next: 0,
+            keep,
+        }
+    }
+
+    /// Records ticket `task_id`'s finished run (replacing an earlier one), then drops the feeds
+    /// of the oldest finished workers past `keep`.
+    fn insert(
+        &mut self,
+        task_id: i64,
+        info: WorkerSessionInfo,
+        feed: Arc<WorkerFeed>,
+        dispatch_id: String,
+    ) {
+        let order = self.next;
+        self.next += 1;
+        self.by_task.insert(
+            task_id,
+            FinishedWorker {
+                info,
+                feed: Some(feed),
+                dispatch_id,
+                order,
+            },
+        );
+        while self.feeds_held() > self.keep {
+            let oldest = self
+                .by_task
+                .values_mut()
+                .filter(|f| f.feed.is_some())
+                .min_by_key(|f| f.order);
+            match oldest {
+                Some(f) => f.feed = None,
+                None => break,
+            }
+        }
+    }
+
+    fn get(&self, task_id: &i64) -> Option<&FinishedWorker> {
+        self.by_task.get(task_id)
+    }
+
+    fn contains_key(&self, task_id: &i64) -> bool {
+        self.by_task.contains_key(task_id)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&i64, &FinishedWorker)> {
+        self.by_task.iter()
+    }
+
+    /// How many finished workers still hold their feed in memory.
+    fn feeds_held(&self) -> usize {
+        self.by_task.values().filter(|f| f.feed.is_some()).count()
+    }
+}
+
+/// A finished worker's events read back from its session file: the run's own `session_file`,
+/// else `latest` (the newest file on disk for its ticket). `None` when there is no file or it
+/// can't be read.
+fn replay_finished(
+    info: &WorkerSessionInfo,
+    latest: impl FnOnce() -> Option<PathBuf>,
+) -> Option<Arc<WorkerFeed>> {
+    let file = info
+        .session_file
+        .clone()
+        .filter(|f| f.is_file())
+        .or_else(latest)?;
+    let events = worker_session::replay(&file).ok()?;
+    Some(WorkerFeed::from_events(events))
 }
 
 /// Who holds a ticket in AMP now, as [`Supervisor::ticket_hold`] reads it (#4304).
@@ -1250,7 +1345,7 @@ pub struct Supervisor {
     hooks: Option<Arc<dyn WorkerHooks>>,
     live: Mutex<BTreeMap<i64, LiveWorker>>,
     /// Workers that finished in this process, by ticket (the latest run of each).
-    finished: Mutex<BTreeMap<i64, FinishedWorker>>,
+    finished: Mutex<FinishedWorkers>,
     running: AtomicUsize,
     peak: AtomicUsize,
     /// Serializes `git worktree` changes (git's own lock fails rather than waits).
@@ -1310,7 +1405,7 @@ impl Supervisor {
             cancel: CancellationToken::new(),
             hooks,
             live: Mutex::new(BTreeMap::new()),
-            finished: Mutex::new(BTreeMap::new()),
+            finished: Mutex::new(FinishedWorkers::new(FINISHED_FEEDS_KEPT)),
             running: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             git_lock: tokio::sync::Mutex::new(()),
@@ -1620,7 +1715,10 @@ impl Supervisor {
             .map(|f| f.info.clone())
     }
 
-    /// The events of ticket `task_id`'s worker in this chat (live, or the last finished run).
+    /// The events of ticket `task_id`'s worker in this chat (live, or the last finished run),
+    /// from memory. `None` also for a finished worker whose feed was evicted
+    /// ([`FINISHED_FEEDS_KEPT`]): read [`Supervisor::latest_session_file`] then, or use
+    /// [`Supervisor::feed_or_replay`].
     pub fn feed(&self, task_id: i64) -> Option<Arc<WorkerFeed>> {
         if let Some(w) = self.live.lock().unwrap().get(&task_id) {
             return Some(Arc::clone(&w.feed));
@@ -1629,7 +1727,18 @@ impl Supervisor {
             .lock()
             .unwrap()
             .get(&task_id)
-            .map(|f| Arc::clone(&f.feed))
+            .and_then(|f| f.feed.clone())
+    }
+
+    /// [`Supervisor::feed`], or for a finished worker whose feed was evicted, its events replayed
+    /// from its session file (a fresh feed each call; nothing is cached back). `None` when this
+    /// chat ran no worker on `task_id`, or the evicted worker's session file is gone.
+    pub fn feed_or_replay(&self, task_id: i64) -> Option<Arc<WorkerFeed>> {
+        if let Some(feed) = self.feed(task_id) {
+            return Some(feed);
+        }
+        let info = self.finished_session(task_id)?;
+        replay_finished(&info, || self.latest_session_file(task_id))
     }
 
     /// The newest session file a worker on `task_id` wrote, in this process or an earlier one.
@@ -1817,11 +1926,9 @@ impl Supervisor {
         };
         self.finished.lock().unwrap().insert(
             report.task_id,
-            FinishedWorker {
-                info,
-                feed,
-                dispatch_id: report.dispatch_id.clone(),
-            },
+            info,
+            feed,
+            report.dispatch_id.clone(),
         );
     }
 
@@ -4369,6 +4476,110 @@ mod tests {
     // ---- AMP #3003: the run-start commit a worktree handover records ----
 
     /// A throwaway repository under the workspace's target dir (D13: never `/tmp`).
+    fn finished_info(task_id: i64, session_file: Option<PathBuf>) -> WorkerSessionInfo {
+        WorkerSessionInfo {
+            task_id,
+            agent_id: "amp:amp-worker-backend".into(),
+            phase: None,
+            model: None,
+            cwd: None,
+            since: SystemTime::now(),
+            ended: Some(SystemTime::now()),
+            totals: Totals::default(),
+            outcome: Some(WorkerOutcome::Completed),
+            error: None,
+            stopped_by: None,
+            returned: None,
+            session_file,
+            branch: None,
+            context_window: None,
+        }
+    }
+
+    /// AMP #6181: past `keep` finished workers, the oldest ones drop their feed but keep their
+    /// info and dispatch token; a ticket that finishes again gets a fresh feed and counts as new.
+    #[test]
+    fn finished_workers_hold_at_most_keep_feeds() {
+        let mut finished = FinishedWorkers::new(3);
+        for id in 1..=5 {
+            let feed = WorkerFeed::new();
+            feed.push(&AgentEvent::AgentStart);
+            finished.insert(id, finished_info(id, None), feed, format!("d{id}"));
+            assert!(finished.feeds_held() <= 3, "after #{id}");
+        }
+        assert_eq!(finished.feeds_held(), 3);
+        let held = |f: &FinishedWorkers, id| f.get(&id).unwrap().feed.is_some();
+        assert!(!held(&finished, 1) && !held(&finished, 2), "oldest evicted");
+        assert!(held(&finished, 3) && held(&finished, 4) && held(&finished, 5));
+        for id in 1..=5 {
+            let f = finished.get(&id).expect("info kept");
+            assert_eq!(f.info.task_id, id);
+            assert_eq!(f.dispatch_id, format!("d{id}"));
+            assert!(finished.contains_key(&id));
+        }
+        assert_eq!(finished.iter().count(), 5);
+
+        // #1 finishes again: it holds a feed, and #3 (now the oldest held) drops its own.
+        finished.insert(1, finished_info(1, None), WorkerFeed::new(), "d1b".into());
+        assert_eq!(finished.feeds_held(), 3);
+        assert!(held(&finished, 1) && !held(&finished, 3));
+        assert_eq!(finished.get(&1).unwrap().dispatch_id, "d1b");
+
+        let mut big = FinishedWorkers::new(FINISHED_FEEDS_KEPT);
+        for id in 0..(FINISHED_FEEDS_KEPT as i64 + 10) {
+            big.insert(
+                id,
+                finished_info(id, None),
+                WorkerFeed::new(),
+                String::new(),
+            );
+        }
+        assert_eq!(big.feeds_held(), FINISHED_FEEDS_KEPT);
+        assert_eq!(big.iter().count(), FINISHED_FEEDS_KEPT + 10);
+    }
+
+    /// AMP #6181: an evicted finished worker's events come back from its session file (the run's
+    /// own, else the newest on disk) through the same `worker_session::replay` ->
+    /// `WorkerFeed::from_events` path amp-tui's `open_worker` takes when `feed` is `None`.
+    #[test]
+    fn an_evicted_finished_worker_replays_from_its_session_file() {
+        let dir = repo_dir("evicted-replay");
+        let file = dir.join("7.jsonl");
+        let lines = [
+            r#"{"kind":"entry","type":"message","timestamp":1,"message":{"kind":"user","role":"user","content":"You are working AMP ticket #7","timestamp":1}}"#,
+            r#"{"kind":"entry","type":"message","timestamp":2,"message":{"kind":"assistant","role":"assistant","content":[{"type":"text","text":"all done"}],"api":"openai-completions","provider":"faux","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":2}}"#,
+        ];
+        std::fs::write(&file, lines.join("\n")).unwrap();
+        let ended_text = |feed: &WorkerFeed| {
+            let (events, _) = feed.tail(100);
+            events
+                .iter()
+                .filter_map(|(_, e)| match e {
+                    AgentEvent::MessageEnd {
+                        message: rpi_agent::AgentMessage::Assistant(a),
+                    } => a.content.iter().find_map(|c| match c {
+                        rpi_ai::types::Content::Text(t) => Some(t.text.clone()),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // The run's own session file.
+        let feed = replay_finished(&finished_info(7, Some(file.clone())), || None)
+            .expect("replayed from the run's file");
+        assert_eq!(ended_text(&feed), ["all done"]);
+        // No (or a vanished) file of its own: the newest on disk.
+        let feed = replay_finished(&finished_info(7, Some(dir.join("gone.jsonl"))), || {
+            Some(file.clone())
+        })
+        .expect("replayed from the latest file");
+        assert_eq!(ended_text(&feed), ["all done"]);
+        // Nothing on disk: nothing to show.
+        assert!(replay_finished(&finished_info(7, None), || None).is_none());
+    }
+
     fn repo_dir(name: &str) -> PathBuf {
         let base = std::env::var_os("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)

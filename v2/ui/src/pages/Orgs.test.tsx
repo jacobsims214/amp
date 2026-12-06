@@ -122,8 +122,18 @@ const mount = (me: Me, isAdmin = false, url = '/admin/orgs') => render(
   </AuthContext.Provider>,
 )
 
+/**
+ * The Members tab's list has loaded: its row for the member fixture is on screen.
+ *
+ * Every test that lands on Members waits for this before it switches tab or ends,
+ * so no `listOrgMembers` request is still settling when jsdom is torn down — that
+ * late `setLoading` was an unhandled `window is not defined` in CI (AMP #6223).
+ */
+const membersLoaded = () => screen.findByRole('cell', { name: /local-dev@amp\.local/ })
+
 /** The page opens on Members; the teams live behind the Teams tab. */
 const openTeams = async () => {
+  await membersLoaded()
   await userEvent.click(await screen.findByRole('button', { name: 'teams' }))
   return screen.findByRole('button', { name: `Inbox access for ${PLATFORM.name}` })
 }
@@ -210,6 +220,7 @@ describe('Teams & orgs > Inbox access (AMP #4877)', () => {
 
   it('a viewer with neither standing sees no action — and no dead end', async () => {
     mount(plainMember)
+    await membersLoaded()
     await userEvent.click(await screen.findByRole('button', { name: 'teams' }))
     // The list itself loaded: this is about the action's absence, not a blank page.
     expect(await screen.findByText(PLATFORM.name)).toBeInTheDocument()
@@ -222,6 +233,7 @@ describe('Teams & orgs > Inbox access (AMP #4877)', () => {
 
   it('no action at all for a non-manager, even with the row expanded', async () => {
     mount(plainMember)
+    await membersLoaded()
     await userEvent.click(await screen.findByRole('button', { name: 'teams' }))
     // Expand the row through its own toggle: the members load, the action still does not exist.
     await userEvent.click(await screen.findByRole('button', { name: new RegExp(PLATFORM.name) }))
@@ -307,6 +319,7 @@ describe('Teams & orgs > ?team= deep link (AMP #4910)', () => {
 
     // Members is the landing tab, so the invite form is what renders.
     expect(await screen.findByRole('form', { name: 'Invite to Default' })).toBeInTheDocument()
+    await membersLoaded()
     expect(screen.getByRole('button', { name: 'members' }).className).toContain('border-accent')
     expect(screen.queryByRole('region', { name: /Team inbox · submit access/ })).toBeNull()
     expect(grantReads).toEqual([])
@@ -321,6 +334,7 @@ describe('Teams & orgs > ?team= deep link (AMP #4910)', () => {
       expect(await screen.findByRole('form', { name: 'Invite to Default' })).toBeInTheDocument()
       expect(screen.queryByRole('region', { name: /Team inbox · submit access/ })).toBeNull()
       expect(selectedOrgName()).toContain(ORG.name)
+      await membersLoaded()
       unmount()
       grantReads = []
     }

@@ -1415,6 +1415,9 @@ impl Inner {
             "true",
         );
         line(&mut rows, "wake_on_worker_end", v, src);
+        for (key, value, source) in manager_wake_rows(&env, user_text.as_deref(), &user_file) {
+            line(&mut rows, key, value, source);
+        }
 
         head(&mut rows, "tools, workers, secrets");
         let (bash, bash_src) = match (
@@ -1510,6 +1513,53 @@ impl Inner {
 // ------------------------------------------------------------------------------------------------
 // Rows
 // ------------------------------------------------------------------------------------------------
+
+/// `/config`'s `[manager] wake_limit` and `wake_window_minutes` rows (AMP #6125): `(key, value,
+/// source)`. Each value is what chat resolves (env, then config.toml, else the default, via
+/// [`amp_core::approval_wait`], as `chat::load_wake_limit` does); an invalid one shows the
+/// resolver's error in its place.
+fn manager_wake_rows(
+    env: &dyn Fn(&str) -> Option<String>,
+    config: Option<&str>,
+    user_file: &str,
+) -> Vec<(&'static str, String, String)> {
+    use amp_core::approval_wait as aw;
+    let doc: Option<toml::Table> = config.and_then(|t| toml::from_str(t).ok());
+    let source = |var: &str, key: &str| {
+        if env(var).is_some_and(|v| !v.trim().is_empty()) {
+            format!("env {var}")
+        } else if doc
+            .as_ref()
+            .and_then(|d| d.get("manager")?.get(key))
+            .is_some()
+        {
+            format!("config {user_file}")
+        } else {
+            "default".to_owned()
+        }
+    };
+    let limit = match aw::resolve_wake_limit(env, config) {
+        Ok(0) => "0 (no limit)".to_owned(),
+        Ok(n) => n.to_string(),
+        Err(e) => format!("invalid: {e}"),
+    };
+    let window = match aw::resolve_wake_window_minutes(env, config) {
+        Ok(n) => format!("{n} min"),
+        Err(e) => format!("invalid: {e}"),
+    };
+    vec![
+        (
+            "wake_limit",
+            limit,
+            source(aw::ENV_WAKE_LIMIT, "wake_limit"),
+        ),
+        (
+            "wake_window_minutes",
+            window,
+            source(aw::ENV_WAKE_WINDOW_MINUTES, "wake_window_minutes"),
+        ),
+    ]
+}
 
 /// A dim column-header row: (title, width); width 0 is the last, flexible column.
 fn header(columns: &[(&str, usize)]) -> InfoRow {
@@ -2110,6 +2160,63 @@ mod tests {
             "fallback: [models] fallback"
         );
         assert_eq!(fallback_label("agent file model"), "agent file model");
+    }
+
+    /// AMP #6125: `/config` lists `[manager] wake_limit` and `wake_window_minutes` with the value
+    /// chat resolves and where it came from: env over config.toml over the defaults (0 / 10).
+    #[test]
+    fn manager_wake_rows_show_value_and_source() {
+        let file = "/u/config.toml";
+        let none = |_: &str| -> Option<String> { None };
+        assert_eq!(
+            manager_wake_rows(&none, None, file),
+            vec![
+                (
+                    "wake_limit",
+                    "0 (no limit)".to_owned(),
+                    "default".to_owned()
+                ),
+                (
+                    "wake_window_minutes",
+                    "10 min".to_owned(),
+                    "default".to_owned()
+                ),
+            ]
+        );
+        let cfg = "[manager]\nwake_limit = 5\nwake_window_minutes = 15\n";
+        assert_eq!(
+            manager_wake_rows(&none, Some(cfg), file),
+            vec![
+                ("wake_limit", "5".to_owned(), format!("config {file}")),
+                (
+                    "wake_window_minutes",
+                    "15 min".to_owned(),
+                    format!("config {file}")
+                ),
+            ]
+        );
+        let env = |k: &str| match k {
+            "AMP_HARNESS_WAKE_LIMIT" => Some("3".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            manager_wake_rows(&env, Some(cfg), file),
+            vec![
+                (
+                    "wake_limit",
+                    "3".to_owned(),
+                    "env AMP_HARNESS_WAKE_LIMIT".to_owned()
+                ),
+                (
+                    "wake_window_minutes",
+                    "15 min".to_owned(),
+                    format!("config {file}")
+                ),
+            ]
+        );
+        let bad = manager_wake_rows(&none, Some("[manager]\nwake_window_minutes = 0\n"), file);
+        assert!(bad[1].1.starts_with("invalid: "), "{bad:?}");
+        assert_eq!(bad[1].2, format!("config {file}"));
     }
 
     #[test]

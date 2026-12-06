@@ -279,6 +279,24 @@ undetected. If you cannot actually verify something (no build command applies, n
 programmatically), write "COULD NOT VERIFY: [why]" instead of asserting VERIFIED anyway — that's
 honest and still useful; a false VERIFIED is not.
 
+**What "verified" means depends on the kind of ticket.** Work runs Build → Review → Fix → Test
+(see "Phase order" in the `amp-planning` skill), and each phase checks only its own part:
+
+- **Build and fix tickets** (implementation): "verified" means the build or compile, the linter,
+  and the focused unit tests for what you changed (e.g. `go test ./internal/foo/...`,
+  `cargo check -p <crate>` and `cargo test -p <crate> <filter>`). Full-suite runs belong to the
+  dedicated test ticket. Build tickets **never start docker, compose or kube environments** — not
+  to "just check it runs", not briefly. If a criterion can only be proven in a running
+  environment, write "COULD NOT VERIFY: needs the test ticket's environment" and say which test
+  ticket covers it.
+- **Test tickets** own their environment end to end. Use the shared local env the ticket names
+  (its `test_env` metadata), label everything you start with `amp.ticket=<your ticket id>`, and
+  **tear down everything you started** (containers, volumes, networks, pods, namespaces,
+  port-forwards, background processes) before you complete. Prove it: run
+  `docker ps -a --filter label=amp.ticket=<id>` / `kubectl get all -l amp.ticket=<id>` and put the
+  empty output in your completion comment. A test ticket that leaves its env running is not done,
+  even if every test passed.
+
 **Not all work is in git.** Business and ops work (research, a comparison doc, a customer email
 draft, a spreadsheet) often runs in a plain folder. If your working directory is not a git
 repository, or your harness says you have no branch of your own (AMP Harness: `git: none` or
@@ -301,14 +319,24 @@ needed**: the tickets that depend on yours then wait until the merge is recorded
 webhook, CI's `amp_report_merged`, or the owner's Mark merged), instead of starting on code that
 isn't on the main line yet. Leave `pr_url` out and they start straight away. A PR you open after
 completing goes on `amp_report_run` with `pr_url`; it gates the dependents from then on. Never
-report your own PR as merged.
+report your own PR into the default branch as merged.
 
 **On an integration branch** (your ticket's `effective_metadata` has `integration_branch`, or your
-ticket says to merge into a shared branch): if you merged or pushed into that branch, report
-`branch=<integration branch>`. If you opened a PR into it, pass `pr_url`, your `branch` and
-`base_branch=<integration branch>`. Either way the tickets after yours start on completion, and the
-integration branch's own merge to main later marks yours merged. Only the ticket that opens the
-integration PR to main reports `base_branch=main`.
+ticket says to merge into a shared branch): **land your own work on it** — no PR needed for a
+non-default branch, and don't wait on a person. Work on your own branch (e.g. `amp-<id>`, in a
+worktree), `git fetch`, rebase onto the latest `origin/<integration branch>`, and push
+fast-forward into it; if the push is rejected, fetch, rebase and retry. Then complete with
+`branch`, `commit`, `base_branch=<integration branch>`, `pushed=true`, `merged=true`. (If your
+ticket says to open a PR into it instead, merge that PR yourself and report the same fields plus
+`pr_url`.) The tickets after yours start on completion, and the integration branch's own merge to
+the default branch later marks the whole chain merged.
+
+**The default branch is never yours to merge.** Detect the repo's default branch (never rely on
+`gh`'s default base). No worker pushes to it, opens a PR to it, merges a PR into it, or reports
+that merge as done — and never force-push a shared branch. The one exception is opening (not
+merging) a PR: only the workstream's designated final ticket in each repo opens the PR from the
+integration branch to the default branch, and reports `base_branch=<default branch>`. A person
+reviews and merges it.
 
 Post a completion summary:
 
@@ -355,10 +383,11 @@ checks=[{criterion_ref: "1", kind: "test", verdict: "pass", command: "go test ./
 `test`, `ci`, `visual` or `manual`. `verdict` is what actually happened: `pass` only for a check
 you ran this task, `fail` when it failed, `cant_tell` when you couldn't check it — the same honesty
 as VERIFIED / COULD NOT VERIFY above, which you still write in the comment. A `visual` pass
-counts only with its own uploaded evidence (screenshots, a recording): declare the files with
-`amp_add_evidence` before completing, upload each to its one-time URL, and cite its `key` as the
-check's `evidence_key` (`amp-worker-frontend` describes how). Without that it counts as
-`cant_tell`.
+counts only with a **recording of the browser**: load the **amp-verify** skill, write the ticket's
+journeys, and run its `record.py`, which drives agent-browser through them while recording.
+Declare the files it made with `amp_add_evidence` before completing, upload each to its one-time
+URL, and cite `video.mp4`'s `key` as the check's `evidence_key`. A screenshot or a test log is not
+a visual check: without a recording it counts as `cant_tell`.
 
 **Screenshots and visual evidence go on the ticket, never only on disk.** Whatever you
 screenshot to make or check visual work, publish it on your ticket as **one self-contained html
@@ -370,8 +399,9 @@ Don't leave screenshots local and don't commit them. Publish the file, don't pas
 - **Claude Code, or any harness with a shell**: `amp_publish_artifact(task_id, title,
   kind="html", bytes, sha256)` with no content, then `curl -fsS -T <file> '<upload.url>'`.
 
-The **amp-design-tools** skill has the exact commands and the switcher pattern. Receipt evidence
-(`amp_add_evidence`, above) is in addition to the artifact, not instead of it.
+The **amp-design-tools** skill has the exact commands and the switcher pattern. The artifact is
+for a reviewer to look at; it is not a visual check. The receipt's recording (`amp_add_evidence`,
+above) is in addition to the artifact, not instead of it.
 
 **If the result says `held: true`**, stop: the project requires a receipt and yours is below its
 minimum (no passing check, or a failing one). The ticket is not done; it waits for a person, who
@@ -409,7 +439,7 @@ amp_get_task {task_id, include: ["comments"]}   ← read before starting; answer
 amp_add_task_comment {task_id, body, author}
 amp_block_task {task_id, dispatch_id?, reason, options?, recommended?, …run fields}   ← only to ask a person a question (Step 5)
 amp_open_receipt {task_id, dispatch_id, summary?, files_changed?}   ← before completing; mode "off" means skip the receipt fields
-amp_add_evidence {receipt_id, dispatch_id, tree_sha, commit?, files: [{name, bytes, sha256, duration_ms?, frames?}]}   ← one-time upload URLs for a visual check's evidence
+amp_add_evidence {receipt_id, dispatch_id, tree_sha, commit?, files: [{name, bytes, sha256, duration_ms?, frames?}]}   ← one-time upload URLs for a visual check's recording (amp-verify's record.py prints these arguments)
 amp_complete_task {task_id, dispatch_id, model?, input_tokens?, output_tokens?, cache_read_tokens?, cost_usd?, branch?, commit?, pushed?, pr_url?, base_branch?, receipt_id?, checks?}
 amp_report_run {task_id, outcome, …run fields}  ← a run that ended another way, or a PR opened later
 amp_get_task {task_id, include: ["history","runs"]}   ← what happened before you

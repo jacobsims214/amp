@@ -26,7 +26,7 @@ func runProps() props {
 		"pr_url":             str("Optional. The pull request URL."),
 		"base_branch":        str("Optional. The branch the work went into: the PR's target, or the branch you merged or pushed it into. On an epic or story with integration_branch metadata, pass that branch here when your PR targets it (or you merged into it): the tickets after yours then don't wait on a merge to main."),
 		"pushed":             boolean("Optional. Whether the commit is pushed where teammates can get it."),
-		"merged":             boolean("Optional. Whether the work is merged into the main line. Whoever merges (a person, or the agent told to) records merged=true with amp_report_run."),
+		"merged":             boolean("Optional. Whether the work is merged. An agent sets it when it landed its work on a non-default (integration) branch; merged=true with base_branch set to the default branch is held as Merge needed: record a person's default-branch merge with amp_report_merged."),
 		"run_note":           str("Optional. One line about the run, e.g. 'closeout only: implementation was committed by the previous run'."),
 		"session_id":         str("Optional. The AMP remote-control session this run happened in, if your harness has one: the run then links to that session."),
 	}

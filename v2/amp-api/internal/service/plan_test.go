@@ -1,0 +1,405 @@
+package service
+
+// Unit tests for check_plan's ticket-scope heuristics (AMP #6101, #6113):
+// bundled_concerns and oversized_ticket. Pure functions, no database:
+//
+//	go test ./internal/service -run 'ScopeCheckExempt|LooksBundled|LooksOversized|CountCriteria|CheckTicketScope'
+//
+// And its shared test-environment checks (AMP #6122, #6127):
+// shared_env_parallel and test_without_cleanup:
+//
+//	go test ./internal/service -run 'TestEnv|SharedEnvParallel|MentionsTeardown'
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/simstech/amp-api/internal/domain"
+)
+
+func agentTask(name, ac string) domain.Task {
+	return domain.Task{Name: name, AcceptanceCriteria: ac, Performer: domain.PerformerAgent, State: domain.TaskStateBacklog}
+}
+
+func TestIsScopeCheckExempt(t *testing.T) {
+	human := agentTask("Add login page and fix logout", "")
+	human.Performer = domain.PerformerHuman
+	done := agentTask("Fix X and add Y", "")
+	done.State = domain.TaskStateCompleted
+
+	tests := []struct {
+		name string
+		task domain.Task
+		want bool
+	}{
+		{"code review prefix", agentTask("Code Review: Fix X and add Y", ""), true},
+		{"wave check prefix", agentTask("Wave check: all of wave 2", ""), true},
+		{"review and merge", agentTask("Review and merge #12", ""), true},
+		{"review & merge mid-name", agentTask("Final pass: review & merge the stack", ""), true},
+		{"check lead word", agentTask("Check: full suite", ""), true},
+		{"qa lead word", agentTask("QA the entire dashboard", ""), true},
+		{"human ticket", human, true},
+		{"completed ticket", done, true},
+		{"build ticket", agentTask("Add review queue", ""), false},
+		{"review only mid-name", agentTask("Fix reviewer assignment", ""), false},
+		{"checklist is not check", agentTask("Checklist export for releases", ""), false},
+		{"plain agent ticket", agentTask("Implement rate limiter", ""), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isScopeCheckExempt(tc.task); got != tc.want {
+				t.Errorf("isScopeCheckExempt(%q) = %v, want %v", tc.task.Name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLooksBundled(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		// Positives: two actions, or build work paired with its tests.
+		{"Fix login redirect and add audit logging", true},
+		{"Build + test the harness", true},
+		{"Remove legacy flag & update docs", true},
+		{"Add webhook retries and tests", true},
+		{"Implement rate limiter with unit tests", true},
+		{"api: fix token refresh and add metrics", true}, // scope prefix stripped, still two actions
+		// Negatives.
+		{"amp_check_plan: add bundled_concerns and oversized_ticket warnings", false}, // "x: a and b": one action, two nouns
+		{"Add pagination and sorting to the tasks list", false},
+		{"Add Redis cache with TTL", false},
+		{"Tests for bundled_concerns and oversized_ticket check_plan warnings", false},
+		{"Write unit tests for login and logout", false},
+		{"Verify dispatch with integration tests", false},
+		{"Add full-text search", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := looksBundled(agentTask(tc.name, "")); got != tc.want {
+				t.Errorf("looksBundled(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLooksOversized(t *testing.T) {
+	five := "1. a\n2. b\n3. c\n4. d\n5. e"
+	four := "1. a\n2. b\n3. c\n4. d"
+	wrapped := "1. The API returns 200\n   for a valid token.\n2. It returns 401\n   for an expired one.\n3. Tests pass\n   under -race."
+	tests := []struct {
+		name, task, ac string
+		want           bool
+	}{
+		// Positives.
+		{"five criteria", "Add login page", five, true},
+		{"full", "Full regression pass of the API", "", true},
+		{"all", "Migrate all handlers to chi", "", true},
+		{"entire", "Rewrite the entire planner", "", true},
+		{"end-to-end", "End-to-end test of dispatch", "", true},
+		{"five unnumbered lines", "Add login page", "a\nb\nc\nd\ne", true},
+		// Negatives.
+		{"full-text is not full", "Add full-text search", "", false},
+		{"four criteria at the limit", "Add login page", four, false},
+		{"wrapped numbered criteria count once", "Add token check", wrapped, false},
+		{"install contains all", "Fix install script", "1. a", false},
+		{"fallback contains all", "Remove fallback path", "", false},
+		{"no criteria", "Add login page", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := looksOversized(agentTask(tc.task, tc.ac)); got != tc.want {
+				t.Errorf("looksOversized(%q, %q) = %v, want %v", tc.task, tc.ac, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCountCriteria(t *testing.T) {
+	tests := []struct {
+		name, ac string
+		want     int
+	}{
+		{"empty", "", 0},
+		{"blank lines only", "\n  \n", 0},
+		{"plain lines", "a\nb\n\nc", 3},
+		{"numbered with dot and paren", "1. a\n2) b", 2},
+		{"wrapped numbered items count once", "1. first\n   continues here\n2. second\n   continues too", 2},
+		{"bullets and checkboxes", "- a\n* b\n[ ] c\n[x] d", 4},
+		{"multi-digit number", "10. tenth", 1},
+		{"list items win over prose", "Intro line\n- a\n- b", 2},
+		{"number without punctuation is prose", "2026 release\nships", 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := countCriteria(tc.ac); got != tc.want {
+				t.Errorf("countCriteria(%q) = %d, want %d", tc.ac, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckTicketScopeSkipsExemptTickets(t *testing.T) {
+	bundled := agentTask("Fix X and add Y", "")
+	bundled.ID = 1
+	oversized := agentTask("Migrate all handlers", "")
+	oversized.ID = 2
+	review := agentTask("Code Review: fix X and add Y across all handlers", "")
+	review.ID = 3
+	human := agentTask("Review and merge the entire stack", "")
+	human.ID = 4
+	human.Performer = domain.PerformerHuman
+	clean := agentTask("Add full-text search", "1. works")
+	clean.ID = 5
+
+	var r PlanReport
+	checkTicketScope(&r, []domain.Task{bundled, oversized, review, human, clean})
+
+	got := map[string][]int{}
+	for _, is := range r.Issues {
+		got[is.Kind] = is.TaskIDs
+		if is.Severity != "warn" {
+			t.Errorf("%s severity = %q, want warn", is.Kind, is.Severity)
+		}
+	}
+	if !slices.Equal(got["bundled_concerns"], []int{1}) {
+		t.Errorf("bundled_concerns task ids = %v, want [1]", got["bundled_concerns"])
+	}
+	if !slices.Equal(got["oversized_ticket"], []int{2}) {
+		t.Errorf("oversized_ticket task ids = %v, want [2]", got["oversized_ticket"])
+	}
+	if len(r.Issues) != 2 {
+		t.Errorf("got %d issues, want 2: %+v", len(r.Issues), r.Issues)
+	}
+}
+
+// envTask is an open agent ticket with an id, acceptance criteria and the
+// tickets it depends on.
+func envTask(id int, ac string, deps ...int) domain.Task {
+	t := agentTask("Run integration tests", ac)
+	t.ID = id
+	t.DependencyIDs = deps
+	return t
+}
+
+func TestSharedEnvParallel(t *testing.T) {
+	human := envTask(3, "")
+	human.Performer = domain.PerformerHuman
+	done := envTask(3, "")
+	done.State = domain.TaskStateCompleted
+
+	tests := []struct {
+		name  string
+		tasks []domain.Task
+		envs  map[int]string
+		want  []SharedEnvGroup
+	}{
+		{
+			name:  "parallel same env flagged",
+			tasks: []domain.Task{envTask(1, ""), envTask(2, "")},
+			envs:  map[int]string{1: "compose", 2: "compose"},
+			want:  []SharedEnvGroup{{Env: "compose", TaskIDs: []int{1, 2}}},
+		},
+		{
+			name:  "direct dependency serializes",
+			tasks: []domain.Task{envTask(1, ""), envTask(2, "", 1)},
+			envs:  map[int]string{1: "compose", 2: "compose"},
+		},
+		{
+			name:  "dependency in the other direction serializes",
+			tasks: []domain.Task{envTask(1, "", 2), envTask(2, "")},
+			envs:  map[int]string{1: "compose", 2: "compose"},
+		},
+		{
+			name:  "transitive dependency through a ticket off the env serializes",
+			tasks: []domain.Task{envTask(1, ""), envTask(9, "", 1), envTask(2, "", 9)},
+			envs:  map[int]string{1: "compose", 2: "compose"},
+		},
+		{
+			name:  "chain serialized, one ticket left unordered",
+			tasks: []domain.Task{envTask(1, ""), envTask(2, "", 1), envTask(3, "", 2), envTask(4, "")},
+			envs:  map[int]string{1: "kind", 2: "kind", 3: "kind", 4: "kind"},
+			want:  []SharedEnvGroup{{Env: "kind", TaskIDs: []int{1, 2, 3, 4}}},
+		},
+		{
+			name:  "different envs not flagged",
+			tasks: []domain.Task{envTask(1, ""), envTask(2, "")},
+			envs:  map[int]string{1: "compose", 2: "kind"},
+		},
+		{
+			name:  "ticket without env not flagged",
+			tasks: []domain.Task{envTask(1, ""), envTask(2, "")},
+			envs:  map[int]string{1: "compose"},
+		},
+		{
+			name:  "person's ticket exempt",
+			tasks: []domain.Task{envTask(1, ""), human},
+			envs:  map[int]string{1: "compose", 3: "compose"},
+		},
+		{
+			name:  "completed ticket exempt",
+			tasks: []domain.Task{envTask(1, ""), done},
+			envs:  map[int]string{1: "compose", 3: "compose"},
+		},
+		{
+			name:  "dependency cycle terminates and counts as ordered",
+			tasks: []domain.Task{envTask(1, "", 2), envTask(2, "", 1)},
+			envs:  map[int]string{1: "compose", 2: "compose"},
+		},
+		{
+			name:  "groups sorted by env",
+			tasks: []domain.Task{envTask(1, ""), envTask(2, ""), envTask(3, ""), envTask(4, "")},
+			envs:  map[int]string{1: "kind", 2: "kind", 3: "compose", 4: "compose"},
+			want: []SharedEnvGroup{
+				{Env: "compose", TaskIDs: []int{3, 4}},
+				{Env: "kind", TaskIDs: []int{1, 2}},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sharedEnvParallel(tc.tasks, tc.envs)
+			if !slices.EqualFunc(got, tc.want, func(a, b SharedEnvGroup) bool {
+				return a.Env == b.Env && slices.Equal(a.TaskIDs, b.TaskIDs)
+			}) {
+				t.Errorf("sharedEnvParallel = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMentionsTeardown(t *testing.T) {
+	tests := []struct {
+		ac   string
+		want bool
+	}{
+		{"3. Teardown: docker ps -a shows nothing.", true},
+		{"Tear down the compose stack.", true},
+		{"Tear-down proven with kubectl get.", true},
+		{"The ticket tears down its namespace.", true},
+		{"Everything is torn down.", true},
+		{"cleanup verified", true},
+		{"Clean up the containers.", true},
+		{"clean-up done", true},
+		{"Resources are cleaned up.", true},
+		{"1. Tests pass.\n2. Coverage reported.", false},
+		{"Tears are down to zero.", false},
+		{"", false},
+	}
+	for _, tc := range tests {
+		if got := mentionsTeardown(tc.ac); got != tc.want {
+			t.Errorf("mentionsTeardown(%q) = %v, want %v", tc.ac, got, tc.want)
+		}
+	}
+}
+
+func TestTestEnvValue(t *testing.T) {
+	tests := []struct {
+		name string
+		meta domain.Metadata
+		want string
+	}{
+		{"missing", domain.Metadata{}, ""},
+		{"null", domain.Metadata{"test_env": nil}, ""},
+		{"false", domain.Metadata{"test_env": false}, ""},
+		{"blank", domain.Metadata{"test_env": "  "}, ""},
+		{"trimmed and lowercased", domain.Metadata{"test_env": " Local-Compose "}, "local-compose"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := testEnvValue(tc.meta); got != tc.want {
+				t.Errorf("testEnvValue(%v) = %q, want %q", tc.meta, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTaskTestEnvsNearestWins(t *testing.T) {
+	project := domain.Metadata{"test_env": "project-env"}
+	epics := []domain.Epic{{ID: 10, Metadata: domain.Metadata{"test_env": "Epic-Env"}}, {ID: 11}}
+	stories := []domain.Story{{ID: 20, Metadata: domain.Metadata{"test_env": "story-env"}}}
+	inEpic := envTask(1, "")
+	inEpic.EpicID = 10
+	inStory := envTask(2, "")
+	inStory.EpicID, inStory.StoryID = 10, 20
+	own := envTask(3, "")
+	own.EpicID, own.StoryID = 10, 20
+	own.Metadata = domain.Metadata{"test_env": "own"}
+	cleared := envTask(4, "")
+	cleared.EpicID = 10
+	cleared.Metadata = domain.Metadata{"test_env": false}
+	fromProject := envTask(5, "")
+	fromProject.EpicID = 11
+
+	got := taskTestEnvs(project, epics, stories, []domain.Task{inEpic, inStory, own, cleared, fromProject})
+	want := map[int]string{1: "epic-env", 2: "story-env", 3: "own", 5: "project-env"}
+	if len(got) != len(want) {
+		t.Fatalf("taskTestEnvs = %v, want %v", got, want)
+	}
+	for id, env := range want {
+		if got[id] != env {
+			t.Errorf("ticket %d test_env = %q, want %q", id, got[id], env)
+		}
+	}
+}
+
+func TestCheckTestEnvs(t *testing.T) {
+	const withTeardown = "1. Tests pass.\n2. Tear down the stack: docker ps -a shows nothing."
+	const noTeardown = "1. Tests pass."
+
+	t.Run("parallel and missing teardown flagged", func(t *testing.T) {
+		// 1 and 2 share compose with no path between them; 2 lacks teardown.
+		var r PlanReport
+		checkTestEnvs(&r, []domain.Task{envTask(1, withTeardown), envTask(2, noTeardown)},
+			map[int]string{1: "compose", 2: "compose"})
+		got := map[string][]int{}
+		for _, is := range r.Issues {
+			got[is.Kind] = is.TaskIDs
+			if is.Severity != "warn" {
+				t.Errorf("%s severity = %q, want warn", is.Kind, is.Severity)
+			}
+		}
+		if !slices.Equal(got["shared_env_parallel"], []int{1, 2}) {
+			t.Errorf("shared_env_parallel task ids = %v, want [1 2]", got["shared_env_parallel"])
+		}
+		if !slices.Equal(got["test_without_cleanup"], []int{2}) {
+			t.Errorf("test_without_cleanup task ids = %v, want [2]", got["test_without_cleanup"])
+		}
+		if len(r.Issues) != 2 {
+			t.Errorf("got %d issues, want 2: %+v", len(r.Issues), r.Issues)
+		}
+	})
+
+	t.Run("serialized with teardown not flagged", func(t *testing.T) {
+		var r PlanReport
+		checkTestEnvs(&r, []domain.Task{envTask(1, withTeardown), envTask(9, ""), envTask(2, withTeardown, 9)},
+			map[int]string{1: "compose", 2: "compose"})
+		// 9 has no test_env, so its missing teardown is never flagged. With
+		// 2 -> 9 alone, 2 and 1 are still unordered.
+		if len(r.Issues) != 1 || r.Issues[0].Kind != "shared_env_parallel" {
+			t.Fatalf("unordered via 9: issues = %+v, want only shared_env_parallel", r.Issues)
+		}
+		r = PlanReport{}
+		checkTestEnvs(&r, []domain.Task{envTask(1, withTeardown), envTask(9, "", 1), envTask(2, withTeardown, 9)},
+			map[int]string{1: "compose", 2: "compose"})
+		if len(r.Issues) != 0 {
+			t.Errorf("serialized transitively with teardown: issues = %+v, want none", r.Issues)
+		}
+	})
+
+	t.Run("exempt tickets and no envs not flagged", func(t *testing.T) {
+		human := envTask(2, noTeardown)
+		human.Performer = domain.PerformerHuman
+		var r PlanReport
+		checkTestEnvs(&r, []domain.Task{envTask(1, withTeardown), human},
+			map[int]string{1: "compose", 2: "compose"})
+		if len(r.Issues) != 0 {
+			t.Errorf("person's ticket: issues = %+v, want none", r.Issues)
+		}
+		checkTestEnvs(&r, []domain.Task{envTask(1, noTeardown), envTask(2, noTeardown)}, nil)
+		if len(r.Issues) != 0 {
+			t.Errorf("no test_env: issues = %+v, want none", r.Issues)
+		}
+	})
+}

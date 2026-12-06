@@ -43,8 +43,25 @@ pub const ENV_AUTO_RESUME: &str = "AMP_HARNESS_AUTO_RESUME";
 /// `[manager] wake_on_worker_end` (default true, AMP #2891): the env override.
 pub const ENV_WAKE_ON_WORKER_END: &str = "AMP_HARNESS_WAKE_ON_WORKER_END";
 
+/// `[manager] wake_limit` (default 0 = unlimited, AMP #6091): the env override.
+pub const ENV_WAKE_LIMIT: &str = "AMP_HARNESS_WAKE_LIMIT";
+
+/// `[manager] wake_window_minutes` (default 10, AMP #6091): the env override.
+pub const ENV_WAKE_WINDOW_MINUTES: &str = "AMP_HARNESS_WAKE_WINDOW_MINUTES";
+
+/// `[manager] wake_limit` when nothing sets it: 0, no cap on the manager's automatic turns.
+pub const DEFAULT_WAKE_LIMIT: u32 = 0;
+
+/// `[manager] wake_window_minutes` when nothing sets it.
+pub const DEFAULT_WAKE_WINDOW_MINUTES: u32 = 10;
+
 /// The settings `[manager]` takes.
-pub const MANAGER_KEYS: &[&str] = &["auto_resume_on_approval", "wake_on_worker_end"];
+pub const MANAGER_KEYS: &[&str] = &[
+    "auto_resume_on_approval",
+    "wake_on_worker_end",
+    "wake_limit",
+    "wake_window_minutes",
+];
 
 /// The manager's tools whose call means the turn planned or looked at the plan.
 pub const PLAN_TOOLS: &[&str] = &[
@@ -367,11 +384,11 @@ pub fn manager_wake_on_worker_end(doc: &toml::Table) -> Result<bool, String> {
     manager_switch(doc, "wake_on_worker_end")
 }
 
-/// One of [`MANAGER_KEYS`] in `[manager]`, a boolean that defaults to true. Any other key in the
-/// table is refused.
-fn manager_switch(doc: &toml::Table, key: &str) -> Result<bool, String> {
+/// `[manager]` in a parsed config file, its keys checked against [`MANAGER_KEYS`]: `None` when
+/// the file has no `[manager]` table.
+fn manager_table(doc: &toml::Table) -> Result<Option<&toml::Table>, String> {
     let Some(manager) = doc.get("manager") else {
-        return Ok(true);
+        return Ok(None);
     };
     let Some(table) = manager.as_table() else {
         return Err("[manager] must be a table".to_owned());
@@ -380,10 +397,19 @@ fn manager_switch(doc: &toml::Table, key: &str) -> Result<bool, String> {
         if !MANAGER_KEYS.contains(&k.as_str()) {
             return Err(format!(
                 "[manager] {k}: unknown setting (use {})",
-                MANAGER_KEYS.join(" or ")
+                MANAGER_KEYS.join(", ")
             ));
         }
     }
+    Ok(Some(table))
+}
+
+/// One of [`MANAGER_KEYS`] in `[manager]`, a boolean that defaults to true. Any other key in the
+/// table is refused.
+fn manager_switch(doc: &toml::Table, key: &str) -> Result<bool, String> {
+    let Some(table) = manager_table(doc)? else {
+        return Ok(true);
+    };
     match table.get(key) {
         None => Ok(true),
         Some(toml::Value::Boolean(b)) => Ok(*b),
@@ -392,6 +418,108 @@ fn manager_switch(doc: &toml::Table, key: &str) -> Result<bool, String> {
             "[manager] {key}: unknown value `{other}`: use true or false"
         )),
     }
+}
+
+/// `[manager] wake_limit` (AMP #6091): [`ENV_WAKE_LIMIT`], then config.toml, else
+/// [`DEFAULT_WAKE_LIMIT`]. How many turns the manager may start by itself (on a worker's end or
+/// an approval) within one wake window; 0 means no limit.
+pub fn resolve_wake_limit(
+    env: &dyn Fn(&str) -> Option<String>,
+    config: Option<&str>,
+) -> Result<u32, String> {
+    resolve_manager_number(
+        env,
+        config,
+        ENV_WAKE_LIMIT,
+        "wake_limit",
+        DEFAULT_WAKE_LIMIT,
+        0,
+    )
+}
+
+/// `[manager] wake_window_minutes` (AMP #6091): [`ENV_WAKE_WINDOW_MINUTES`], then config.toml,
+/// else [`DEFAULT_WAKE_WINDOW_MINUTES`]. The window `wake_limit` counts automatic turns in; at
+/// least 1.
+pub fn resolve_wake_window_minutes(
+    env: &dyn Fn(&str) -> Option<String>,
+    config: Option<&str>,
+) -> Result<u32, String> {
+    resolve_manager_number(
+        env,
+        config,
+        ENV_WAKE_WINDOW_MINUTES,
+        "wake_window_minutes",
+        DEFAULT_WAKE_WINDOW_MINUTES,
+        1,
+    )
+}
+
+/// `[manager]` in a parsed config file: `wake_limit`, a whole number of 0 or more (AMP #6091).
+pub fn manager_wake_limit(doc: &toml::Table) -> Result<u32, String> {
+    manager_number(doc, "wake_limit", DEFAULT_WAKE_LIMIT, 0)
+}
+
+/// `[manager]` in a parsed config file: `wake_window_minutes`, a whole number of 1 or more
+/// (AMP #6091).
+pub fn manager_wake_window_minutes(doc: &toml::Table) -> Result<u32, String> {
+    manager_number(doc, "wake_window_minutes", DEFAULT_WAKE_WINDOW_MINUTES, 1)
+}
+
+fn resolve_manager_number(
+    env: &dyn Fn(&str) -> Option<String>,
+    config: Option<&str>,
+    env_key: &str,
+    key: &str,
+    default: u32,
+    min: u32,
+) -> Result<u32, String> {
+    if let Some(v) = env(env_key).filter(|v| !v.trim().is_empty()) {
+        return whole_number(&v, min).map_err(|e| format!("{env_key}: {e}"));
+    }
+    let Some(text) = config else {
+        return Ok(default);
+    };
+    let doc: toml::Table = toml::from_str(text).map_err(|e| format!("config.toml: {e}"))?;
+    manager_number(&doc, key, default, min)
+}
+
+/// One of [`MANAGER_KEYS`] in `[manager]`, a whole number of at least `min` (a TOML integer, or a
+/// string holding one) that defaults to `default`. Any other key in the table is refused.
+fn manager_number(doc: &toml::Table, key: &str, default: u32, min: u32) -> Result<u32, String> {
+    let Some(table) = manager_table(doc)? else {
+        return Ok(default);
+    };
+    let n = match table.get(key) {
+        None => return Ok(default),
+        Some(toml::Value::Integer(i)) => {
+            in_range(*i, min).map_err(|e| format!("[manager] {key}: {e}"))?
+        }
+        Some(toml::Value::String(s)) => {
+            whole_number(s, min).map_err(|e| format!("[manager] {key}: {e}"))?
+        }
+        Some(other) => {
+            return Err(format!(
+                "[manager] {key}: `{other}` is not a whole number: use {min} or more"
+            ));
+        }
+    };
+    Ok(n)
+}
+
+/// A whole number of at least `min`, written as text (an env value or a TOML string).
+fn whole_number(v: &str, min: u32) -> Result<u32, String> {
+    let t = v.trim();
+    let i: i64 = t
+        .parse()
+        .map_err(|_| format!("`{t}` is not a whole number: use {min} or more"))?;
+    in_range(i, min)
+}
+
+fn in_range(i: i64, min: u32) -> Result<u32, String> {
+    if i < i64::from(min) {
+        return Err(format!("{i} is too small: use {min} or more"));
+    }
+    u32::try_from(i).map_err(|_| format!("{i} is too large: use at most {}", u32::MAX))
 }
 
 fn on_off(v: &str) -> Result<bool, String> {
@@ -633,6 +761,112 @@ mod tests {
         assert_eq!(
             resolve_wake_on_worker_end(&off, Some("[manager]\nwake_on_worker_end = true\n")),
             Ok(false)
+        );
+    }
+
+    #[test]
+    fn wake_limit_and_window_default_to_unlimited_and_ten_minutes() {
+        let none = |_: &str| None;
+        assert_eq!(resolve_wake_limit(&none, None), Ok(0));
+        assert_eq!(resolve_wake_window_minutes(&none, None), Ok(10));
+        // A file without them, or with only the switches, keeps the defaults.
+        let other = "[tui]\nmouse = true\n[manager]\nwake_on_worker_end = false\n";
+        assert_eq!(resolve_wake_limit(&none, Some(other)), Ok(0));
+        assert_eq!(resolve_wake_window_minutes(&none, Some(other)), Ok(10));
+    }
+
+    #[test]
+    fn wake_limit_and_window_read_the_file_alongside_the_switches() {
+        let none = |_: &str| None;
+        let all = "[manager]\nauto_resume_on_approval = false\nwake_on_worker_end = true\n\
+                   wake_limit = 25\nwake_window_minutes = \"30\"\n";
+        assert_eq!(resolve_wake_limit(&none, Some(all)), Ok(25));
+        assert_eq!(resolve_wake_window_minutes(&none, Some(all)), Ok(30));
+        // The new keys are not unknown settings to the boolean readers.
+        assert_eq!(resolve_auto_resume(&none, Some(all)), Ok(false));
+        assert_eq!(resolve_wake_on_worker_end(&none, Some(all)), Ok(true));
+        let doc: toml::Table = toml::from_str(all).unwrap();
+        assert_eq!(manager_wake_limit(&doc), Ok(25));
+        assert_eq!(manager_wake_window_minutes(&doc), Ok(30));
+        assert_eq!(
+            resolve_wake_limit(&none, Some("[manager]\nwake_limit = 0\n")),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn wake_limit_and_window_env_beats_the_file() {
+        let file = "[manager]\nwake_limit = 5\nwake_window_minutes = 20\n";
+        let env = |k: &str| match k {
+            ENV_WAKE_LIMIT => Some(" 0 ".to_owned()),
+            ENV_WAKE_WINDOW_MINUTES => Some("45".to_owned()),
+            _ => None,
+        };
+        assert_eq!(resolve_wake_limit(&env, Some(file)), Ok(0));
+        assert_eq!(resolve_wake_window_minutes(&env, Some(file)), Ok(45));
+        // An empty env value falls through to the file.
+        let blank = |_: &str| Some("  ".to_owned());
+        assert_eq!(resolve_wake_limit(&blank, Some(file)), Ok(5));
+        assert_eq!(resolve_wake_window_minutes(&blank, Some(file)), Ok(20));
+    }
+
+    #[test]
+    fn wake_limit_and_window_refuse_bad_values_clearly() {
+        let none = |_: &str| None;
+        let err = |r: Result<u32, String>| r.expect_err("should be refused");
+        let e = err(resolve_wake_limit(
+            &none,
+            Some("[manager]\nwake_limit = -1\n"),
+        ));
+        assert!(
+            e.contains("[manager] wake_limit") && e.contains("0 or more"),
+            "{e}"
+        );
+        let e = err(resolve_wake_limit(
+            &none,
+            Some("[manager]\nwake_limit = 2.5\n"),
+        ));
+        assert!(e.contains("not a whole number"), "{e}");
+        let e = err(resolve_wake_limit(
+            &none,
+            Some("[manager]\nwake_limit = \"lots\"\n"),
+        ));
+        assert!(e.contains("`lots` is not a whole number"), "{e}");
+        let e = err(resolve_wake_limit(
+            &none,
+            Some("[manager]\nwake_limit = true\n"),
+        ));
+        assert!(e.contains("not a whole number"), "{e}");
+        let e = err(resolve_wake_window_minutes(
+            &none,
+            Some("[manager]\nwake_window_minutes = 0\n"),
+        ));
+        assert!(
+            e.contains("wake_window_minutes") && e.contains("1 or more"),
+            "{e}"
+        );
+        let e = err(resolve_wake_limit(
+            &none,
+            Some("[manager]\nwake_limit = 99999999999\n"),
+        ));
+        assert!(e.contains("too large"), "{e}");
+        let neg = |k: &str| (k == ENV_WAKE_LIMIT).then(|| "-3".to_owned());
+        let e = err(resolve_wake_limit(&neg, None));
+        assert!(
+            e.starts_with("AMP_HARNESS_WAKE_LIMIT:") && e.contains("0 or more"),
+            "{e}"
+        );
+        let word = |k: &str| (k == ENV_WAKE_WINDOW_MINUTES).then(|| "ten".to_owned());
+        let e = err(resolve_wake_window_minutes(&word, None));
+        assert!(
+            e.starts_with("AMP_HARNESS_WAKE_WINDOW_MINUTES:") && e.contains("`ten`"),
+            "{e}"
+        );
+        // An unknown key still names every setting.
+        let e = err(resolve_wake_limit(&none, Some("[manager]\nwake_cap = 3\n")));
+        assert!(
+            e.contains("wake_limit") && e.contains("wake_window_minutes"),
+            "{e}"
         );
     }
 }

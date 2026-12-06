@@ -41,3 +41,108 @@ describe('IdentityMenu (#124)', () => {
     expect(screen.queryByRole('group', { name: 'Your account' })).toBeNull()
   })
 })
+
+// The collapsed rail (72px, overflow-x-hidden) used to crush the menu to
+// ~56px. Collapsed, it is portalled to <body> at a fixed 224px (w-56) (#6171),
+// and focus moves into it on open and back to the button on close (#6172).
+describe('IdentityMenu collapsed rail (#6171, #6172)', () => {
+  const renderRail = (collapsed = true) => {
+    render(
+      <MemoryRouter>
+        <aside data-testid="rail" className="w-[72px] overflow-x-hidden">
+          <IdentityMenu me={person} roleLabel="member" collapsed={collapsed} />
+        </aside>
+        <button type="button">Elsewhere</button>
+      </MemoryRouter>,
+    )
+    return screen.getByRole('button', { name: /Account:/ })
+  }
+  const menu = () => screen.queryByRole('group', { name: 'Your account' })
+
+  it('renders the menu outside the sidebar, fixed at full width', async () => {
+    const button = renderRail()
+    await userEvent.click(button)
+    const m = menu()!
+    expect(screen.getByTestId('rail')).not.toContainElement(m)
+    expect(m.parentElement).toBe(document.body)
+    expect(m).toHaveClass('fixed', 'w-56')
+    expect(m).not.toHaveClass('left-2', 'right-2')
+    expect(m.style.visibility).not.toBe('hidden')
+    expect(button).toHaveAttribute('aria-controls', m.id)
+  })
+
+  it('a click inside the menu keeps it open', async () => {
+    await userEvent.click(renderRail())
+    await userEvent.click(screen.getByText('jo@x.io'))
+    expect(menu()).not.toBeNull()
+  })
+
+  it('moves focus to the first item on open and wraps Tab inside the menu', async () => {
+    await userEvent.click(renderRail())
+    const tokens = screen.getByRole('link', { name: /Agents & tokens/ })
+    const signOut = screen.getByRole('link', { name: /Sign out/ })
+    expect(tokens).toHaveFocus()
+    await userEvent.tab()
+    expect(signOut).toHaveFocus()
+    await userEvent.tab()
+    expect(tokens).toHaveFocus()
+    await userEvent.tab({ shift: true })
+    expect(signOut).toHaveFocus()
+  })
+
+  it('Escape closes it and returns focus to the button', async () => {
+    const button = renderRail()
+    await userEvent.click(button)
+    await userEvent.keyboard('{Escape}')
+    expect(menu()).toBeNull()
+    expect(button).toHaveFocus()
+  })
+
+  it('an outside click on blank page closes it and returns focus to the button', async () => {
+    const button = renderRail()
+    await userEvent.click(button)
+    await userEvent.click(document.body)
+    expect(menu()).toBeNull()
+    expect(button).toHaveFocus()
+  })
+
+  it('an outside click on another focusable element closes it and leaves focus there', async () => {
+    const button = renderRail()
+    await userEvent.click(button)
+    const elsewhere = screen.getByRole('button', { name: 'Elsewhere' })
+    await userEvent.click(elsewhere)
+    expect(menu()).toBeNull()
+    expect(elsewhere).toHaveFocus()
+    expect(button).not.toHaveFocus()
+  })
+
+  it('choosing an item closes it and returns focus to the button', async () => {
+    const button = renderRail()
+    await userEvent.click(button)
+    await userEvent.click(screen.getByRole('link', { name: /Agents & tokens/ }))
+    expect(menu()).toBeNull()
+    expect(button).toHaveFocus()
+  })
+
+  it('clicking the button again closes it with focus on the button', async () => {
+    const button = renderRail()
+    await userEvent.click(button)
+    await userEvent.click(button)
+    expect(menu()).toBeNull()
+    expect(button).toHaveFocus()
+  })
+
+  it('expanded: the menu stays in place in the sidebar and focus is not moved', async () => {
+    const button = renderRail(false)
+    await userEvent.click(button)
+    const m = menu()!
+    expect(screen.getByTestId('rail')).toContainElement(m)
+    expect(m).toHaveClass('absolute', 'bottom-full', 'left-2', 'right-2')
+    expect(m).not.toHaveClass('fixed')
+    expect(m).not.toHaveAttribute('style')
+    expect(m).not.toHaveAttribute('tabindex')
+    expect(button).toHaveFocus()
+    await userEvent.click(document.body)
+    expect(menu()).toBeNull()
+  })
+})

@@ -94,6 +94,21 @@ impl Repo {
         self.marker(name).exists()
     }
 
+    /// Whether `name`'s server ran, waiting up to 10s for its marker (#6217). The stand-in never
+    /// answers MCP, so the harness gives up on it after its 1s startup timeout, and under load the
+    /// spawned `sh` may not have run `touch` yet when the harness returns. Positive checks wait;
+    /// negative ones (`!ran`) stay a single look.
+    async fn wait_ran(&self, name: &str) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !self.ran(name) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        true
+    }
+
     fn state(&self) -> PathBuf {
         self.dir.join("home/.local/state")
     }
@@ -219,7 +234,10 @@ async fn untrusted_repo_servers_never_start_headless() {
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert!(!repo.ran("fs"), "the untrusted stdio server was spawned");
     assert!(!web.contacted(), "the untrusted http server was contacted");
-    assert!(repo.ran("mine"), "the user's own server did not start");
+    assert!(
+        repo.wait_ran("mine").await,
+        "the user's own server did not start"
+    );
     let s = session(&out);
     assert_eq!(state_of(&s, "fs"), "untrusted");
     assert_eq!(state_of(&s, "web"), "untrusted");
@@ -257,7 +275,10 @@ async fn the_override_starts_repo_servers_without_recording() {
         repo.clear_markers();
         let out = repo.run(&amp.url, args, &[]).await;
         assert_eq!(out.code, 0, "{args:?} stderr: {}", out.stderr);
-        assert!(repo.ran("fs"), "{args:?} did not start the server");
+        assert!(
+            repo.wait_ran("fs").await,
+            "{args:?} did not start the server"
+        );
         assert!(!out.stderr.contains("not trusted"), "{}", out.stderr);
     }
     repo.clear_markers();
@@ -269,7 +290,7 @@ async fn the_override_starts_repo_servers_without_recording() {
         )
         .await;
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
-    assert!(repo.ran("fs"));
+    assert!(repo.wait_ran("fs").await);
     assert!(!repo.trust_file().exists(), "the override was recorded");
 }
 
@@ -336,7 +357,7 @@ async fn mcp_trust_records_outside_the_repo_and_a_change_asks_again() {
     assert_eq!(in_repo, ["config.toml"]);
     let out = repo.run(&amp.url, &["run", "-p", "hi"], &[]).await;
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
-    assert!(repo.ran("fs"));
+    assert!(repo.wait_ran("fs").await);
     assert!(!repo.ran("db"));
     assert!(
         out.stderr.contains("MCP server `db`: not started"),
@@ -369,7 +390,11 @@ async fn mcp_trust_records_outside_the_repo_and_a_change_asks_again() {
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     repo.clear_markers();
     let out = repo.run(&amp.url, &["run", "-p", "hi"], &[]).await;
-    assert!(repo.ran("fs") && repo.ran("db"), "stderr: {}", out.stderr);
+    assert!(
+        repo.wait_ran("fs").await && repo.wait_ran("db").await,
+        "stderr: {}",
+        out.stderr
+    );
     let out = repo.run(&amp.url, &["mcp", "untrust", "fs"], &[]).await;
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert_eq!(out.stdout.trim(), "untrusted fs");
@@ -422,7 +447,8 @@ async fn the_chat_asks_before_repo_servers_start() {
         "{}",
         out.stderr
     );
-    assert!(!repo.ran("a") && repo.ran("b") && !repo.ran("c"));
+    assert!(repo.wait_ran("b").await);
+    assert!(!repo.ran("a") && !repo.ran("c"));
     assert!(
         out.stderr.contains("Trusted `b` (recorded in"),
         "{}",
@@ -449,14 +475,14 @@ async fn the_chat_asks_before_repo_servers_start() {
     let out = repo.chat(&amp.url, "a\n").await;
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert!(!out.stderr.contains("`b`:"), "{}", out.stderr);
-    assert!(repo.ran("a") && repo.ran("b") && repo.ran("c"));
+    assert!(repo.wait_ran("a").await && repo.wait_ran("b").await && repo.wait_ran("c").await);
 
     // Everything trusted: no question at all (stdin is empty).
     repo.clear_markers();
     let out = repo.chat(&amp.url, "").await;
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert!(!out.stderr.contains("not trusted"), "{}", out.stderr);
-    assert!(repo.ran("a"));
+    assert!(repo.wait_ran("a").await);
 }
 
 /// Workers never ask: an untrusted `scope = "worktree"` repo server gets no instance; once
@@ -496,7 +522,7 @@ async fn worker_worktrees_skip_untrusted_repo_servers() {
     hub.trust("wt").unwrap();
     let set = hub.start_worktree("8", &worktree).await;
     assert!(set.is_some());
-    assert!(repo.ran("wt"));
+    assert!(repo.wait_ran("wt").await);
     hub.shutdown().await;
 }
 
@@ -559,12 +585,8 @@ async fn a_reload_takes_trust_given_elsewhere() {
     let report = hub.reload(McpConfig::load(&paths)).await;
     assert_eq!(report.added, vec!["new"], "{report:?}");
     assert_eq!(report.untrusted, vec!["new"], "{report:?}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !repo.ran("fs") && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
     assert!(
-        repo.ran("fs"),
+        repo.wait_ran("fs").await,
         "trusted elsewhere: it starts after the reload"
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -619,7 +641,7 @@ async fn a_repo_server_shadowed_by_yours_is_named_everywhere() {
         out.stdout
     );
     assert!(!out.stderr.contains("Trust `fs`?"), "{}", out.stderr);
-    assert!(repo.ran("user-fs"));
+    assert!(repo.wait_ran("user-fs").await);
     assert!(!repo.ran("repo-fs"), "the repo's fs never starts");
 
     // `mcp list` (text: stdout; --json: stderr, the JSON unchanged).

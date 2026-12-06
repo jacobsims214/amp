@@ -109,7 +109,7 @@ image:
 
 ampApi:
   tag: ""   # empty = use global.imageTag
-  replicas: 1
+  replicas: 2
   # Verification receipt evidence (#126) on NFS: ReadWriteMany, so every
   # replica sees the same files. Backed up with the rest of nfs-storage.
   receipts:
@@ -252,6 +252,22 @@ cnpg:
   storage:
     size: 20Gi
     storageClassName: nfs-storage
+  # max_connections 200 instead of CNPG's default of 100 (#6142). Worst case
+  # for connections to the primary, with amp-api at 2 replicas:
+  #   amp-api       2 replicas x 16 (repository.MinDefaultPoolConns)  =  32
+  #   amp-api       +1 surge pod during a rolling update              =  16
+  #   dex           2 replicas x 20 (dex.storage.maxOpenConns)        =  40
+  #   amp-relay     role connectionLimit (both replicas together)     =  20
+  #   authadmin     1 x 16 (same repository pool)                     =  16
+  #   asynqmongate  1 x 16 (same repository pool)                     =  16
+  #   migrate/post-install jobs, psql, CNPG instance manager        ~=  10
+  #   superuser_reserved_connections                                  =   3
+  #   total                                                           ~= 153
+  # So 100 is already too few for 2 amp-api replicas. 200 leaves ~47 spare,
+  # enough for one more amp-api replica (16).
+  postgresql:
+    parameters:
+      max_connections: "200"
   # TODO — CNPG backups are NOT configured. Before this touches real data,
   # add something like the following (requires an S3-compatible endpoint —
   # on-prem, SeaweedFS's S3 gateway; or real S3, Backblaze B2, etc.) to

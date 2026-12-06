@@ -51,7 +51,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -73,7 +73,7 @@ use crate::selection::{Pos, Selection};
 use crate::slash::CommandMenu;
 use crate::transcript::{
     AssistantBlock, Block, THINKING_HINT, THINKING_HINT_KEY, ThinkingDisplay, ToolBlock,
-    ToolDisplay, ToolGroup, UserBlock, WrapText,
+    ToolDisplay, ToolGroup, Transcript, UserBlock, WrapText,
 };
 use rpi_agent::{AgentEvent, AgentMessage};
 use rpi_ai::types::{AssistantMessage, Content, StopReason, Usage};
@@ -126,7 +126,8 @@ pub struct SessionParts {
 /// The chat screen's components and transcript state.
 pub struct ChatView {
     header: Arc<Container>,
-    transcript: Arc<Container>,
+    /// The transcript, its joined render cached per revision (AMP #6089).
+    transcript: Arc<Transcript>,
     /// Holds the transcript, or a worker's while its session is shown (#2252).
     transcript_slot: Arc<Container>,
     /// The worker session's bar, under the header (empty: 0 lines).
@@ -205,6 +206,32 @@ pub struct ChatView {
     event_time: Option<Option<Instant>>,
     /// The manager's chat feed (#2370): every notice, warning and error line goes there too.
     feed: Mutex<Option<Arc<ManagerFeed>>>,
+    /// The hit-test rects of the last layout pass (AMP #6108): mouse events at the same screen
+    /// size reuse them instead of laying the whole screen out again.
+    hits: Mutex<Option<HitRects>>,
+    /// Every box whose height moves the transcript or the Message box (AMP #6180): the root's
+    /// rows other than the Conversation box's middle, measured at the screen's width, and the
+    /// lines above the transcript inside the box, measured at the transcript's width.
+    /// [`Self::dock_shape`] renders them (never the transcript) to tell whether the last
+    /// layout's rects still hold.
+    dock: Vec<Arc<dyn Component>>,
+    above_transcript: Vec<Arc<dyn Component>>,
+    /// Full layout passes so far (AMP #6108): how the tests prove a drag lays nothing out.
+    layouts: AtomicUsize,
+}
+
+/// Where the hit-tested boxes were on the last laid-out screen (AMP #6108).
+#[derive(Clone, Copy, Debug)]
+struct HitRects {
+    /// The `(width, height)` the screen was laid out at: any other size lays out again.
+    size: (usize, usize),
+    /// The heights of the boxes around the transcript then ([`ChatView::dock_shape`]): any
+    /// other heights (the editor grew, a menu or status line opened) lay out again (AMP #6180).
+    shape: u64,
+    /// The transcript's scroll view.
+    scroll: Option<rpi_tui::LayoutRect>,
+    /// The Message box.
+    editor: Option<rpi_tui::LayoutRect>,
 }
 
 impl Default for ChatView {
@@ -228,7 +255,7 @@ impl ChatView {
         // Inside the Conversation box, above the transcript: the current ticket's line.
         let header = Arc::new(Container::new());
         header.add_child(Arc::new(TicketLine(chrome.clone())));
-        let transcript = Arc::new(Container::new());
+        let transcript = Arc::new(Transcript::new());
         let transcript_slot = Arc::new(Container::new());
         transcript_slot.add_child(transcript.clone());
         // The transcript's entries keep their own one-column padding inside the box. While the
@@ -243,6 +270,8 @@ impl ChatView {
             inner_padding.clone(),
         ));
         let scroll = TranscriptScroll::new(Arc::new(ScrollView::primary(selection.clone())));
+        // AMP #6107: the layer paints the highlight on the rows in sight only.
+        selection.set_view(scroll.view());
         let session_slot = Arc::new(Container::new());
         let status = Arc::new(Container::new());
         let panel = Panel::new(chrome.clone());
@@ -342,9 +371,12 @@ impl ChatView {
         };
         let no_titles: TitlesFn = Arc::new(|_| Titles::default());
         let drawn = Arc::new(AtomicBool::new(true));
+        let header_pad: Arc<dyn Component> = Arc::new(Pad(header.clone()));
+        let session_pad: Arc<dyn Component> = Arc::new(Pad(session_slot.clone()));
+        let above_transcript = vec![header_pad.clone(), session_pad.clone()];
         let inside = VStack::from_children(vec![
-            StackChild::Entry(StackEntry::new(Arc::new(Pad(header.clone()))).shrink(0)),
-            StackChild::Entry(StackEntry::new(Arc::new(Pad(session_slot.clone()))).shrink(0)),
+            StackChild::Entry(StackEntry::new(header_pad).shrink(0)),
+            StackChild::Entry(StackEntry::new(session_pad).shrink(0)),
             StackChild::Entry(
                 StackEntry::new(scroll.view().clone())
                     .basis(0)
@@ -378,16 +410,32 @@ impl ChatView {
             .shrink(0),
         ]);
 
+        // Every row but the Conversation box's middle (the transcript, which takes what the rest
+        // leaves) is the dock AMP #6180 fingerprints for the mouse hit-tests.
+        let gap_row: Arc<dyn Component> = Arc::new(gap.clone());
+        let top_edge: Arc<dyn Component> =
+            Arc::new(BorderRow::new(true, header_titles, padding.clone()));
+        let bottom_edge: Arc<dyn Component> =
+            Arc::new(BorderRow::new(false, no_titles, padding.clone()));
+        let status_row = inset(status.clone());
+        let menu_row = inset(menu_slot);
+        let amp_status_row = inset(amp_status.clone());
+        let footer_row = inset(footer.clone());
+        let dock = vec![
+            gap_row.clone(),
+            top_edge.clone(),
+            bottom_edge.clone(),
+            status_row.clone(),
+            panel_box.clone(),
+            menu_row.clone(),
+            strip_box.clone(),
+            editor_box.clone(),
+            amp_status_row.clone(),
+            footer_row.clone(),
+        ];
         let root = VStack::from_children(vec![
-            StackChild::Entry(StackEntry::new(Arc::new(gap.clone())).shrink(0)),
-            StackChild::Entry(
-                StackEntry::new(Arc::new(BorderRow::new(
-                    true,
-                    header_titles,
-                    padding.clone(),
-                )))
-                .shrink(0),
-            ),
+            StackChild::Entry(StackEntry::new(gap_row).shrink(0)),
+            StackChild::Entry(StackEntry::new(top_edge).shrink(0)),
             StackChild::Entry(
                 StackEntry::new(Arc::new(middle))
                     .basis(0)
@@ -395,19 +443,16 @@ impl ChatView {
                     .shrink(1)
                     .min_size(1),
             ),
-            StackChild::Entry(
-                StackEntry::new(Arc::new(BorderRow::new(false, no_titles, padding.clone())))
-                    .shrink(0),
-            ),
-            StackChild::Entry(StackEntry::new(inset(status.clone()))),
+            StackChild::Entry(StackEntry::new(bottom_edge).shrink(0)),
+            StackChild::Entry(StackEntry::new(status_row)),
             StackChild::Entry(StackEntry::new(panel_box).shrink(1)),
-            StackChild::Entry(StackEntry::new(inset(menu_slot)).shrink(1)),
+            StackChild::Entry(StackEntry::new(menu_row).shrink(1)),
             StackChild::Entry(StackEntry::new(strip_box).shrink(1)),
             StackChild::Entry(StackEntry::new(editor_box.clone()).shrink(0).min_size(3)),
-            StackChild::Entry(StackEntry::new(inset(amp_status.clone())).shrink(0)),
+            StackChild::Entry(StackEntry::new(amp_status_row).shrink(0)),
             // #2882 (artifact #26): no blank row under the footer; the boxes already separate
             // the screen, and the row goes to the conversation.
-            StackChild::Entry(StackEntry::new(inset(footer.clone()))),
+            StackChild::Entry(StackEntry::new(footer_row)),
         ]);
         Self {
             header,
@@ -452,6 +497,10 @@ impl ChatView {
             strip,
             event_time: None,
             feed: Mutex::new(None),
+            hits: Mutex::new(None),
+            dock,
+            above_transcript,
+            layouts: AtomicUsize::new(0),
         }
     }
 
@@ -484,7 +533,7 @@ impl ChatView {
         let rows = self.gap.rows();
         self.gap.set_height(height);
         if rows != self.gap.rows() {
-            self.root.invalidate();
+            self.invalidate_layout();
         }
     }
 
@@ -493,10 +542,78 @@ impl ChatView {
         self.gap.rows()
     }
 
-    /// The screen laid out at `width` x `height`.
+    /// The screen laid out at `width` x `height`. Every pass records where the hit-tested boxes
+    /// landed ([`Self::hit_rects`], AMP #6108).
     fn layout(&self, width: usize, height: usize) -> rpi_tui::LayoutFrame {
         self.set_height(height);
-        rpi_tui::render_layout_frame(self.root(), width, height)
+        let frame = rpi_tui::render_layout_frame(self.root(), width, height);
+        self.layouts.fetch_add(1, Ordering::Relaxed);
+        let view: Arc<dyn Component> = self.scroll.view().clone();
+        let scroll = find_box(&frame.root, &view);
+        let hits = HitRects {
+            size: (width, height),
+            shape: self.dock_shape(width, scroll.map(|r| r.width)),
+            scroll,
+            editor: find_box(&frame.root, &self.editor_box),
+        };
+        *self.hits.lock().unwrap_or_else(|e| e.into_inner()) = Some(hits);
+        frame
+    }
+
+    /// A fingerprint of the heights of every box that moves the transcript or the Message box
+    /// on a `width`-wide screen (AMP #6180): the dock's rows (the gap, the Conversation box's
+    /// edges, the status slot, a panel, the slash menu, the Workers box, the Message box with
+    /// the editor's lines, the AMP status line, the footer) at `width`, and the ticket line and
+    /// session bar above the transcript at its width `inner`. The transcript itself is never
+    /// rendered, so this stays cheap enough for every mouse event.
+    fn dock_shape(&self, width: usize, inner: Option<usize>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for c in &self.dock {
+            c.render(width).len().hash(&mut hasher);
+        }
+        if let Some(inner) = inner {
+            for c in &self.above_transcript {
+                c.render(inner).len().hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Where the transcript and the Message box are on a `width` x `height` screen, for mouse
+    /// hit-tests (AMP #6108). The terminal loop paints through rpi-tui, never through
+    /// [`Self::layout`], so these rects are not refreshed by painting: they are the last
+    /// layout's, kept only while the screen's shape is provably the same. They are reused when
+    /// the size matches and [`Self::dock_shape`] (the heights of every box around the
+    /// transcript, rendered without the transcript) is unchanged, so a drag (dozens of events a
+    /// second) lays nothing out. A new size, any change of the dock's heights (the editor grew,
+    /// the slash menu, a status, the AMP status line, the Workers box or the ticket line came
+    /// or went, AMP #6180), or [`Self::invalidate_layout`] lays the screen out again.
+    fn hit_rects(&self, width: usize, height: usize) -> HitRects {
+        let cached = *self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hits) = cached
+            && hits.size == (width, height)
+            && hits.shape == self.dock_shape(width, hits.scroll.map(|r| r.width))
+        {
+            return hits;
+        }
+        self.layout(width, height);
+        self.hits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("layout records the rects")
+    }
+
+    /// The screen's shape changed (a session shown, the box's sides dropped, the gap resized):
+    /// the components re-render and the next hit-test lays the screen out again (AMP #6108).
+    fn invalidate_layout(&self) {
+        self.root.invalidate();
+        *self.hits.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Full layout passes so far (AMP #6108).
+    pub fn layout_count(&self) -> usize {
+        self.layouts.load(Ordering::Relaxed)
     }
 
     /// Whether the input has the keys (#2344). While it does, the editor marks its insertion
@@ -536,8 +653,7 @@ impl ChatView {
         if self.session_shown() {
             return None;
         }
-        let frame = self.layout(width, height);
-        let rect = find_box(&frame.root, &self.editor_box)?;
+        let rect = self.hit_rects(width, height).editor?;
         if row < rect.y || row >= rect.y + rect.height || column >= rect.x + rect.width {
             return None;
         }
@@ -575,7 +691,7 @@ impl ChatView {
             !self.session_slot.get_children().is_empty(),
             std::sync::atomic::Ordering::SeqCst,
         );
-        self.root.invalidate();
+        self.invalidate_layout();
         self.scroll.to_end();
     }
 
@@ -617,7 +733,7 @@ impl ChatView {
         self.compaction = None;
         self.status.clear();
         self.scroll.to_end();
-        self.root.invalidate();
+        self.invalidate_layout();
     }
 
     /// Shows a saved session's transcript in place of this one (AMP #3012): `events` is what
@@ -659,7 +775,7 @@ impl ChatView {
         self.assistant = None;
         self.end_group();
         self.scroll.to_end();
-        self.root.invalidate();
+        self.invalidate_layout();
     }
 
     /// Columns of space left and right of every area (`[tui] padding`, #2251; at most
@@ -670,7 +786,7 @@ impl ChatView {
         if self.flush.load(Ordering::Relaxed) {
             self.inner_padding.set(columns);
         }
-        self.root.invalidate();
+        self.invalidate_layout();
     }
 
     /// The configured left and right padding.
@@ -700,6 +816,7 @@ impl ChatView {
         self.mouse = on;
         if let Some(last) = &self.last_thinking {
             last.set_hint(Some(self.thinking_hint()));
+            self.transcript.bump();
         }
     }
 
@@ -716,6 +833,7 @@ impl ChatView {
     pub fn toggle_thinking(&self) -> Option<bool> {
         let expanded = self.last_thinking.as_ref()?.toggle_thinking();
         if expanded.is_some() {
+            self.transcript.bump();
             self.clear_selection();
         }
         expanded
@@ -753,9 +871,7 @@ impl ChatView {
     /// The transcript's place on a `width` x `height` screen, and the width its entries render
     /// at (inside the scroll view's scrollbar column and the padding).
     fn transcript_rect(&self, width: usize, height: usize) -> Option<(rpi_tui::LayoutRect, usize)> {
-        let frame = self.layout(width, height);
-        let view: Arc<dyn Component> = self.scroll.view().clone();
-        let rect = find_box(&frame.root, &view)?;
+        let rect = self.hit_rects(width, height).scroll?;
         // The transcript fills the scroll view (the box's edges and margin are outside it), less
         // its own inset while the box has no sides.
         let content = self.scroll.view().get_content_width(rect.width);
@@ -789,6 +905,7 @@ impl ChatView {
             .as_any()
             .downcast_ref::<AssistantBlock>()?
             .toggle_section(section)?;
+        self.transcript.bump();
         self.clear_selection();
         if expanded && following {
             // A layout first, so the scroll view knows the new height (it stays at the end).
@@ -845,8 +962,14 @@ impl ChatView {
         if WORKER_TOOLS.contains(&name)
             && let Some(id) = amp_render::ticket_ids(args).first().copied()
         {
+            // AMP #6182: once the worker finished, the row stops changing and the call's group
+            // settles into the transcript's render cache (its stamp follows the roster entry).
             let roster = self.roster.clone();
-            call.set_live_row(Arc::new(move |width| roster.detail(id, width)));
+            let settle = self.roster.clone();
+            call.set_live_row_settling(
+                Arc::new(move |width| roster.detail(id, width)),
+                Arc::new(move || settle.settled_stamp(id)),
+            );
         }
         self.tool_group().push(Arc::clone(&call));
         call
@@ -878,6 +1001,31 @@ impl ChatView {
     /// The `/` completion menu above the editor.
     pub fn menu(&self) -> &CommandMenu {
         &self.menu
+    }
+
+    /// The transcript's revision ([`Transcript::revision`]): it goes up on every change to its
+    /// settled entries. The terminal loop compares it around a wheel or drag event to decide
+    /// whether the frame can reuse the scroll view's cached rows (AMP #6118).
+    pub fn transcript_revision(&self) -> u64 {
+        self.transcript.revision()
+    }
+
+    /// How many times the transcript rebuilt its joined rows ([`Transcript::builds`]); a
+    /// repaint or a scroll with nothing changed adds none (AMP #6124).
+    pub fn transcript_builds(&self) -> u64 {
+        self.transcript.builds()
+    }
+
+    /// How many transcript entries the last render drew fresh, not from the cache
+    /// ([`Transcript::live_rendered`]): a streaming reply, a running call or worker (AMP #6182).
+    pub fn transcript_live_rendered(&self) -> u64 {
+        self.transcript.live_rendered()
+    }
+
+    /// The selection layer's last render as (rows stripped, rows painted)
+    /// ([`SelectionLayer::last_work`], AMP #6124).
+    pub fn selection_work(&self) -> (usize, usize) {
+        self.selection.last_work()
     }
 
     /// The transcript's scroll position: PageUp/PageDown, Ctrl+U/Ctrl+D, End, the wheel, and
@@ -931,9 +1079,7 @@ impl ChatView {
 
     /// The transcript's scroll view on screen (select-to-copy's autoscroll, AMP #4217).
     pub(crate) fn scroll_rect(&self, width: usize, height: usize) -> Option<rpi_tui::LayoutRect> {
-        let frame = self.layout(width, height);
-        let view: Arc<dyn Component> = self.scroll.view().clone();
-        find_box(&frame.root, &view)
+        self.hit_rects(width, height).scroll
     }
 
     /// Select-to-copy (#4215): a press at transcript content cell `at`. Nothing is selected
@@ -974,7 +1120,7 @@ impl ChatView {
         {
             self.clear_selection();
             self.inner_padding.set(self.padding.columns());
-            self.root.invalidate();
+            self.invalidate_layout();
         }
         self.scroll.touch();
         self.end_group();
@@ -1041,6 +1187,7 @@ impl ChatView {
             return false;
         }
         banner.set_text(text.replacen(from, to, 1));
+        self.transcript.bump();
         self.scroll.touch();
         true
     }
@@ -1263,6 +1410,12 @@ impl ChatView {
 
     pub fn apply(&mut self, event: &AgentEvent) {
         self.scroll.touch();
+        // AMP #6089: every event may change an entry the transcript has cached (a call's
+        // result, a message ending), so the cache is rebuilt on the next frame. A streamed
+        // update changes only the reply in progress, which is live (drawn every frame), so it
+        // leaves the settled entries' rows alone. Bumped after the change, so a frame drawn in
+        // between can't cache the old rows under the new revision.
+        let bump = !matches!(event, AgentEvent::MessageUpdate { .. });
         let at = self.event_time();
         self.chrome.observe(event);
         match event {
@@ -1361,6 +1514,9 @@ impl ChatView {
             }
             _ => {}
         }
+        if bump {
+            self.transcript.bump();
+        }
     }
 
     fn add_usage(&self, usage: &Usage) {
@@ -1396,6 +1552,7 @@ impl ChatView {
                 && !Arc::ptr_eq(old, component)
             {
                 old.set_hint(None);
+                self.transcript.bump();
             }
             component.set_hint(Some(self.thinking_hint()));
             self.last_thinking = Some(Arc::clone(component));
@@ -1650,9 +1807,17 @@ fn collect_headers(
         }
         return component.render(width).len();
     }
-    if let Some(container) = component.as_any().downcast_ref::<Container>() {
+    let children = if let Some(transcript) = component.as_any().downcast_ref::<Transcript>() {
+        Some(transcript.get_children())
+    } else {
+        component
+            .as_any()
+            .downcast_ref::<Container>()
+            .map(Container::get_children)
+    };
+    if let Some(children) = children {
         let mut rows = 0;
-        for child in container.get_children() {
+        for child in children {
             rows += collect_headers(&child, width, base + rows, out);
         }
         return rows;
@@ -1848,4 +2013,117 @@ pub fn theme_glyphs(text: &str, base: rpi_tui::theme::Color) -> String {
         out.push_str(&base.fg(&run));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(r: Option<rpi_tui::LayoutRect>) -> Option<(usize, usize, usize, usize)> {
+        r.map(|r| (r.x, r.y, r.width, r.height))
+    }
+
+    /// AMP #6108: a drag's hit-tests (the autoscroll edge, the clamped cell, the editor) reuse
+    /// the last frame's rects instead of laying the screen out again.
+    #[test]
+    fn view_drag_hit_tests_lay_nothing_out() {
+        let view = ChatView::new();
+        view.editor().set_text("hello world");
+        view.render_frame(80, 24);
+        let before = view.layout_count();
+        let scroll = view
+            .scroll_rect(80, 24)
+            .expect("the transcript is on screen");
+        for row in [0, scroll.y, scroll.y + scroll.height, 23] {
+            view.content_pos_clamped(80, 24, row, 5);
+            view.content_pos(80, 24, row, 5);
+            view.editor_hit(80, 24, row, 5);
+        }
+        assert_eq!(view.layout_count(), before, "a drag laid the screen out");
+    }
+
+    /// AMP #6180: the terminal paints through rpi-tui, never through `layout`, so nothing
+    /// repaints the cached rects when the dock changes height without a resize. Growing the
+    /// editor from one line to five must move the hit-tests with it: every row lands where a
+    /// fresh view with the same text says it does, with no render in between.
+    #[test]
+    fn view_hit_tests_follow_the_editor_growing() {
+        let lines: Vec<String> = (0..60).map(|i| format!("message {i}")).collect();
+        let view = ChatView::new();
+        for line in &lines {
+            view.add_user(line);
+        }
+        view.editor().set_text("one");
+        view.editor_hit(80, 30, 0, 0);
+
+        let grown = "one\ntwo\nthree\nfour\nfive";
+        view.editor().set_text(grown);
+        let fresh = ChatView::new();
+        for line in &lines {
+            fresh.add_user(line);
+        }
+        fresh.editor().set_text(grown);
+
+        for row in 0..30 {
+            for column in [0, 3, 6, 40, 79] {
+                assert_eq!(
+                    view.editor_hit(80, 30, row, column),
+                    fresh.editor_hit(80, 30, row, column),
+                    "editor_hit at row {row}, column {column}"
+                );
+                assert_eq!(
+                    view.content_pos(80, 30, row, column),
+                    fresh.content_pos(80, 30, row, column),
+                    "content_pos at row {row}, column {column}"
+                );
+            }
+        }
+        // Then the rects are reused again: a drag over the grown screen lays nothing out.
+        let before = view.layout_count();
+        view.content_pos_clamped(80, 30, 10, 5);
+        view.editor_hit(80, 30, 27, 6);
+        assert_eq!(
+            view.layout_count(),
+            before,
+            "an unchanged screen laid out again"
+        );
+    }
+
+    /// AMP #6108: after a resize the hit-tests lay the screen out once at the new size and land
+    /// where a fresh view at that size does.
+    #[test]
+    fn view_hit_tests_follow_a_resize() {
+        let view = ChatView::new();
+        view.editor().set_text("hello world");
+        view.render_frame(80, 24);
+        let small = rect(view.scroll_rect(80, 24));
+
+        let before = view.layout_count();
+        let wide = rect(view.scroll_rect(160, 40));
+        assert_eq!(view.layout_count(), before + 1, "a new size lays out once");
+        view.scroll_rect(160, 40);
+        assert_eq!(view.layout_count(), before + 1, "then reuses it");
+        assert_ne!(wide, small);
+
+        let fresh = ChatView::new();
+        fresh.editor().set_text("hello world");
+        assert_eq!(wide, rect(fresh.scroll_rect(160, 40)));
+        let rows = fresh.render_plain(160, 40);
+        let row = rows
+            .iter()
+            .position(|r| r.contains("│ hello world"))
+            .expect("the editor's text row");
+        assert_eq!(view.editor_hit(160, 40, row, 9), Some((0, 6)));
+        assert_eq!(
+            view.editor_hit(160, 40, row, 9),
+            fresh.editor_hit(160, 40, row, 9)
+        );
+        assert_eq!(
+            view.content_pos_clamped(160, 40, 0, 0),
+            fresh.content_pos_clamped(160, 40, 0, 0)
+        );
+
+        // And back: the old size is laid out again, not served from the wide screen's rects.
+        assert_eq!(rect(view.scroll_rect(80, 24)), small);
+    }
 }

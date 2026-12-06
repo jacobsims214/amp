@@ -159,8 +159,14 @@ data:
                             - match: { path: "/api/events" }
                               route: { cluster: amp_api_rest, timeout: 0s }
                             {{- include "amp.relayBrowserRoutes" . | nindent 28 }}
+                            # Regular (non-streaming) REST calls get a bounded 60s response timeout
+                            # (#6141) so a hung upstream frees the client instead of holding it open.
+                            # Only these streaming routes keep timeout: 0s (unbounded):
+                            #   /mcp, /mcp/*                   MCP streamable-HTTP / SSE sessions (above)
+                            #   /api/events                    UI live-board SSE stream (above)
+                            #   relay session event streams    remote-control relay SSE (amp.relayBrowserRoutes; relay on only)
                             - match: { prefix: "/api" }
-                              route: { cluster: amp_api_rest }
+                              route: { cluster: amp_api_rest, timeout: 60s }
                             - match: { prefix: "/authadmin" }
                               route: { cluster: amp_authadmin }
                             - match: { prefix: "/" }
@@ -195,6 +201,12 @@ data:
                                   - exact: authorization
                                   - exact: x-auth-request-user
                                   - exact: x-auth-request-email
+                              # Hand oauth2-proxy's refreshed session cookie (--cookie-refresh)
+                              # back to the browser. Without it the browser keeps replaying a
+                              # spent refresh token (Dex: "claimed twice") until it is logged out.
+                              allowed_client_headers_on_success:
+                                patterns:
+                                  - exact: set-cookie
                           failure_mode_allow: false
                       - name: envoy.filters.http.router
                         typed_config:
@@ -361,8 +373,14 @@ data:
                             - match: { path: "/api/events" }
                               route: { cluster: amp_api_rest, timeout: 0s }
                             {{- include "amp.relayBrowserRoutes" . | nindent 28 }}
+                            # Regular (non-streaming) REST calls get a bounded 60s response timeout
+                            # (#6141) so a hung upstream frees the client instead of holding it open.
+                            # Only these streaming routes keep timeout: 0s (unbounded):
+                            #   /mcp, /mcp/*                   MCP streamable-HTTP / SSE sessions (above)
+                            #   /api/events                    UI live-board SSE stream (above)
+                            #   relay session event streams    remote-control relay SSE (amp.relayBrowserRoutes; relay on only)
                             - match: { prefix: "/api" }
-                              route: { cluster: amp_api_rest }
+                              route: { cluster: amp_api_rest, timeout: 60s }
                             - match: { prefix: "/authadmin" }
                               route: { cluster: amp_authadmin }
                             - match: { prefix: "/" }
@@ -397,6 +415,12 @@ data:
                                   - exact: authorization
                                   - exact: x-auth-request-user
                                   - exact: x-auth-request-email
+                              # Hand oauth2-proxy's refreshed session cookie (--cookie-refresh)
+                              # back to the browser. Without it the browser keeps replaying a
+                              # spent refresh token (Dex: "claimed twice") until it is logged out.
+                              allowed_client_headers_on_success:
+                                patterns:
+                                  - exact: set-cookie
                           failure_mode_allow: false
                       - name: envoy.filters.http.router
                         typed_config:

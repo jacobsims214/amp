@@ -257,7 +257,8 @@ fn has_tool_result(ctx: &Context) -> bool {
 
 /// A worker that runs `command` on its first turn and answers on its second. Each worker decides
 /// from its own context, so the shared faux queue serves them in any order.
-fn bash_then_done(command: &'static str) -> FauxStep {
+fn bash_then_done(command: impl Into<String>) -> FauxStep {
+    let command: String = command.into();
     FauxStep::factory(move |ctx: &Context| {
         if has_tool_result(ctx) {
             faux_assistant_message(vec![FauxBlock::text("done")], StopReason::Stop)
@@ -374,19 +375,32 @@ async fn launches_from_separate_turns_overlap_up_to_four_and_never_past() {
     let hooks = Arc::new(Recorder::default());
     // The shipped default cap, not a number of the test's choosing: four is what the chat gets.
     let sup = f.supervisor(launch_config(4), Some(Arc::clone(&hooks)));
-    // Six workers, two turns each, from a shared queue any of them can take a step from.
-    f.script((0..12).map(|_| bash_then_done("sleep 1")).collect());
+    // Six workers, two turns each, from a shared queue any of them can take a step from. Each
+    // worker's bash step waits on a gate file the test creates only once #3025/#3026 are acked,
+    // so the first four hold their slots (the cap stays full) however slow the machine is
+    // (AMP #6218); the wait is bounded so a test that never opens the gate still ends.
+    let gate = f.dir.join("gate");
+    let hold = format!(
+        "for _ in $(seq 600); do [ -e '{}' ] && break; sleep 0.1; done",
+        gate.display()
+    );
+    f.script((0..12).map(|_| bash_then_done(hold.clone())).collect());
 
     // Six launches, each awaited to its ack before the next: separate turns, as the model makes
-    // them. Every ack comes back at once, so they overlap instead of serialising.
-    let started = Instant::now();
+    // them. Every ack comes back at once, so they overlap instead of serialising. Only the time
+    // spent inside the six launch calls counts: waiting for the four claims is the machine's
+    // startup speed, not the launch's (AMP #6218), and with the gate shut a launch that waited
+    // for its worker would sit there for the gate's full minute.
+    let mut in_launch = Duration::ZERO;
     let mut acks = Vec::new();
     for id in 3021..=3024 {
+        let asked = Instant::now();
         acks.push(
             sup.launch(req(id, "worker-backend"), CancellationToken::new())
                 .await
                 .expect("launched"),
         );
+        in_launch += asked.elapsed();
     }
     // Wait until all four hold their slots (claimed in AMP, so they are really running before the
     // next turns ask), which is also what makes the `queued` ack below deterministic.
@@ -401,16 +415,17 @@ async fn launches_from_separate_turns_overlap_up_to_four_and_never_past() {
     // Two more turns, with the cap full: they are accepted (nothing is refused) and told they wait
     // their turn instead of being made to wait for it here.
     for id in 3025..=3026 {
+        let asked = Instant::now();
         acks.push(
             sup.launch(req(id, "worker-backend"), CancellationToken::new())
                 .await
                 .expect("launched"),
         );
+        in_launch += asked.elapsed();
     }
     assert!(
-        started.elapsed() < Duration::from_millis(3000),
-        "six launches took {:?}: they did not overlap",
-        started.elapsed()
+        in_launch < Duration::from_millis(3000),
+        "six launches took {in_launch:?}: they did not overlap"
     );
     // The ack tells the manager the cap it may count on, and (with the four slots taken) that the
     // rest are waiting their turn rather than adding a fifth worker.
@@ -428,6 +443,8 @@ async fn launches_from_separate_turns_overlap_up_to_four_and_never_past() {
         "{}",
         acks[4].message
     );
+    // Only now, with all six acked, may the first four finish and hand their slots on.
+    std::fs::write(&gate, b"").expect("open the gate");
 
     let ends = ends(&sup, 6, Duration::from_secs(60)).await;
     assert_eq!(ends.iter().map(|e| e.task_id).collect::<Vec<_>>().len(), 6);

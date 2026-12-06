@@ -1,7 +1,6 @@
 package actor
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -28,6 +27,7 @@ import (
 // The task data is passed at construction via closure — no DB call on startup.
 // The completedDeps set is seeded from the initial dep state provided by StoryActor.
 type TaskActor struct {
+	dl            repoDeadlines // deadline-bound contexts for this message's repo calls
 	task          domain.Task
 	completedDeps map[int]bool // which of task.DependencyIDs are already done
 	// mergeWaits: dependencies that are done but whose merge isn't recorded
@@ -48,6 +48,7 @@ type TaskActor struct {
 	scheduleTimer   *time.Timer        // non-nil if task is waiting for start_at
 	selfPID         *actor.PID         // this actor's PID — used to send messages to self
 	actorSystem     *actor.ActorSystem // actor system reference for sending messages from goroutines
+	childWait       time.Duration      // wait on the ProjectActor's fan-out ack; 0 means FanAckTimeout (tests shorten it)
 }
 
 // NewTaskActorFromTask constructs a TaskActor from an already-loaded task.
@@ -75,6 +76,7 @@ func NewTaskActorFromTask(
 
 // Receive is the task actor's message loop. Called sequentially — no locks needed.
 func (a *TaskActor) Receive(ctx actor.Context) {
+	defer a.dl.release()
 	switch msg := ctx.Message().(type) {
 
 	case *actor.Started:
@@ -131,7 +133,7 @@ func (a *TaskActor) Receive(ctx actor.Context) {
 		closeout, fanned, err := a.handleComplete(ctx, msg)
 		changed := err == nil && was != domain.TaskStateCompleted && a.task.State == domain.TaskStateCompleted
 		reply := ReplyComplete{Task: ptrTask(a.withBlockedBy()), Closeout: closeout, Changed: changed, Err: err}
-		replyAfterFan(fanned, func() { msg.ReplyCh <- reply })
+		replyAfterFan(fanned, childWait(a.childWait, FanAckTimeout), a.log, func() { msg.ReplyCh <- reply })
 
 	case *MsgClaimStart:
 		started, err := a.handleClaimStart(msg)
@@ -206,11 +208,11 @@ func (a *TaskActor) Receive(ctx actor.Context) {
 		msg.ReplyCh <- ReplyAddComment{Comment: comment, Err: err}
 
 	case *MsgGetComments:
-		comments, err := a.repo.GetComments(context.Background(), a.task.ID)
+		comments, err := a.repo.GetComments(a.dl.ctx(), a.task.ID)
 		msg.ReplyCh <- ReplyGetComments{Comments: comments, Err: err}
 
 	case *MsgSetTaskDeps:
-		if err := a.repo.ReplaceTaskDependencies(context.Background(), a.task.ID, msg.DependencyIDs); err != nil {
+		if err := a.repo.ReplaceTaskDependencies(a.dl.ctx(), a.task.ID, msg.DependencyIDs); err != nil {
 			msg.ReplyCh <- ReplyGetTask{Err: fmt.Errorf("db set dependencies: %w", err)}
 			return
 		}
@@ -223,7 +225,7 @@ func (a *TaskActor) Receive(ctx actor.Context) {
 		msg.ReplyCh <- ReplyGetTask{Task: &t}
 
 	case *MsgReconcileDeps:
-		deps, err := a.repo.TaskDependencies(context.Background(), a.task.ID)
+		deps, err := a.repo.TaskDependencies(a.dl.ctx(), a.task.ID)
 		if err == nil {
 			a.task.DependencyIDs = deps
 			err = a.reconcileDeps("a dependency was removed")
@@ -257,7 +259,7 @@ func (a *TaskActor) Receive(ctx actor.Context) {
 
 	case *MsgSetMergeState:
 		reply, fanned := a.handleSetMergeState(ctx, msg)
-		replyAfterFan(fanned, func() { msg.ReplyCh <- reply })
+		replyAfterFan(fanned, childWait(a.childWait, FanAckTimeout), a.log, func() { msg.ReplyCh <- reply })
 
 	case *MsgScheduledUnblock:
 		// Timer fired — transition task from blocked to backlog
@@ -328,7 +330,7 @@ func (a *TaskActor) handleDispatch(msg *MsgDispatchTask, ctx actor.Context) erro
 	if claim {
 		// Dispatch's claim keeps the approval (dispatch already passed the
 		// approval gate, and completing it checks again): AMP #2218.
-		if err := a.repo.SetTaskOwner(context.Background(), a.task.ID, msg.By, false); err != nil {
+		if err := a.repo.SetTaskOwner(a.dl.ctx(), a.task.ID, msg.By, false); err != nil {
 			return fmt.Errorf("db claim on dispatch: %w", err)
 		}
 		owner := *msg.By
@@ -350,10 +352,10 @@ func (a *TaskActor) handleDispatch(msg *MsgDispatchTask, ctx actor.Context) erro
 	// ticket is the exception: they are working it now, so it starts here.
 	if msg.Human {
 		startedAt := now
-		if err := a.repo.SetTaskDispatch(context.Background(), a.task.ID, agentID, "", now); err != nil {
+		if err := a.repo.SetTaskDispatch(a.dl.ctx(), a.task.ID, agentID, "", now); err != nil {
 			return fmt.Errorf("db dispatch: %w", err)
 		}
-		if at, err := a.repo.StartTask(context.Background(), a.task.ID, agentID); err != nil {
+		if at, err := a.repo.StartTask(a.dl.ctx(), a.task.ID, agentID); err != nil {
 			return fmt.Errorf("db start: %w", err)
 		} else {
 			startedAt = at
@@ -370,7 +372,7 @@ func (a *TaskActor) handleDispatch(msg *MsgDispatchTask, ctx actor.Context) erro
 			}
 			dispatchID = id
 		}
-		if err := a.repo.SetTaskDispatch(context.Background(), a.task.ID, agentID, dispatchID, now); err != nil {
+		if err := a.repo.SetTaskDispatch(a.dl.ctx(), a.task.ID, agentID, dispatchID, now); err != nil {
 			return fmt.Errorf("db dispatch: %w", err)
 		}
 		a.task.DispatchID = dispatchID
@@ -397,7 +399,7 @@ func (a *TaskActor) handleDispatch(msg *MsgDispatchTask, ctx actor.Context) erro
 // in the database too, so no worker holds it while it waits. The service
 // posts the "Couldn't verify, needs you" comment and finalizes the receipt.
 func (a *TaskActor) handleHold(msg *MsgCompleteTask) error {
-	if err := a.repo.ClearTaskDispatch(context.Background(), a.task.ID, false); err != nil {
+	if err := a.repo.ClearTaskDispatch(a.dl.ctx(), a.task.ID, false); err != nil {
 		return fmt.Errorf("db clear dispatch: %w", err)
 	}
 	a.task.DispatchID = ""
@@ -465,7 +467,7 @@ func (a *TaskActor) handleComplete(ctx actor.Context, msg *MsgCompleteTask) (boo
 		if closeout {
 			by = domain.StartedByCloseout
 		}
-		if at, err := a.repo.StartTask(context.Background(), a.task.ID, by); err == nil {
+		if at, err := a.repo.StartTask(a.dl.ctx(), a.task.ID, by); err == nil {
 			a.task.StartedAt, a.task.StartedBy = &at, by
 		}
 	}
@@ -474,12 +476,12 @@ func (a *TaskActor) handleComplete(ctx actor.Context, msg *MsgCompleteTask) (boo
 	}
 	// A done ticket has no current dispatch, in the database too: a reload
 	// mustn't make the old token current again (AMP #2944).
-	if err := a.repo.ClearTaskDispatch(context.Background(), a.task.ID, false); err != nil {
+	if err := a.repo.ClearTaskDispatch(a.dl.ctx(), a.task.ID, false); err != nil {
 		return false, nil, fmt.Errorf("db clear dispatch: %w", err)
 	}
 	// Nor is it returned any more: a returned ticket closed out directly (or
 	// completed in the UI) leaves the returned list and loses its tag (AMP #2947).
-	if err := a.repo.ClearTaskReturn(context.Background(), a.task.ID); err != nil {
+	if err := a.repo.ClearTaskReturn(a.dl.ctx(), a.task.ID); err != nil {
 		return false, nil, fmt.Errorf("db clear return: %w", err)
 	}
 	a.task.ReturnedAt, a.task.ReturnedReason = nil, ""
@@ -497,7 +499,7 @@ func (a *TaskActor) handleComplete(ctx actor.Context, msg *MsgCompleteTask) (boo
 		// Done, but its work waits on a merge: the tickets after it keep
 		// waiting until the merge is recorded (AMP #2475).
 		yes := true
-		if err := a.repo.SetTaskMerge(context.Background(), a.task.ID, &yes, domain.MergeNeeded, nil, ""); err != nil {
+		if err := a.repo.SetTaskMerge(a.dl.ctx(), a.task.ID, &yes, domain.MergeNeeded, nil, ""); err != nil {
 			return closeout, nil, fmt.Errorf("db merge needed: %w", err)
 		}
 		a.task.MergeRequired, a.task.MergeState, a.task.MergedAt, a.task.MergeSource = true, domain.MergeNeeded, nil, ""
@@ -591,7 +593,7 @@ func (a *TaskActor) handleClaimStart(msg *MsgClaimStart) (bool, error) {
 	if msg.Inferred || by == "" {
 		by = domain.StartedByInferred
 	}
-	at, err := a.repo.StartTask(context.Background(), a.task.ID, by)
+	at, err := a.repo.StartTask(a.dl.ctx(), a.task.ID, by)
 	if err != nil {
 		return false, fmt.Errorf("db start: %w", err)
 	}
@@ -660,14 +662,14 @@ func (a *TaskActor) handleReturn(msg *MsgReturnTask) error {
 	if msg.IfDispatch {
 		// The same compare in the database, so a row another writer moved on
 		// (a claim on another replica) isn't returned from stale memory.
-		ok, err := a.repo.ReturnTaskIf(context.Background(), a.task.ID, msg.ExpectDispatchID, reason)
+		ok, err := a.repo.ReturnTaskIf(a.dl.ctx(), a.task.ID, msg.ExpectDispatchID, reason)
 		if err != nil {
 			return fmt.Errorf("db return: %w", err)
 		}
 		if !ok {
 			return fmt.Errorf("task %d: not returned, its dispatch moved on in the database since the watchdog saw it", a.task.ID)
 		}
-	} else if err := a.repo.ReturnTask(context.Background(), a.task.ID, reason); err != nil {
+	} else if err := a.repo.ReturnTask(a.dl.ctx(), a.task.ID, reason); err != nil {
 		return fmt.Errorf("db return: %w", err)
 	}
 	a.task.DispatchID, a.task.DispatchedAt = "", nil
@@ -706,7 +708,7 @@ func (a *TaskActor) handleBlock(reason string, q *domain.Question, by *int) erro
 		// A block is one of the fallback start signals (AMP #2801): a worker
 		// whose plugin doesn't claim is still visibly working the ticket.
 		by := domain.StartedByInferred
-		if at, err := a.repo.StartTask(context.Background(), a.task.ID, by); err == nil {
+		if at, err := a.repo.StartTask(a.dl.ctx(), a.task.ID, by); err == nil {
 			a.task.StartedAt, a.task.StartedBy = &at, by
 		}
 	}
@@ -715,7 +717,7 @@ func (a *TaskActor) handleBlock(reason string, q *domain.Question, by *int) erro
 	a.task.UpdatedAt = time.Now()
 
 	// The state, the question and its options (#130) in one write.
-	if err := a.repo.BlockTask(context.Background(), a.task.ID, reason, q); err != nil {
+	if err := a.repo.BlockTask(a.dl.ctx(), a.task.ID, reason, q); err != nil {
 		return fmt.Errorf("db block: %w", err)
 	}
 	a.task.Question = q
@@ -799,7 +801,7 @@ func (a *TaskActor) handleUpdate(msg *MsgUpdateTask) error {
 		}
 	}
 
-	planned, err := a.repo.UpdateTaskPlanned(context.Background(), req)
+	planned, err := a.repo.UpdateTaskPlanned(a.dl.ctx(), req)
 	if err != nil {
 		return fmt.Errorf("db update: %w", err)
 	}
@@ -843,7 +845,7 @@ func (a *TaskActor) handleUpdate(msg *MsgUpdateTask) error {
 		a.task.DecideBy, a.task.DecideByEscalatedAt = decideBy, nil
 	}
 	if req.Metadata != nil {
-		meta, err := a.repo.MergeMetadata(context.Background(), "task", a.task.ID, req.Metadata)
+		meta, err := a.repo.MergeMetadata(a.dl.ctx(), "task", a.task.ID, req.Metadata)
 		if err != nil {
 			return err
 		}
@@ -857,7 +859,7 @@ func (a *TaskActor) handleUpdate(msg *MsgUpdateTask) error {
 // saveState writes the task's state to the database and keeps the in-memory
 // completion time in step with it (the database stamps completed_at).
 func (a *TaskActor) saveState(state domain.TaskState, blockReason string) error {
-	if err := a.repo.SetTaskState(context.Background(), a.task.ID, state, blockReason); err != nil {
+	if err := a.repo.SetTaskState(a.dl.ctx(), a.task.ID, state, blockReason); err != nil {
 		return err
 	}
 	// Any state change ends the open question's options, as in the database
@@ -895,7 +897,7 @@ func (a *TaskActor) handleSetState(state domain.TaskState, reason string, by *in
 			if closeout {
 				startBy = domain.StartedByCloseout
 			}
-			if at, err := a.repo.StartTask(context.Background(), a.task.ID, startBy); err == nil {
+			if at, err := a.repo.StartTask(a.dl.ctx(), a.task.ID, startBy); err == nil {
 				a.task.StartedAt, a.task.StartedBy = &at, startBy
 			}
 		}
@@ -910,13 +912,13 @@ func (a *TaskActor) handleSetState(state domain.TaskState, reason string, by *in
 	}
 	// Any state change ends the current dispatch; persisted so a reload
 	// agrees with memory (AMP #2944).
-	if err := a.repo.ClearTaskDispatch(context.Background(), a.task.ID, false); err != nil {
+	if err := a.repo.ClearTaskDispatch(a.dl.ctx(), a.task.ID, false); err != nil {
 		return fmt.Errorf("db clear dispatch: %w", err)
 	}
 	a.task.DispatchID = ""
 	if state == domain.TaskStateCompleted {
 		// A done ticket isn't returned any more (AMP #2947).
-		if err := a.repo.ClearTaskReturn(context.Background(), a.task.ID); err != nil {
+		if err := a.repo.ClearTaskReturn(a.dl.ctx(), a.task.ID); err != nil {
 			return fmt.Errorf("db clear return: %w", err)
 		}
 		a.task.ReturnedAt, a.task.ReturnedReason = nil, ""
@@ -935,12 +937,12 @@ func (a *TaskActor) handleSetState(state domain.TaskState, reason string, by *in
 		return fmt.Errorf("db set state: %w", err)
 	}
 	if keepQuestion != nil {
-		if err := a.repo.SetTaskQuestion(context.Background(), a.task.ID, keepQuestion); err != nil {
+		if err := a.repo.SetTaskQuestion(a.dl.ctx(), a.task.ID, keepQuestion); err != nil {
 			return fmt.Errorf("db keep question: %w", err)
 		}
 		a.task.Question = keepQuestion
 	}
-	if err := a.repo.LogActivity(context.Background(), domain.ActivityLog{
+	if err := a.repo.LogActivity(a.dl.ctx(), domain.ActivityLog{
 		TaskID:    a.task.ID,
 		ProjectID: a.projectID,
 		Actor:     byName,
@@ -988,7 +990,7 @@ func (a *TaskActor) handleSetTaskStartAt(startAt *time.Time) error {
 	a.task.UpdatedAt = time.Now()
 
 	// Persist to database
-	if err := a.repo.SetTaskStartAt(context.Background(), a.task.ID, startAt); err != nil {
+	if err := a.repo.SetTaskStartAt(a.dl.ctx(), a.task.ID, startAt); err != nil {
 		return fmt.Errorf("db set start_at: %w", err)
 	}
 
@@ -1020,7 +1022,7 @@ func (a *TaskActor) handleSetTaskStartAt(startAt *time.Time) error {
 }
 
 func (a *TaskActor) handleAddComment(req domain.AddCommentRequest) (*domain.Comment, error) {
-	comment, err := a.repo.AddComment(context.Background(), req)
+	comment, err := a.repo.AddComment(a.dl.ctx(), req)
 	if err != nil {
 		return nil, fmt.Errorf("db add comment: %w", err)
 	}
@@ -1045,7 +1047,7 @@ func (a *TaskActor) handleAssign(msg *MsgAssignTask, ctx actor.Context) (*domain
 	}
 	drop := a.task.DropsApprovalOn(msg.NewOwner, msg.ByLead)
 	wasApproved := a.task.Approved()
-	if err := a.repo.SetTaskOwner(context.Background(), a.task.ID, msg.NewOwner, drop); err != nil {
+	if err := a.repo.SetTaskOwner(a.dl.ctx(), a.task.ID, msg.NewOwner, drop); err != nil {
 		return nil, fmt.Errorf("db set owner: %w", err)
 	}
 	from := ownerString(a.task.OwnerUserID)
@@ -1061,7 +1063,7 @@ func (a *TaskActor) handleAssign(msg *MsgAssignTask, ctx actor.Context) (*domain
 		// Released mid-flight: nobody is working it any more, and its
 		// dispatch (if no worker started it) is over with it (AMP #2801).
 		// The token and start are cleared in the database too (AMP #2944).
-		if err := a.repo.ClearTaskDispatch(context.Background(), a.task.ID, true); err != nil {
+		if err := a.repo.ClearTaskDispatch(a.dl.ctx(), a.task.ID, true); err != nil {
 			return nil, fmt.Errorf("db release dispatch: %w", err)
 		}
 		a.task.State = domain.TaskStateBacklog
@@ -1072,7 +1074,7 @@ func (a *TaskActor) handleAssign(msg *MsgAssignTask, ctx actor.Context) (*domain
 		if err := a.saveState(domain.TaskStateBacklog, ""); err != nil {
 			return nil, fmt.Errorf("db release state: %w", err)
 		}
-		if err := a.repo.SetTaskAgent(context.Background(), a.task.ID, "", nil); err != nil {
+		if err := a.repo.SetTaskAgent(a.dl.ctx(), a.task.ID, "", nil); err != nil {
 			return nil, fmt.Errorf("db release agent: %w", err)
 		}
 		detail += " (was in progress; returned to backlog)"
@@ -1289,7 +1291,7 @@ func (a *TaskActor) withBlockedBy() domain.Task {
 // task whose effective metadata says waits_for_merge: false waits only for
 // its dependencies to complete (AMP #2596).
 func (a *TaskActor) readDeps() (map[int]bool, error) {
-	done, waits, err := a.repo.DepStatesFor(context.Background(), a.task.ID, a.task.DependencyIDs)
+	done, waits, err := a.repo.DepStatesFor(a.dl.ctx(), a.task.ID, a.task.DependencyIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -1344,7 +1346,7 @@ func (a *TaskActor) handleSetMergeState(ctx actor.Context, msg *MsgSetMergeState
 	} else if msg.State != cur {
 		at, source = nil, ""
 	}
-	if err := a.repo.SetTaskMerge(context.Background(), a.task.ID, &required, msg.State, at, source); err != nil {
+	if err := a.repo.SetTaskMerge(a.dl.ctx(), a.task.ID, &required, msg.State, at, source); err != nil {
 		return ReplyMergeState{Err: fmt.Errorf("db merge state: %w", err)}, nil
 	}
 	done := a.task.State == domain.TaskStateCompleted
@@ -1377,6 +1379,14 @@ func (a *TaskActor) handleSetMergeState(ctx actor.Context, msg *MsgSetMergeState
 	return ReplyMergeState{Task: &t, Changed: true}, fan
 }
 
+// FanAckTimeout bounds how long replyAfterFan waits for the ProjectActor to
+// acknowledge a MsgFanDepCompleted (AMP #6178). It sits one 5s tier above
+// EpicReplyTimeout (see await.go): the ProjectActor may be mid-request,
+// waiting up to EpicReplyTimeout on an epic, before it dequeues the fan-out,
+// and a shorter bound would reply before dependents are unblocked. It stays
+// under forwardTimeout (60s) so the caller still gets the actor's reply.
+const FanAckTimeout = EpicReplyTimeout + 5*time.Second
+
 // replyAfterFan answers a caller once the ProjectActor has acknowledged a
 // dependency fan-out, without holding this actor's mailbox while it waits.
 // A TaskActor that blocks on its ProjectActor deadlocks the project whenever
@@ -1384,13 +1394,23 @@ func (a *TaskActor) handleSetMergeState(ctx actor.Context, msg *MsgSetMergeState
 // amp_list_tasks, the board, waiting-on-people), and every later request for
 // the project then hangs. The fan-out only enqueues messages, so the
 // acknowledgement arrives as soon as the ProjectActor is free.
-func replyAfterFan(fan <-chan ReplySimple, reply func()) {
+//
+// The wait is bounded by wait: a ProjectActor that never acknowledges
+// (stopped by PassivateIdle or StopAll while the message was queued, or the
+// message went to dead letters) must not leak this goroutine or leave the
+// caller without its reply. The change is already written, so on timeout
+// the reply is sent anyway and the stall is logged; dependents may then see
+// their unblock a moment later, when the fan-out (if any) runs.
+func replyAfterFan(fan <-chan ReplySimple, wait time.Duration, log *slog.Logger, reply func()) {
 	if fan == nil {
 		reply()
 		return
 	}
 	go func() {
-		<-fan
+		if _, err := AwaitWithin(fan, wait); err != nil {
+			log.Warn("project actor did not acknowledge dependency fan-out in time; replying anyway",
+				"err", err, "wait", wait)
+		}
 		reply()
 	}()
 }
@@ -1424,7 +1444,7 @@ func (a *TaskActor) handleApprove(msg *MsgApproveTask) ReplyApproveTask {
 	case msg.AsOf != nil && t.Planned().After(*msg.AsOf):
 		return skip("it was planned after what was approved (as_of)")
 	}
-	at, forUser, err := a.repo.ApproveTask(context.Background(), t.ID, msg.By, msg.AsOf)
+	at, forUser, err := a.repo.ApproveTask(a.dl.ctx(), t.ID, msg.By, msg.AsOf)
 	if err != nil {
 		return ReplyApproveTask{Err: fmt.Errorf("db approve task %d: %w", t.ID, err)}
 	}
@@ -1458,7 +1478,7 @@ func (a *TaskActor) logActivity(actorName, action, fromState, toState, detail st
 // logActivityBy appends to the activity log, recording the AMP user behind
 // the action when there is one.
 func (a *TaskActor) logActivityBy(actorName string, by *int, action, fromState, toState, detail string) {
-	if err := a.repo.LogActivity(context.Background(), domain.ActivityLog{
+	if err := a.repo.LogActivity(a.dl.ctx(), domain.ActivityLog{
 		TaskID:      a.task.ID,
 		ProjectID:   a.projectID,
 		Actor:       actorName,
@@ -1542,7 +1562,7 @@ func (a *TaskActor) handleScheduledUnblock(ctx actor.Context) {
 		return
 	}
 
-	if err := a.repo.SetTaskStartAt(context.Background(), a.task.ID, nil); err != nil {
+	if err := a.repo.SetTaskStartAt(a.dl.ctx(), a.task.ID, nil); err != nil {
 		a.log.Error("failed to clear start_at", "err", err)
 		return
 	}

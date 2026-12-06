@@ -1562,13 +1562,30 @@ idle (no reply running, no prompt queued here or on a paired device, no `/server
 quitting), the chat starts the manager's next turn itself, marked `↻ … ended while the chat was
 idle: the manager carries on by itself (an automatic turn, not a prompt from you; …)`. The prompt is
 `amp_tui::WAKE_PROMPT`, and the worker summaries are prepended as for any turn, so each end still
-reaches exactly one turn. Ends within `WAKE_SETTLE` (0.5 s) of each other give one turn. The loop
-guard allows at most `WAKE_LIMIT` (5) automatic turns within `WAKE_WINDOW` (10 minutes) with no
-prompt from the person. The next one trips it: a warning, and no more automatic turns until the
-person's next prompt, which carries the waiting ends and resets the guard. Turn it off with
+reaches exactly one turn. Ends within `WAKE_SETTLE` (0.5 s) of each other give one turn. By
+default there is no cap on these automatic turns (#6091). Set `[manager] wake_limit` (below) to
+cap them: at most `wake_limit` automatic turns within `wake_window_minutes` with no prompt from the
+person. The next one trips it: a warning (`⏸ The manager started <n> turns by itself in the last
+<m> minutes with no prompt from you, …`), and no more automatic turns until the person's next
+prompt, which carries the waiting ends and resets the guard. Turn waking off entirely with
 `[manager] wake_on_worker_end = false` (or `AMP_HARNESS_WAKE_ON_WORKER_END=false`). Await dispatch
 has no launched ends, so the setting changes nothing there. Code: `Shell::wake_on_worker_end` in
 `amp-tui/src/shell.rs`.
+
+The manager's wake settings, in `~/.config/amp-harness/config.toml` or the environment (env wins):
+
+```toml
+[manager]
+wake_on_worker_end = true      # AMP_HARNESS_WAKE_ON_WORKER_END: wake the idle manager when a worker ends
+wake_limit = 0                 # AMP_HARNESS_WAKE_LIMIT: automatic turns per window; 0 = no limit (default)
+wake_window_minutes = 10       # AMP_HARNESS_WAKE_WINDOW_MINUTES: the window wake_limit counts in; at least 1
+```
+
+Both numbers are whole numbers: a negative `wake_limit` or a `wake_window_minutes` of 0 is an error,
+and the chat refuses to start with it. `/config` shows both under `[manager]` with the value in use
+and where it came from (`env AMP_HARNESS_…`, `config <file>` or `default`); `wake_limit` 0 reads
+`0 (no limit)`, and an invalid value shows `invalid: <error>` in its row. Code:
+`amp_core::approval_wait::resolve_wake_limit` / `resolve_wake_window_minutes`.
 
 The manager's tool policy adds (all roles for the first two):
 
@@ -1674,6 +1691,25 @@ dispatch = "launch"       # AMP_HARNESS_WORKER_DISPATCH: launch | await (run -p 
 as the way back to foreground dispatch. `run -p` ignores it and always awaits.
 Unknown keys and non-positive `max_parallel` or timeouts are errors. `[workers]` is read when the
 chat starts and only from your user config (a repo's `.amp/harness/config.toml` can't set it).
+Note the units: `timeout_minutes` is minutes in the file, but `AMP_HARNESS_WORKER_TIMEOUT_SECS` is
+seconds (`AMP_HARNESS_WORKER_TIMEOUT_SECS=3600` is the 60-minute default). `/config` shows the
+values in use: `max workers`, `isolation`, and `worker limits` (`60 min · 400 turns`, or `no turn
+limit` when `max_turns = 0`).
+
+**Watching and steering a running worker (#6092, #6111).** Next to `amp_run_ticket`, the manager
+has worker-control tools for the workers this chat started (a ticket another process ran is
+`not_found`); worker roles never get them:
+
+- `amp_steer_worker {task_id, message}`: sends a running worker a message (a correction, a missing
+  detail, an answer) that it reads before its next model call, without stopping or restarting it;
+  `message` is at most 4000 characters, and `status` says `delivered`, `not_ready` (retry
+  shortly), `not_found`, `finished`, … .
+- `amp_worker_output {task_id, tail?}`: read-only, shows a live or finished worker's newest events
+  (tool calls and results, assistant text, run status), one compact line each, oldest first;
+  `tail` defaults to 40 entries and is clamped to at most 200.
+
+To change course completely use `amp_restart_worker`; to end a worker, `amp_stop_worker`. Code:
+`amp-core/src/worker_control.rs`.
 
 ### Where a worker works: `[workers] isolation` (#2364)
 

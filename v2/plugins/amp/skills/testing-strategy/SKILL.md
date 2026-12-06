@@ -1,6 +1,6 @@
 ---
 name: testing-strategy
-description: Use when writing or reviewing tests in Go or React/TypeScript — covers table-driven tests, testify assertions, interface mocking, RTL query priority, MSW v2 handlers, and what not to test.
+description: Use when writing or reviewing tests in Go or React/TypeScript — covers table-driven tests, testify assertions, interface mocking, RTL query priority, MSW v2 handlers, what not to test, and test environments (reuse the shared stack, label with amp.ticket=<id>, prove teardown).
 ---
 
 # Testing Strategy
@@ -101,3 +101,32 @@ server.use(
 | Mocked integrations end-to-end | Not testing real behavior |
 | Framework behavior (React rendering) | Already tested by React itself |
 | Third-party library correctness | Not your code |
+
+## Test Environments
+
+Build tickets don't start docker, compose or kube environments. Running the change in an environment
+belongs to the dedicated **test ticket**, which owns that environment end to end.
+
+- **Reuse the shared local stack.** If the project has one (its docker compose stack or local kube
+  cluster, named in the ticket's `test_env` metadata), test against it. Don't stand up a fresh copy
+  per ticket: copies collide on ports, volumes and cluster names and double the machine load. Test
+  tickets on the same `test_env` are serialized with `depends_on`, so the env is yours while you run.
+- **Label everything you start with `amp.ticket=<your ticket id>`**: containers, volumes, networks,
+  pods, namespaces. Docker: `--label amp.ticket=<id>` (compose: `labels:` on each service, volume and
+  network). Kube: `kubectl label ns <ns> amp.ticket=<id>` and `metadata.labels` on what you apply.
+  The label is what makes cleanup a filter instead of a guess.
+- **Tear down everything you started before you complete**: containers, volumes, networks, pods,
+  namespaces, port-forwards, background processes. Leave the shared stack itself as you found it.
+- **Prove it.** Run these and put the empty output in your completion comment:
+
+```bash
+docker ps -a --filter label=amp.ticket=<id>
+kubectl get all -l amp.ticket=<id> --all-namespaces
+kubectl get ns -l amp.ticket=<id>
+```
+
+  Each must list nothing (`kubectl get all` doesn't cover namespaces, so check them too). Skip the
+  kubectl lines only when the ticket used no cluster, and say so.
+- **Never leave per-ticket clones** (a second compose project, an extra kind cluster, a copied
+  namespace) running or on disk. A test ticket that leaves its env running is not done, even if
+  every test passed.

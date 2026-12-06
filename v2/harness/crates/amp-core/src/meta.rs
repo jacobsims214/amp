@@ -1151,7 +1151,8 @@ enum Command {
     SetProject(Option<i64>),
     /// The session's `.amp.json` changed (#2383): its project and the parent folder note.
     Link(Option<i64>, Option<(i64, String)>),
-    SetTicket(Option<i64>),
+    /// The current ticket changed ([`MetaHandle::set_ticket`] wrote it in the snapshot): fetch it.
+    SetTicket,
     SetWorkers(Vec<i64>),
     Call(Call),
     /// Reconnect through the connector now (`/mcp login amp`, #4250).
@@ -1178,6 +1179,9 @@ struct Inner {
     /// [`Intervals::call_queue_grace`].
     call_queue_grace: Duration,
     meta: watch::Receiver<Arc<AmpMeta>>,
+    /// The snapshot's sender, shared with the poller: [`MetaHandle::set_ticket`] writes the new
+    /// ticket id through it at once, so the next command sees it (AMP #6214).
+    meta_tx: Arc<watch::Sender<Arc<AmpMeta>>>,
     /// `amp_*` tool calls in flight: call id → (name, arguments), from `ToolExecutionStart`.
     started: Mutex<HashMap<String, (String, Value)>>,
     /// [`MetaHandle::stub`] only: the calls it answered.
@@ -1208,6 +1212,13 @@ impl fmt::Debug for MetaHandle {
     }
 }
 
+/// Makes `ticket_id` the snapshot's current ticket, dropping the items fetched for another one.
+fn switch_ticket(m: &mut AmpMeta, ticket_id: Option<i64>) {
+    m.ticket_id = ticket_id;
+    m.ticket = Fetched::default();
+    m.artifacts = Fetched::default();
+}
+
 impl MetaHandle {
     /// The current snapshot.
     pub fn snapshot(&self) -> Arc<AmpMeta> {
@@ -1236,8 +1247,28 @@ impl MetaHandle {
     }
 
     /// Switches the current ticket (`/ticket`, a claim): clears its items and refetches them.
+    ///
+    /// The snapshot names the new ticket before this returns (AMP #6214): a command typed right
+    /// after `/ticket N` (`/open`) sees #N even while the poller is busy with a refresh, which
+    /// holds its commands until the refresh ends. The poller then only fetches the ticket the
+    /// snapshot names, so an older queued switch never undoes a newer one.
     pub fn set_ticket(&self, ticket_id: Option<i64>) {
-        let _ = self.0.commands.send(Command::SetTicket(ticket_id));
+        let stub = self.0.stub_meta.is_some();
+        self.0.meta_tx.send_if_modified(|arc| {
+            if arc.ticket_id == ticket_id {
+                return false;
+            }
+            let m = Arc::make_mut(arc);
+            if stub {
+                // A stub never refetches: it keeps the other items, as [`Self::stub`] says.
+                m.ticket_id = ticket_id;
+            } else {
+                switch_ticket(m, ticket_id);
+            }
+            m.revision += 1;
+            true
+        });
+        let _ = self.0.commands.send(Command::SetTicket);
     }
 
     /// The tickets the chat shows workers for (#2347; at most [`MAX_WORKER_TICKETS`], in order).
@@ -1317,7 +1348,8 @@ impl MetaHandle {
                         m.project_id = id;
                         m.project_marker = marker.clone();
                     }),
-                    Command::SetTicket(id) => bump(&|m| m.ticket_id = id),
+                    // `set_ticket` already wrote the id.
+                    Command::SetTicket => {}
                     Command::SetWorkers(ids) => bump(&|m| m.worker_ids = ids.clone()),
                     Command::Reconnect => {
                         if let Ok(mut log) = recorded.lock() {
@@ -1336,6 +1368,7 @@ impl MetaHandle {
         Self(Arc::new(Inner {
             commands,
             meta: rx,
+            meta_tx: Arc::clone(&stub_meta),
             started: Mutex::new(HashMap::new()),
             call_queue_grace: CALL_QUEUE_GRACE,
             stub_calls: Some(calls),
@@ -1439,7 +1472,8 @@ fn agent_result_text(result: &rpi_agent::AgentToolResult) -> String {
 
 /// The background poller.
 pub struct MetaPoller {
-    tx: watch::Sender<Arc<AmpMeta>>,
+    /// Shared with the handles ([`MetaHandle::set_ticket`] writes the ticket id through it).
+    tx: Arc<watch::Sender<Arc<AmpMeta>>>,
     client: Option<Arc<AmpMcpClient>>,
     connector: Option<Connector>,
     web_url: Option<String>,
@@ -1518,6 +1552,8 @@ impl MetaPoller {
             ..AmpMeta::default()
         };
         let (tx, rx) = watch::channel(Arc::new(meta));
+        let tx = Arc::new(tx);
+        let meta_tx = Arc::clone(&tx);
         let (commands, command_rx) = unbounded_channel();
         let call_queue_grace = options.intervals.call_queue_grace;
         let poller = Self {
@@ -1541,6 +1577,7 @@ impl MetaPoller {
             commands,
             call_queue_grace,
             meta: rx,
+            meta_tx,
             started: Mutex::new(HashMap::new()),
             stub_calls: None,
             stub_meta: None,
@@ -1655,16 +1692,22 @@ impl MetaPoller {
                 });
                 Topics::PROJECT | Topics::BOARD | Topics::PLAN | Topics::TREE
             }
-            Command::SetTicket(id) => {
-                if self.meta().ticket_id == id {
-                    return Topics::TICKET;
+            // `MetaHandle::set_ticket` already put the id in the snapshot (AMP #6214), and the
+            // snapshot is the truth: a switch that a newer one overtook in the queue just
+            // refetches the current ticket. Its items were cleared with the switch; ones left
+            // from another ticket (a stub snapshot) are cleared here.
+            Command::SetTicket => {
+                let m = self.meta();
+                let id = m.ticket_id;
+                let stale = |of: Option<i64>| of.is_some() && of != id;
+                if stale(m.ticket.get().map(|t| t.id)) {
+                    self.update(|m| switch_ticket(m, id));
                 }
-                self.update(|m| {
-                    m.ticket_id = id;
-                    m.ticket = Fetched::default();
-                    m.artifacts = Fetched::default();
-                });
-                Topics::TICKET | Topics::ARTIFACTS
+                if id.is_some() {
+                    Topics::TICKET | Topics::ARTIFACTS
+                } else {
+                    Topics::NONE
+                }
             }
             Command::SetWorkers(ids) => {
                 let meta = self.meta();

@@ -344,8 +344,14 @@ func mergeWhere(run domain.Run) string {
 // completedAt, nil: now), leaves t's work waiting on a merge that holds its
 // dependents: the run opens a PR or pushed a branch, t is agent work not
 // already merged, and its project requires merges and did when t completed.
-func (s *Service) mergeGateFor(ctx context.Context, t *domain.Task, run *domain.Run, completedAt *time.Time) bool {
-	if run == nil || !run.OpensMerge() || t.IsHuman() || run.AgentID == domain.HumanAgentID || t.MergeState == domain.MergeMerged {
+// An agent's claim to have merged into the default branch (agentMergeOnDefault,
+// reported by p) opens a merge like a PR does: a person merges or confirms
+// it (AMP #6195).
+func (s *Service) mergeGateFor(ctx context.Context, p authz.Principal, t *domain.Task, run *domain.Run, completedAt *time.Time) bool {
+	if run == nil || t.IsHuman() || run.AgentID == domain.HumanAgentID || t.MergeState == domain.MergeMerged {
+		return false
+	}
+	if !run.OpensMerge() && !s.agentMergeOnDefault(ctx, p, t, *run) {
 		return false
 	}
 	proj, err := s.Repo.GetProject(ctx, t.ProjectID)
@@ -367,11 +373,112 @@ func (s *Service) mergeGateFor(ctx context.Context, t *domain.Task, run *domain.
 // integrationBranch is ticket t's effective integration_branch metadata
 // (project → epic → story → ticket), or "" (AMP #2596).
 func (s *Service) integrationBranch(ctx context.Context, t *domain.Task) string {
+	return s.effectiveMetadata(ctx, t).IntegrationBranch()
+}
+
+// effectiveMetadata is ticket t's metadata over what it inherits (project →
+// epic → story → ticket).
+func (s *Service) effectiveMetadata(ctx context.Context, t *domain.Task) domain.Metadata {
 	inherited, err := s.Repo.InheritedMetadata(ctx, "task", t.ID)
 	if err != nil {
 		inherited = domain.Metadata{}
 	}
-	return inherited.Merge(t.Metadata).IntegrationBranch()
+	return inherited.Merge(t.Metadata)
+}
+
+// ---- An agent's merge into the default branch (AMP #6195) ----
+//
+// Agents may merge their own work only into non-default branches (an
+// integration branch); the default branch's merge is a person's. So an
+// agent's run that reports merged=true with base_branch the repository's
+// default branch is not recorded as a merge: the run is kept with
+// merged=false and the ticket waits, Merge needed, for a person to merge or
+// confirm it (Mark merged, the GitHub webhook, or amp_report_merged).
+//
+// The rule, exactly: a run reported through RecordRun (amp_report_run, or
+// the run amp_complete_task records) or a completion, whose merged is true,
+// whose base_branch is the ticket's default branch (metaDefaultBranch when
+// its effective metadata sets one, else "main" or "master"), by a caller
+// that is not a person in the web UI (p.InUI false), on an agent ticket and
+// not a person's own run (agent_id "human"). Untouched: a person's Mark
+// merged, the webhook and amp_report_merged (MarkMergedFrom / MarkTaskMerged
+// → recordMergeReport, which never pass through RecordRun and carry no
+// base_branch), any run with another base_branch, and one that names none.
+
+// metaDefaultBranch is the metadata key naming a repository's default
+// branch, when it is not main or master.
+const metaDefaultBranch = "default_branch"
+
+// defaultBranches is what counts as the default branch under effective
+// metadata md: its default_branch when set, else main and master.
+func defaultBranches(md domain.Metadata) []string {
+	if s, _ := md[metaDefaultBranch].(string); strings.TrimSpace(s) != "" {
+		return []string{strings.TrimSpace(s)}
+	}
+	return []string{"main", "master"}
+}
+
+// isDefaultBranch reports whether branch is the default branch under md.
+func isDefaultBranch(branch string, md domain.Metadata) bool {
+	branch = strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
+	if branch == "" {
+		return false
+	}
+	for _, d := range defaultBranches(md) {
+		if branch == d {
+			return true
+		}
+	}
+	return false
+}
+
+// agentMergeOnDefaultClaim is the pure rule above: run, reported by p on a
+// ticket with effective metadata md, is an agent's claim that its work is
+// merged into the default branch.
+func agentMergeOnDefaultClaim(p authz.Principal, run domain.Run, md domain.Metadata) bool {
+	if run.Merged == nil || !*run.Merged || p.InUI() || run.AgentID == domain.HumanAgentID {
+		return false
+	}
+	return isDefaultBranch(run.BaseBranch, md)
+}
+
+// agentMergeOnDefault is agentMergeOnDefaultClaim for ticket t (an agent
+// ticket), reading its effective metadata only when the run could qualify.
+func (s *Service) agentMergeOnDefault(ctx context.Context, p authz.Principal, t *domain.Task, run domain.Run) bool {
+	if t.IsHuman() || run.Merged == nil || !*run.Merged || strings.TrimSpace(run.BaseBranch) == "" || p.InUI() {
+		return false
+	}
+	return agentMergeOnDefaultClaim(p, run, s.effectiveMetadata(ctx, t))
+}
+
+// holdAgentDefaultMerge records claimed, an agent's claim to have merged t's
+// work into the default branch (agentMergeOnDefault), without recording a
+// merge: the run is stored with merged=false and a note, so nothing reads it
+// as merged (UnmergedWork, FirstMergedRun), and t, if done and not already
+// waiting, waits on the merge (afterRun → mergeGateFor). Only someone who
+// can work t reports it: it is a run on the ticket, not a merge report.
+func (s *Service) holdAgentDefaultMerge(ctx context.Context, p authz.Principal, t *domain.Task, claimed domain.Run) (domain.Run, error) {
+	if _, _, err := s.LoadTask(ctx, p, t.ID, authz.TaskWork); err != nil {
+		return domain.Run{}, err
+	}
+	run := claimed
+	no := false
+	run.Merged = &no
+	note := "agent reported merged into " + strings.TrimSpace(claimed.BaseBranch) +
+		" (the default branch): not recorded as merged; a person merges or confirms it"
+	if strings.TrimSpace(run.Note) != "" {
+		note = strings.TrimSpace(run.Note) + "; " + note
+	}
+	run.Note = note
+	saved, err := s.recordRun(ctx, p, t, run)
+	if err != nil {
+		return saved, err
+	}
+	// afterRun sees the claim (merged=true onto the default base): its merge
+	// case skips it, and mergeGateFor opens the gate for it.
+	claimed.AgentID, claimed.CreatedAt = saved.AgentID, saved.CreatedAt
+	s.afterRun(ctx, p, t, claimed)
+	return saved, nil
 }
 
 // ReconcileMergeMetadata follows a metadata change on an item in projectID
@@ -440,7 +547,7 @@ func (s *Service) completeTask(ctx context.Context, p authz.Principal, taskID in
 		s.auditTaskDenied(ctx, p, "task.complete", t, err, nil)
 		return nil, Closeout{}, err
 	}
-	gate := t.State != domain.TaskStateCompleted && s.mergeGateFor(ctx, t, run, nil)
+	gate := t.State != domain.TaskStateCompleted && s.mergeGateFor(ctx, p, t, run, nil)
 	where := ""
 	if gate {
 		where = mergeWhere(*run)
@@ -534,7 +641,9 @@ func (s *Service) setMergeState(ctx context.Context, p authz.Principal, t *domai
 // gates again, and a correction after that releases again.
 func (s *Service) afterRun(ctx context.Context, p authz.Principal, t *domain.Task, run domain.Run) {
 	switch {
-	case run.Merged != nil && *run.Merged:
+	case run.Merged != nil && *run.Merged && !s.agentMergeOnDefault(ctx, p, t, run):
+		// An agent's merged=true onto the default branch is not a merge
+		// (AMP #6195): it falls through to the gate below, Merge needed.
 		if t.MergeState == domain.MergeMerged {
 			return
 		}
@@ -546,7 +655,7 @@ func (s *Service) afterRun(ctx context.Context, p authz.Principal, t *domain.Tas
 	case t.State == domain.TaskStateCompleted && t.MergeState == domain.MergeMerged:
 		// First report wins: a later run never undoes a recorded merge.
 	case t.State == domain.TaskStateCompleted && t.MergeState == domain.MergeNone && !t.MergeRequired &&
-		s.mergeGateFor(ctx, t, &run, t.CompletedAt):
+		s.mergeGateFor(ctx, p, t, &run, t.CompletedAt):
 		yes := true
 		if _, err := s.setMergeState(ctx, p, t, actor.MsgSetMergeState{State: domain.MergeNeeded, Required: &yes, Where: mergeWhere(run),
 			From:   []string{domain.MergeNone},

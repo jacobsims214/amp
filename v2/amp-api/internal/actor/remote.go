@@ -101,6 +101,9 @@ func (a *router) Receive(ctx actor.Context) {
 func (r *Registry) routerPID(projectID int) (*actor.PID, error) {
 	r.mu.RLock()
 	pid, ok := r.routers[projectID]
+	if ok {
+		r.stampRLocked(projectID)
+	}
 	r.mu.RUnlock()
 	if ok {
 		return pid, nil
@@ -108,14 +111,18 @@ func (r *Registry) routerPID(projectID int) (*actor.PID, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if pid, ok := r.routers[projectID]; ok {
+		r.stampLocked(projectID)
 		return pid, nil
 	}
-	props := actor.PropsFromProducer(func() actor.Actor { return &router{reg: r, projectID: projectID} })
-	pid, err := r.system.Root.SpawnNamed(props, fmt.Sprintf("route-%d", projectID))
+	props := actorProps(func() actor.Actor { return &router{reg: r, projectID: projectID} })
+	// A fresh name each time: a passivated router may still be stopping.
+	r.spawns++
+	pid, err := r.system.Root.SpawnNamed(props, fmt.Sprintf("route-%d-%d", projectID, r.spawns))
 	if err != nil {
 		return nil, fmt.Errorf("spawn router for project %d: %w", projectID, err)
 	}
 	r.routers[projectID] = pid
+	r.stampLocked(projectID)
 	return pid, nil
 }
 
@@ -123,6 +130,9 @@ func (r *Registry) routerPID(projectID int) (*actor.PID, error) {
 func (r *Registry) ownedPID(projectID int) (*actor.PID, bool) {
 	r.mu.RLock()
 	pid, ok := r.actors[projectID]
+	if ok {
+		r.stampRLocked(projectID) // forwarded calls keep an owned project active
+	}
 	r.mu.RUnlock()
 	if !ok || !r.place.Alive() {
 		return nil, false

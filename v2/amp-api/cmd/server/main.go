@@ -213,6 +213,10 @@ func main() {
 		slog.Warn("CLUSTER_MODE=off: this replica runs every project; never run more than one like this")
 	}
 
+	// Stop the actors of projects nobody has used for a while; they start
+	// again on their next request (AMP #6149).
+	go registry.RunPassivation(clusterCtx, actor.PassivateAfter)
+
 	// Scheduled tickets unblock from their project's actor, so start the
 	// actors of projects with a ticket coming due (after a restart, or when
 	// a project's replica went away).
@@ -477,6 +481,14 @@ func main() {
 			fmt.Fprint(w, `{"status":"ok"}`)
 		}
 	})
+	// Deep liveness (#6150): 503 when a loaded project actor has been on
+	// one message longer than actor.WedgeAfter (#6177); slow pings are only
+	// reported. Database pool exhaustion is reported in the body but never
+	// fails it (#6174). Only looks at actors already running here; never
+	// spawns or wakes one.
+	mux.Handle(deepHealthPath, newDeepHealth(registry.PingLoaded, registry.BusyLoaded, func() poolSnapshot {
+		return snapshotPool(repo.PoolStat())
+	}))
 
 	corsMiddleware := cors.New(cors.Options{
 		AllowedOrigins: []string{"*"},
@@ -560,7 +572,7 @@ func envOrDefault(key, def string) string {
 func authExceptHealth(v *auth.Verifier, next http.Handler) http.Handler {
 	authed := v.Middleware(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" || r.URL.Path == "/ready" || strings.HasPrefix(r.URL.Path, api.GitHubHookPrefix) ||
+		if r.URL.Path == "/health" || r.URL.Path == "/ready" || r.URL.Path == deepHealthPath || strings.HasPrefix(r.URL.Path, api.GitHubHookPrefix) ||
 			strings.HasPrefix(r.URL.Path, api.ReceiptUploadPrefix) || strings.HasPrefix(r.URL.Path, api.ArtifactUploadPrefix) {
 			next.ServeHTTP(w, r)
 			return

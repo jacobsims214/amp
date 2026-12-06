@@ -1,7 +1,6 @@
 package actor
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 	"time"
@@ -21,6 +20,8 @@ import (
 //   - Fans MsgDepCompleted to all child TaskActors (for cross-task unblocking)
 //   - Notifies parent EpicActor when story transitions state
 type StoryActor struct {
+	dl         repoDeadlines // deadline-bound contexts for this message's repo calls
+	childWait  time.Duration // wait on a task actor's reply; 0 means TaskReplyTimeout (tests shorten it)
 	story      domain.Story
 	tasks      map[int]*actor.PID // task_id → TaskActor PID
 	taskStates map[int]domain.TaskState
@@ -51,6 +52,7 @@ func NewStoryActor(
 }
 
 func (a *StoryActor) Receive(ctx actor.Context) {
+	defer a.dl.release()
 	switch msg := ctx.Message().(type) {
 
 	case *actor.Started:
@@ -69,11 +71,18 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		// Forward the message to the TaskActor and relay its reply.
 		replyCh := make(chan ReplyGetTask, 1)
 		ctx.Send(pid, &MsgGetTask{TaskID: msg.TaskID, ReplyCh: replyCh})
-		reply := <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgGetTask")
+		if err != nil {
+			reply = ReplyGetTask{Err: err}
+		}
 		msg.ReplyCh <- reply
 
 	case *MsgListStoryTasks:
-		tasks := a.collectAllTasks(ctx)
+		tasks, err := a.collectAllTasks(ctx)
+		if err != nil {
+			msg.ReplyCh <- ReplyListTasks{Err: err}
+			return
+		}
 		msg.ReplyCh <- ReplyListTasks{Tasks: tasks}
 
 	case *MsgDispatchTask:
@@ -86,7 +95,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgDispatchTask")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgAssignTask:
 		pid, ok := a.tasks[msg.TaskID]
@@ -117,7 +130,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgClaimStart")
+		if err != nil {
+			reply = ReplyStart{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgReturnTask:
 		pid, ok := a.tasks[msg.TaskID]
@@ -129,7 +146,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgReturnTask")
+		if err != nil {
+			reply = ReplyGetTask{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgBlockTask:
 		pid, ok := a.tasks[msg.TaskID]
@@ -141,7 +162,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgBlockTask")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgSetTaskDeps:
 		pid, ok := a.tasks[msg.TaskID]
@@ -153,7 +178,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgSetTaskDeps")
+		if err != nil {
+			reply = ReplyGetTask{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgReconcileDeps:
 		pid, ok := a.tasks[msg.TaskID]
@@ -163,7 +192,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplySimple, 1)
 		ctx.Send(pid, &MsgReconcileDeps{TaskID: msg.TaskID, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgReconcileDeps")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgAdoptTask:
 		t, err := a.adoptTask(ctx, msg.TaskID)
@@ -178,7 +211,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		replyCh := make(chan ReplySimple, 1)
 		ctx.Send(pid, &MsgUpdateTask{Req: msg.Req, KeepHuman: msg.KeepHuman, By: msg.By, ByName: msg.ByName,
 			DecideBySuggestOnly: msg.DecideBySuggestOnly, DecideByPerson: msg.DecideByPerson, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.Req.TaskID, "MsgUpdateTask")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgSetTaskState:
 		pid, ok := a.tasks[msg.TaskID]
@@ -190,7 +227,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		fwd := *msg
 		fwd.ReplyCh = replyCh
 		ctx.Send(pid, &fwd)
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgSetTaskState")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgSetTaskStartAt:
 		pid, ok := a.tasks[msg.TaskID]
@@ -232,7 +273,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplyAddComment, 1)
 		ctx.Send(pid, &MsgAddComment{Req: msg.Req, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.Req.TaskID, "MsgAddComment")
+		if err != nil {
+			reply = ReplyAddComment{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgGetComments:
 		pid, ok := a.tasks[msg.TaskID]
@@ -242,7 +287,11 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplyGetComments, 1)
 		ctx.Send(pid, &MsgGetComments{TaskID: msg.TaskID, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitTask(a, replyCh, msg.TaskID, "MsgGetComments")
+		if err != nil {
+			reply = ReplyGetComments{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgDeleteTask:
 		pid, ok := a.tasks[msg.TaskID]
@@ -253,7 +302,12 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 		// Ask TaskActor to stop itself (it will deregister from ProjectActor).
 		replyCh := make(chan ReplySimple, 1)
 		ctx.Send(pid, &MsgDeleteTask{TaskID: msg.TaskID, Detach: msg.Detach, ReplyCh: replyCh})
-		<-replyCh
+		// A stalled task stays indexed and the timeout is reported, so a
+		// move (detach) stops before touching the DB and a delete can retry.
+		if _, err := awaitTask(a, replyCh, msg.TaskID, "MsgDeleteTask"); err != nil {
+			msg.ReplyCh <- ReplySimple{Err: err}
+			return
+		}
 		delete(a.tasks, msg.TaskID)
 		delete(a.taskStates, msg.TaskID)
 		a.rollupState(ctx)
@@ -276,12 +330,12 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 			msg.ReplyCh <- ReplySimple{Err: err}
 			return
 		}
-		if err := a.repo.UpdateStory(context.Background(), msg.Req); err != nil {
+		if err := a.repo.UpdateStory(a.dl.ctx(), msg.Req); err != nil {
 			msg.ReplyCh <- ReplySimple{Err: fmt.Errorf("update story: %w", err)}
 			return
 		}
 		if msg.Req.Metadata != nil {
-			meta, err := a.repo.MergeMetadata(context.Background(), "story", msg.Req.StoryID, msg.Req.Metadata)
+			meta, err := a.repo.MergeMetadata(a.dl.ctx(), "story", msg.Req.StoryID, msg.Req.Metadata)
 			if err != nil {
 				msg.ReplyCh <- ReplySimple{Err: err}
 				return
@@ -328,7 +382,7 @@ func (a *StoryActor) Receive(ctx actor.Context) {
 // ---- Helpers ----
 
 func (a *StoryActor) loadAndSpawnTasks(ctx actor.Context) {
-	tasks, err := a.repo.ListTasksByStory(context.Background(), a.story.ID)
+	tasks, err := a.repo.ListTasksByStory(a.dl.ctx(), a.story.ID)
 	if err != nil {
 		a.log.Error("failed to load tasks", "err", err)
 		return
@@ -340,7 +394,7 @@ func (a *StoryActor) loadAndSpawnTasks(ctx actor.Context) {
 	for _, t := range tasks {
 		allDeps = append(allDeps, t.DependencyIDs...)
 	}
-	completedSet, waitSet, err := a.repo.DepStates(context.Background(), allDeps)
+	completedSet, waitSet, err := a.repo.DepStates(a.dl.ctx(), allDeps)
 	if err != nil {
 		a.log.Error("failed to load dependency states", "err", err)
 		completedSet, waitSet = map[int]bool{}, map[int]string{}
@@ -352,7 +406,7 @@ func (a *StoryActor) loadAndSpawnTasks(ctx actor.Context) {
 		for _, t := range tasks {
 			ids = append(ids, t.ID)
 		}
-		if noWait, err = a.repo.NoMergeWait(context.Background(), ids); err != nil {
+		if noWait, err = a.repo.NoMergeWait(a.dl.ctx(), ids); err != nil {
 			a.log.Error("failed to load waits_for_merge", "err", err)
 		}
 	}
@@ -381,14 +435,14 @@ func (a *StoryActor) loadAndSpawnTasks(ctx actor.Context) {
 // adoptTask starts managing a task just moved into this story: load it,
 // work out which of its dependencies are done, and spawn its actor.
 func (a *StoryActor) adoptTask(ctx actor.Context, taskID int) (*domain.Task, error) {
-	t, err := a.repo.GetTask(context.Background(), taskID)
+	t, err := a.repo.GetTask(a.dl.ctx(), taskID)
 	if err != nil {
 		return nil, fmt.Errorf("load moved task %d: %w", taskID, err)
 	}
-	if t.DependencyIDs, err = a.repo.TaskDependencies(context.Background(), taskID); err != nil {
+	if t.DependencyIDs, err = a.repo.TaskDependencies(a.dl.ctx(), taskID); err != nil {
 		return nil, err
 	}
-	done, waits, err := a.repo.DepStatesFor(context.Background(), t.ID, t.DependencyIDs)
+	done, waits, err := a.repo.DepStatesFor(a.dl.ctx(), t.ID, t.DependencyIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -404,7 +458,7 @@ func (a *StoryActor) adoptTask(ctx actor.Context, taskID int) (*domain.Task, err
 }
 
 func (a *StoryActor) spawnTaskActor(ctx actor.Context, t domain.Task, completedDeps map[int]bool, mergeWaits map[int]string) *actor.PID {
-	props := actor.PropsFromProducer(func() actor.Actor {
+	props := actorProps(func() actor.Actor {
 		ta := NewTaskActorFromTask(t, completedDeps, ctx.Self(), a.projectPID, a.repo, a.hub).(*TaskActor)
 		ta.mergeWaits = mergeWaits
 		return ta
@@ -421,14 +475,14 @@ func (a *StoryActor) spawnTaskActor(ctx actor.Context, t domain.Task, completedD
 
 func (a *StoryActor) handleCreateTask(ctx actor.Context, req domain.CreateTaskRequest) (*domain.Task, error) {
 	// Persist first.
-	task, err := a.repo.CreateTask(context.Background(), req)
+	task, err := a.repo.CreateTask(a.dl.ctx(), req)
 	if err != nil {
 		return nil, fmt.Errorf("db create task: %w", err)
 	}
 
 	// Derive initial state from deps — which are already completed, wherever
 	// they are in the project.
-	completedDeps, mergeWaits, err := a.repo.DepStatesFor(context.Background(), task.ID, req.DependencyIDs)
+	completedDeps, mergeWaits, err := a.repo.DepStatesFor(a.dl.ctx(), task.ID, req.DependencyIDs)
 	if err != nil {
 		return nil, fmt.Errorf("db dependency states: %w", err)
 	}
@@ -441,7 +495,7 @@ func (a *StoryActor) handleCreateTask(ctx actor.Context, req domain.CreateTaskRe
 	}
 	if hasIncomplete {
 		task.State = domain.TaskStateBlocked
-		if err := a.repo.SetTaskState(context.Background(), task.ID, domain.TaskStateBlocked, ""); err != nil {
+		if err := a.repo.SetTaskState(a.dl.ctx(), task.ID, domain.TaskStateBlocked, ""); err != nil {
 			return nil, fmt.Errorf("db block new task: %w", err)
 		}
 	}
@@ -468,7 +522,7 @@ func (a *StoryActor) handleCreateTask(ctx actor.Context, req domain.CreateTaskRe
 		Payload:   t,
 		At:        time.Now(),
 	})
-	_ = a.repo.LogActivity(context.Background(), domain.ActivityLog{
+	_ = a.repo.LogActivity(a.dl.ctx(), domain.ActivityLog{
 		TaskID:      task.ID,
 		ProjectID:   a.story.ProjectID,
 		Actor:       "system",
@@ -481,17 +535,35 @@ func (a *StoryActor) handleCreateTask(ctx actor.Context, req domain.CreateTaskRe
 	return &t, nil
 }
 
-func (a *StoryActor) collectAllTasks(ctx actor.Context) []domain.Task {
+// collectAllTasks gathers every task's current state. A stalled task makes
+// it fail rather than return a silently incomplete list.
+func (a *StoryActor) collectAllTasks(ctx actor.Context) ([]domain.Task, error) {
 	var out []domain.Task
 	for taskID, pid := range a.tasks {
 		replyCh := make(chan ReplyGetTask, 1)
 		ctx.Send(pid, &MsgGetTask{TaskID: taskID, ReplyCh: replyCh})
-		reply := <-replyCh
+		reply, err := awaitTask(a, replyCh, taskID, "MsgGetTask")
+		if err != nil {
+			return nil, fmt.Errorf("list story %d tasks: %w", a.story.ID, err)
+		}
 		if reply.Err == nil && reply.Task != nil {
 			out = append(out, *reply.Task)
 		}
 	}
-	return out
+	return out, nil
+}
+
+// awaitTask waits (bounded by TaskReplyTimeout) for a TaskActor's reply to
+// msgName. On timeout it logs which task and message stalled and returns an
+// error naming them that still matches errors.Is(err, ErrNoReply).
+func awaitTask[T any](a *StoryActor, ch <-chan T, taskID int, msgName string) (T, error) {
+	wait := childWait(a.childWait, TaskReplyTimeout)
+	r, err := AwaitWithin(ch, wait)
+	if err != nil {
+		a.log.Error("task actor did not reply in time", "task_id", taskID, "msg", msgName, "timeout", wait)
+		return r, fmt.Errorf("task %d did not answer %s: %w", taskID, msgName, err)
+	}
+	return r, nil
 }
 
 // rollupState checks task states and drives the story state machine.
@@ -525,7 +597,7 @@ func (a *StoryActor) rollupState(ctx actor.Context) {
 	}
 
 	a.story.State = newState
-	if err := a.repo.SetStoryState(context.Background(), a.story.ID, newState); err != nil {
+	if err := a.repo.SetStoryState(a.dl.ctx(), a.story.ID, newState); err != nil {
 		a.log.Error("failed to persist story state", "state", newState, "err", err)
 		return
 	}

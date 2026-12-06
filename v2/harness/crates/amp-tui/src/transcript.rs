@@ -30,7 +30,7 @@ use std::{
     any::Any,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1383,10 +1383,18 @@ pub struct ToolBlock {
     /// A row under the line drawn fresh on every frame (#2347: what a dispatched worker is for
     /// and how it is doing).
     live_row: Mutex<Option<LiveRow>>,
+    /// Whether the live row can still change ([`ToolBlock::set_live_row_settling`]); `None`:
+    /// it can, on any frame.
+    live_settle: Mutex<Option<LiveSettle>>,
 }
 
 /// [`ToolBlock::set_live_row`]'s source: the row's text at a width, or `None` for no row.
 pub type LiveRow = Arc<dyn Fn(usize) -> Option<String> + Send + Sync>;
+
+/// Whether a [`LiveRow`] can still change on its own (AMP #6182): `Some(stamp)` once it can't
+/// (a dispatched worker finished), with a stamp that changes whenever its text does; `None`
+/// while it can, on any frame (a worker still running).
+pub type LiveSettle = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 impl ToolBlock {
     /// `title` is shown bold; `args` is the call's most telling argument (one line).
@@ -1414,12 +1422,50 @@ impl ToolBlock {
             display,
             cache: Mutex::new(None),
             live_row: Mutex::new(None),
+            live_settle: Mutex::new(None),
         }
     }
 
     /// A row under the call's line, drawn fresh every frame behind a `│` gutter (#2347).
     pub fn set_live_row(&self, row: LiveRow) {
         *self.live_row.lock().unwrap_or_else(|e| e.into_inner()) = Some(row);
+        *self.live_settle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A live row that stops changing once `settle` says so (AMP #6182): a dispatch's worker
+    /// row, drawn fresh every frame while the worker runs and kept in the transcript's render
+    /// cache once it finished.
+    pub fn set_live_row_settling(&self, row: LiveRow, settle: LiveSettle) {
+        *self.live_row.lock().unwrap_or_else(|e| e.into_inner()) = Some(row);
+        *self.live_settle.lock().unwrap_or_else(|e| e.into_inner()) = Some(settle);
+    }
+
+    /// `Some(stamp)` when its rows change only when the view changes it or the stamp changes
+    /// ([`Transcript`]'s cache, AMP #6089, #6182): done (completed or failed), and either no
+    /// live row or one whose source says it settled. `None` while running or its row is live.
+    fn settled_stamp(&self) -> Option<u64> {
+        let done = self
+            .inner
+            .lock()
+            .map(|i| matches!(i.state, ToolState::Completed | ToolState::Failed))
+            .unwrap_or(false);
+        if !done {
+            return None;
+        }
+        if self
+            .live_row
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            return Some(0);
+        }
+        let settle = self
+            .live_settle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        settle()
     }
 
     /// The live row at `width` (with its gutter), if there is one now.
@@ -1879,6 +1925,228 @@ impl Component for ToolGroup {
     }
 }
 
+/// Whether `entry` draws the same rows until something changes it through the view (AMP #6089,
+/// #6182): `Some(stamp)` for a settled entry, `None` for a live one.
+///
+/// Settled: a plain block, a finished message, a tool group whose calls are all done and whose
+/// live rows (a dispatch's worker row) have all settled, a worker notice whose worker finished,
+/// and the static notices whose rows are fixed once made (ticket marker, approval notice,
+/// `/help`, pairing link and QR code). The stamp is part of the cache's shape: an entry whose
+/// own source changes it (the roster updating a finished worker) rebuilds the cache with no
+/// bump. Live entries, such as a reply still streaming, a running call's clock, a running
+/// worker's row, or a type this doesn't know, are drawn fresh on every frame.
+///
+/// A new transcript entry type is live until it is listed here; list it only if its rows
+/// depend on nothing but its own fields, the theme and the density, or report a stamp.
+fn settled_stamp(entry: &dyn Component) -> Option<u64> {
+    let any = entry.as_any();
+    if any.is::<WrapText>()
+        || any.is::<UserBlock>()
+        || any.is::<crate::amp_render::TicketMarker>()
+        || any.is::<crate::amp_render::ApprovalNotice>()
+        || any.is::<crate::slash::HelpBlock>()
+        || any.is::<crate::remote_ui::LinkBlock>()
+        || any.is::<crate::remote_ui::QrBlock>()
+    {
+        return Some(0);
+    }
+    if let Some(message) = any.downcast_ref::<AssistantBlock>() {
+        return message.finished.load(Ordering::Relaxed).then_some(0);
+    }
+    if let Some(group) = any.downcast_ref::<ToolGroup>() {
+        let calls = group.calls.lock().unwrap_or_else(|e| e.into_inner());
+        // Every call's stamp, folded: a change to any of them (or a new call) changes it.
+        let mut stamp = calls.len() as u64;
+        for call in calls.iter() {
+            stamp = stamp
+                .wrapping_mul(0x100_0000_01b3)
+                .wrapping_add(call.settled_stamp()?);
+        }
+        return Some(stamp);
+    }
+    if let Some(notice) = any.downcast_ref::<crate::roster::WorkerNotice>() {
+        return notice.settled_stamp();
+    }
+    None
+}
+
+/// A run of the transcript's joined render: settled entries' rows, shared, or one live entry
+/// drawn per frame.
+#[derive(Clone)]
+enum Run {
+    Settled(Arc<[String]>),
+    Live(Arc<dyn Component>),
+}
+
+/// What [`Transcript`]'s cached render was made for, and the runs it made.
+struct Joined {
+    width: usize,
+    theme: u64,
+    density: crate::density::Density,
+    revision: u64,
+    /// Each entry's address and its settled stamp (`None`: live), in order.
+    shape: Vec<(usize, Option<u64>)>,
+    runs: Vec<Run>,
+}
+
+/// The transcript (AMP #6089): its entries, stacked like a [`Container`], with their joined
+/// render cached per (width, theme revision, density, transcript revision). A repaint with
+/// nothing changed copies the shared rows of each run of settled entries once instead of asking
+/// every entry for its rows; live entries (see [`settled_stamp`]) are drawn fresh every time, so a
+/// streaming reply or a running call's clock never freezes.
+///
+/// The revision goes up on every change made through it ([`Self::add_child`], [`Self::clear`],
+/// [`Component::invalidate`]) and on [`Self::bump`], which the view calls for a change it makes
+/// inside an entry that may be settled (a tool result, a thinking hint, a toggled section).
+#[derive(Default)]
+pub struct Transcript {
+    entries: Container,
+    revision: AtomicU64,
+    cache: Mutex<Option<Joined>>,
+    /// How many times the runs were rebuilt (tests).
+    builds: AtomicU64,
+    /// How many live entries the last render drew fresh (tests, AMP #6182).
+    live: AtomicU64,
+}
+
+impl Transcript {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Something in the transcript changed: the next render rebuilds its runs.
+    pub fn bump(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The transcript revision (goes up on every change).
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// How many times the joined runs were rebuilt: a repaint with nothing changed adds none
+    /// (instrumentation for the long-transcript regression test, AMP #6124).
+    pub fn builds(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
+    }
+
+    /// How many entries the last render drew fresh instead of from the cache: the live ones
+    /// (instrumentation for the long-transcript regression test, AMP #6182).
+    pub fn live_rendered(&self) -> u64 {
+        self.live.load(Ordering::Relaxed)
+    }
+
+    pub fn add_child(&self, entry: Arc<dyn Component>) {
+        self.entries.add_child(entry);
+        self.bump();
+    }
+
+    pub fn clear(&self) {
+        self.entries.clear();
+        self.bump();
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = None;
+        }
+    }
+
+    pub fn child_count(&self) -> usize {
+        self.entries.child_count()
+    }
+
+    pub fn get_children(&self) -> Vec<Arc<dyn Component>> {
+        self.entries.get_children()
+    }
+
+    /// The runs for `width`: the cached ones when nothing changed, else rebuilt and cached.
+    fn runs(&self, width: usize) -> Vec<Run> {
+        let entries = self.entries.get_children();
+        let shape: Vec<(usize, Option<u64>)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    Arc::as_ptr(e) as *const () as usize,
+                    settled_stamp(e.as_ref()),
+                )
+            })
+            .collect();
+        let theme = theme_revision();
+        let density = crate::density::get();
+        let revision = self.revision();
+        if let Ok(cache) = self.cache.lock()
+            && let Some(j) = cache.as_ref()
+            && j.width == width
+            && j.theme == theme
+            && j.density == density
+            && j.revision == revision
+            && j.shape == shape
+        {
+            return j.runs.clone();
+        }
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        let mut runs = Vec::new();
+        let mut settled: Vec<String> = Vec::new();
+        for (entry, &(_, stamp)) in entries.iter().zip(&shape) {
+            if stamp.is_some() {
+                settled.extend(entry.render(width));
+                continue;
+            }
+            if !settled.is_empty() {
+                runs.push(Run::Settled(std::mem::take(&mut settled).into()));
+            }
+            runs.push(Run::Live(Arc::clone(entry)));
+        }
+        if !settled.is_empty() {
+            runs.push(Run::Settled(settled.into()));
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = Some(Joined {
+                width,
+                theme,
+                density,
+                revision,
+                shape,
+                runs: runs.clone(),
+            });
+        }
+        runs
+    }
+}
+
+impl Component for Transcript {
+    fn render(&self, width: usize) -> Vec<String> {
+        let runs = self.runs(width);
+        let mut rows = Vec::with_capacity(
+            runs.iter()
+                .map(|r| match r {
+                    Run::Settled(rows) => rows.len(),
+                    Run::Live(_) => 0,
+                })
+                .sum(),
+        );
+        let mut live = 0;
+        for run in runs {
+            match run {
+                Run::Settled(settled) => rows.extend_from_slice(&settled),
+                Run::Live(entry) => {
+                    live += 1;
+                    rows.extend(entry.render(width));
+                }
+            }
+        }
+        self.live.store(live, Ordering::Relaxed);
+        rows
+    }
+
+    fn invalidate(&self) {
+        self.entries.invalidate();
+        self.bump();
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1964,6 +2232,294 @@ mod tests {
                 Segment::Block("~~~\ncode\n```\nmore".into()),
             ]
         );
+    }
+
+    /// A transcript with a banner, a bubble, a finished reply and a finished call.
+    fn settled_transcript() -> Transcript {
+        let t = Transcript::new();
+        t.add_child(Arc::new(WrapText::new("banner", 1, 1)));
+        t.add_child(Arc::new(UserBlock::new("hello")));
+        let reply = AssistantBlock::new();
+        reply.update_blocks(&[Block::Text("an answer".into())]);
+        reply.finish();
+        t.add_child(Arc::new(reply));
+        let group = ToolGroup::new(Arc::new(ToolDisplay::default()));
+        group.push(finished("get_task", "#1", "ok", 12));
+        t.add_child(Arc::new(group));
+        t
+    }
+
+    /// The same rows a plain container joins.
+    fn joined(t: &Transcript, width: usize) -> Vec<String> {
+        t.get_children()
+            .iter()
+            .flat_map(|c| c.render(width))
+            .collect()
+    }
+
+    #[test]
+    fn transcript_repaint_with_nothing_changed_reuses_the_cached_rows() {
+        let t = settled_transcript();
+        let first = t.render(60);
+        assert_eq!(first, joined(&t, 60));
+        assert_eq!(t.builds.load(Ordering::Relaxed), 1);
+        for _ in 0..5 {
+            assert_eq!(t.render(60), first);
+        }
+        assert_eq!(
+            t.builds.load(Ordering::Relaxed),
+            1,
+            "no rebuild per repaint"
+        );
+        // One run holds every settled entry's rows.
+        let runs = t.runs(60);
+        assert_eq!(runs.len(), 1);
+        assert!(matches!(&runs[0], Run::Settled(rows) if rows.len() == first.len()));
+    }
+
+    #[test]
+    fn transcript_cache_is_rebuilt_for_a_new_width_or_a_change() {
+        let t = settled_transcript();
+        t.render(60);
+        let narrow = t.render(30);
+        assert_eq!(narrow, joined(&t, 30));
+        assert_eq!(t.builds.load(Ordering::Relaxed), 2);
+        let before = t.revision();
+        t.add_child(Arc::new(WrapText::new("a notice", 1, 1)));
+        assert!(t.revision() > before, "adding an entry bumps the revision");
+        let rows = t.render(30);
+        assert!(plain_rows(&rows).iter().any(|r| r.contains("a notice")));
+        assert_eq!(t.builds.load(Ordering::Relaxed), 3);
+        let before = t.revision();
+        t.invalidate();
+        assert!(t.revision() > before, "invalidate bumps the revision");
+        t.clear();
+        assert!(t.render(30).is_empty());
+    }
+
+    #[test]
+    fn transcript_draws_a_streaming_reply_fresh_on_every_frame() {
+        let t = settled_transcript();
+        let reply = Arc::new(AssistantBlock::new());
+        reply.update_blocks(&[Block::Text("first words".into())]);
+        t.add_child(reply.clone());
+        let rows = plain_rows(&t.render(60));
+        assert!(rows.iter().any(|r| r.contains("first words")));
+        let builds = t.builds.load(Ordering::Relaxed);
+        // A streamed update with no bump: the settled rows stay cached, the reply is redrawn.
+        reply.update_blocks(&[Block::Text("first words and more".into())]);
+        let rows = plain_rows(&t.render(60));
+        assert!(
+            rows.iter().any(|r| r.contains("first words and more")),
+            "{rows:#?}"
+        );
+        assert_eq!(
+            t.builds.load(Ordering::Relaxed),
+            builds,
+            "the settled runs are reused"
+        );
+        assert!(matches!(t.runs(60).last(), Some(Run::Live(_))));
+        // Finished, it settles into the cache.
+        reply.finish();
+        t.bump();
+        let rows = t.render(60);
+        assert_eq!(rows, joined(&t, 60));
+        assert!(t.runs(60).iter().all(|r| matches!(r, Run::Settled(_))));
+    }
+
+    #[test]
+    fn transcript_keeps_running_and_live_row_calls_live() {
+        let t = settled_transcript();
+        let group = Arc::new(ToolGroup::new(Arc::new(ToolDisplay::default())));
+        let running = Arc::new(ToolBlock::new("list_tasks", ""));
+        running.set_running();
+        group.push(running.clone());
+        t.add_child(group.clone());
+        assert!(matches!(t.runs(60).last(), Some(Run::Live(_))));
+        // Its result settles it: the shape changes, so the cache is rebuilt even with no bump.
+        running.set_result("3 tickets", "{}", false);
+        assert!(t.runs(60).iter().all(|r| matches!(r, Run::Settled(_))));
+        assert_eq!(t.render(60), joined(&t, 60));
+        // A dispatch's worker row is drawn every frame.
+        let worker = Arc::new(ToolBlock::new("dispatch_task", "#2"));
+        worker.set_result("dispatched", "{}", false);
+        let row = Arc::new(Mutex::new("worker: starting".to_owned()));
+        let source = Arc::clone(&row);
+        worker.set_live_row(Arc::new(move |_| source.lock().ok().map(|r| r.clone())));
+        group.push(worker);
+        t.bump();
+        assert!(
+            plain_rows(&t.render(60))
+                .iter()
+                .any(|r| r.contains("worker: starting"))
+        );
+        *row.lock().unwrap() = "worker: done".to_owned();
+        assert!(
+            plain_rows(&t.render(60))
+                .iter()
+                .any(|r| r.contains("worker: done"))
+        );
+    }
+
+    /// A roster with one worker for `task_id` in `phase`.
+    fn roster_with(
+        roster: &crate::roster::Roster,
+        task_id: i64,
+        phase: crate::roster::Phase,
+        state: &str,
+    ) {
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            task_id,
+            crate::roster::WorkerEntry {
+                task_id,
+                name: "Fix the cache".into(),
+                agent_id: "amp:amp-worker-backend".into(),
+                phase,
+                state: state.into(),
+                outcome: (phase == crate::roster::Phase::Finished).then(|| "completed".into()),
+                ..Default::default()
+            },
+        );
+        roster.set(entries);
+    }
+
+    /// A dispatch call whose worker row follows `roster`, as the view adds one.
+    fn dispatch(roster: &crate::roster::Roster, task_id: i64) -> Arc<ToolBlock> {
+        let call = Arc::new(ToolBlock::new("dispatch_task", format!("#{task_id}")));
+        call.set_result("dispatched", "{}", false);
+        let rows = roster.clone();
+        let settle = roster.clone();
+        call.set_live_row_settling(
+            Arc::new(move |width| rows.detail(task_id, width)),
+            Arc::new(move || settle.settled_stamp(task_id)),
+        );
+        call
+    }
+
+    #[test]
+    fn transcript_settles_a_dispatch_group_once_its_worker_finished() {
+        use crate::roster::{Phase, Roster};
+        let roster = Roster::default();
+        let t = settled_transcript();
+        let group = Arc::new(ToolGroup::new(Arc::new(ToolDisplay::default())));
+        group.push(finished("list_tasks", "", "3 tickets", 12));
+        group.push(dispatch(&roster, 7));
+        t.add_child(group.clone());
+        // Nothing known about the worker yet: live.
+        assert!(matches!(t.runs(60).last(), Some(Run::Live(_))));
+        // Running: live, and its row updates every frame with no bump.
+        roster_with(&roster, 7, Phase::Running, "running 3s");
+        assert!(matches!(t.runs(60).last(), Some(Run::Live(_))));
+        assert!(
+            plain_rows(&t.render(60))
+                .iter()
+                .any(|r| r.contains("running 3s"))
+        );
+        let builds = t.builds();
+        roster_with(&roster, 7, Phase::Running, "running 4s");
+        assert!(
+            plain_rows(&t.render(60))
+                .iter()
+                .any(|r| r.contains("running 4s"))
+        );
+        assert_eq!(
+            t.builds(),
+            builds,
+            "a running row redraws without a rebuild"
+        );
+        // Finished: the whole group settles into the cache (no bump needed: the shape changed).
+        roster_with(&roster, 7, Phase::Finished, "completed after 3m10s");
+        assert!(t.runs(60).iter().all(|r| matches!(r, Run::Settled(_))));
+        let rows = t.render(60);
+        assert_eq!(rows, joined(&t, 60));
+        assert!(
+            plain_rows(&rows)
+                .iter()
+                .any(|r| r.contains("completed after 3m10s"))
+        );
+        let builds = t.builds();
+        for _ in 0..3 {
+            assert_eq!(t.render(60), rows);
+        }
+        assert_eq!(t.builds(), builds, "no rebuild on an unchanged repaint");
+        // The roster changing the finished entry (its usage arrives) changes the stamp: rebuilt.
+        roster_with(&roster, 7, Phase::Finished, "completed after 3m11s");
+        assert!(
+            plain_rows(&t.render(60))
+                .iter()
+                .any(|r| r.contains("completed after 3m11s"))
+        );
+        assert_eq!(t.builds(), builds + 1);
+        // Another worker's change leaves this group's stamp alone.
+        let mut both = std::collections::BTreeMap::new();
+        both.insert(7, roster.get(7).unwrap());
+        both.insert(
+            8,
+            crate::roster::WorkerEntry {
+                task_id: 8,
+                phase: Phase::Running,
+                state: "running 1s".into(),
+                ..Default::default()
+            },
+        );
+        roster.set(both);
+        t.render(60);
+        assert_eq!(
+            t.builds(),
+            builds + 1,
+            "an unrelated worker doesn't rebuild"
+        );
+        // A worker with a `recorded … ago` clock stays live.
+        let mut recorded = roster.get(7).unwrap();
+        recorded.usage_recorded = Some(std::time::SystemTime::now());
+        let mut one = std::collections::BTreeMap::new();
+        one.insert(7, recorded);
+        roster.set(one);
+        assert!(matches!(t.runs(60).last(), Some(Run::Live(_))));
+    }
+
+    #[test]
+    fn transcript_settles_static_notices_and_finished_worker_notices() {
+        use crate::amp_render::{ApprovalNotice, MarkerKind, TicketMarker};
+        use crate::roster::{NoticeKind, Phase, Roster, WorkerNotice};
+        let t = settled_transcript();
+        let meta = amp_core::meta::AmpMeta::default();
+        t.add_child(Arc::new(TicketMarker::new(
+            MarkerKind::Unavailable(42),
+            &meta,
+        )));
+        t.add_child(Arc::new(ApprovalNotice::new(
+            amp_core::approval::Refusal {
+                kind: amp_core::approval::RefusalKind::PlanApproval,
+                message: "The plan waits for approval.".into(),
+                link: None,
+                project_id: Some(2),
+                ticket_id: None,
+                per_ticket: false,
+            },
+            None,
+        )));
+        t.add_child(Arc::new(crate::slash::HelpBlock::new()));
+        t.add_child(Arc::new(crate::remote_ui::LinkBlock::new(
+            "https://example.test/pair",
+        )));
+        assert!(t.runs(60).iter().all(|r| matches!(r, Run::Settled(_))));
+        assert_eq!(t.render(60), joined(&t, 60));
+        // A worker notice is live while its worker runs, settled once it finished.
+        let roster = Roster::default();
+        roster_with(&roster, 9, Phase::Running, "running 2s");
+        t.add_child(Arc::new(WorkerNotice::new(
+            9,
+            NoticeKind::Started,
+            roster.clone(),
+        )));
+        assert!(matches!(t.runs(60).last(), Some(Run::Live(_))));
+        roster_with(&roster, 9, Phase::Finished, "completed after 1m");
+        let runs = t.runs(60);
+        assert_eq!(runs.len(), 1, "one settled run");
+        assert!(matches!(&runs[0], Run::Settled(_)));
+        assert_eq!(t.render(60), joined(&t, 60));
     }
 
     fn plain_rows(rows: &[String]) -> Vec<String> {

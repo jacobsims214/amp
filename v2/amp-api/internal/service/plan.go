@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -523,12 +524,16 @@ func (s *Service) CheckPlan(ctx context.Context, p authz.Principal, projectID in
 	}
 	stuck := planGraph(r, tasks, stories)
 	s.planHumanBriefs(ctx, r, projectID, tasks)
+	epics, epicsErr := s.Repo.ListEpics(ctx, projectID)
+	if epicsErr == nil {
+		checkTestEnvs(r, tasks, taskTestEnvs(proj.Metadata, epics, stories, tasks))
+	}
 
 	// Metadata drift: epics missing keys most of their sibling epics carry
 	// (e.g. capitalizable, jira_epic), often under a near-miss name instead.
 	// Reports group by these keys, so a missing or misspelled one silently
 	// drops the epic's work from a finance or Jira rollup.
-	if epics, err := s.Repo.ListEpics(ctx, projectID); err == nil && len(epics) >= 3 {
+	if epicsErr == nil && len(epics) >= 3 {
 		freq := map[string]int{}
 		for _, e := range epics {
 			for k := range e.Metadata {
@@ -796,6 +801,7 @@ func planGraph(r *PlanReport, tasks []domain.Task, stories []domain.Story) (stuc
 		})
 	}
 	checkMergeSteps(r, tasks)
+	checkTicketScope(r, tasks)
 
 	// A gate that couples different people's work: its dependencies belong to
 	// two or more people, and so do the tickets waiting on it, so each person's
@@ -928,6 +934,381 @@ func looksLikeMergeStep(t domain.Task) bool {
 		}
 	}
 	return false
+}
+
+// checkTicketScope warns about agent tickets planned too big for one
+// worker (task_sizing_policy: one independently verifiable concern per
+// ticket, a few binary acceptance criteria):
+//   - bundled_concerns: the name pairs two pieces of work, such as build and
+//     test ("Add the endpoint and its tests") or two actions joined with
+//     "and", "&" or "+" ("Fix login and add rate limiting");
+//   - oversized_ticket: more than maxAcceptanceCriteria acceptance-criteria
+//     lines, or a name that promises the whole of something (full, all,
+//     entire, end-to-end).
+//
+// Both are warnings, so the plan stays GO: matching names is a heuristic and
+// a false positive costs a sentence. Person's tickets and review or check
+// tickets (see isScopeCheckExempt) are never flagged.
+func checkTicketScope(r *PlanReport, tasks []domain.Task) {
+	var bundled, oversized []int
+	var bundledNames, oversizedNames []string
+	for _, t := range tasks {
+		if isScopeCheckExempt(t) {
+			continue
+		}
+		if looksBundled(t) {
+			bundled = append(bundled, t.ID)
+			bundledNames = append(bundledNames, fmt.Sprintf("#%d %q", t.ID, t.Name))
+		}
+		if looksOversized(t) {
+			oversized = append(oversized, t.ID)
+			oversizedNames = append(oversizedNames, fmt.Sprintf("#%d %q", t.ID, t.Name))
+		}
+	}
+	if len(bundled) > 0 {
+		r.Issues = append(r.Issues, PlanIssue{
+			Kind: "bundled_concerns", Severity: "warn", TaskIDs: bundled,
+			Message: fmt.Sprintf("%s like two pieces of work in one: %s. A worker that finishes one half can't show progress, and a reviewer can't pass one half and fail the other.",
+				countNoun(len(bundled), "ticket reads", "tickets read"), strings.Join(bundledNames, "; ")),
+			Fix: "Split each into one ticket per concern (e.g. build, then its tests) with amp_create_tasks, wire the order with depends_on, and delete or narrow the original.",
+		})
+	}
+	if len(oversized) > 0 {
+		r.Issues = append(r.Issues, PlanIssue{
+			Kind: "oversized_ticket", Severity: "warn", TaskIDs: oversized,
+			Message: fmt.Sprintf("%s too big for one worker (more than %d acceptance criteria, or a name promising full/all/entire/end-to-end work): %s.",
+				countNoun(len(oversized), "ticket looks", "tickets look"), maxAcceptanceCriteria, strings.Join(oversizedNames, "; ")),
+			Fix: fmt.Sprintf("Split each into smaller tickets of at most %d binary acceptance criteria, one verifiable concern each, chained with depends_on.", maxAcceptanceCriteria),
+		})
+	}
+}
+
+// maxAcceptanceCriteria is the most acceptance-criteria lines an agent ticket
+// carries before oversized_ticket flags it.
+const maxAcceptanceCriteria = 4
+
+// actionVerbs open a piece of work in a ticket name. A name joining two of
+// them ("Add X and remove Y") is two concerns.
+var actionVerbs = map[string]bool{
+	"add": true, "build": true, "create": true, "implement": true, "write": true, "fix": true,
+	"refactor": true, "remove": true, "delete": true, "update": true, "migrate": true, "wire": true,
+	"rename": true, "move": true, "replace": true, "document": true, "deploy": true, "test": true,
+	"verify": true, "port": true, "extract": true, "introduce": true, "drop": true, "enable": true,
+	"disable": true, "convert": true, "rewrite": true, "integrate": true, "install": true, "configure": true,
+	"publish": true, "release": true, "split": true, "upgrade": true, "cover": true,
+}
+
+// scopeExemptPrefixes mark review and check tickets: their job is to look
+// across other tickets' work, so a broad name is expected. A name whose
+// first word is one of scopeExemptLeads is exempt too ("Review and merge
+// #12", "Check: full suite").
+var scopeExemptPrefixes = []string{"code review", "wave check", "final review", "integration check", "pr review"}
+
+var scopeExemptLeads = map[string]bool{"review": true, "check": true, "verify-wave": true, "qa": true}
+
+// isScopeCheckExempt reports whether checkTicketScope skips a ticket: done
+// work, a person's ticket, or a review/check ticket ("Code Review: …",
+// "Wave check: …", "Review and merge …").
+func isScopeCheckExempt(t domain.Task) bool {
+	if t.State == domain.TaskStateCompleted || t.IsHuman() {
+		return true
+	}
+	name := strings.ToLower(strings.TrimSpace(t.Name))
+	for _, p := range scopeExemptPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	if w := nameWords(name); len(w) > 0 && scopeExemptLeads[w[0]] {
+		return true
+	}
+	return strings.Contains(name, "review and merge") || strings.Contains(name, "review & merge")
+}
+
+// nameWords splits a lowercased ticket name into words, keeping hyphenated
+// words ("end-to-end") whole.
+func nameWords(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+	})
+}
+
+// isTestWord reports whether a word names testing work.
+func isTestWord(w string) bool {
+	switch w {
+	case "test", "tests", "testing", "e2e", "unit-test", "unit-tests":
+		return true
+	}
+	return false
+}
+
+// looksBundled reports whether an agent ticket's name pairs two concerns:
+// two actions joined with "and", "&" or "+", build work joined to its tests
+// ("Implement X and its tests", "Add X with tests"). A leading "scope: "
+// label is ignored, so "amp_check_plan: add A and B warnings" (one action
+// on two nouns) isn't flagged.
+func looksBundled(t domain.Task) bool {
+	name := strings.ToLower(strings.TrimSpace(t.Name))
+	if i := strings.Index(name, ": "); i >= 0 {
+		name = name[i+2:]
+	}
+	first := func(s string) string {
+		if w := nameWords(s); len(w) > 0 {
+			return w[0]
+		}
+		return ""
+	}
+	hasTest := func(s string) bool {
+		for _, w := range nameWords(s) {
+			if isTestWord(w) {
+				return true
+			}
+		}
+		return false
+	}
+	lead := first(name)
+	building := actionVerbs[lead] && !isTestWord(lead) && lead != "verify" && lead != "cover"
+	for _, sep := range []string{" and ", " & ", " + ", " plus ", " with "} {
+		i := strings.Index(name, sep)
+		if i <= 0 {
+			continue
+		}
+		left, right := name[:i], name[i+len(sep):]
+		// Build work paired with its tests: "Add X and tests", "Implement X with unit tests".
+		if building && !hasTest(left) && hasTest(right) {
+			return true
+		}
+		// Two actions: "Fix X and add Y", "Build + test the harness".
+		if sep != " with " && actionVerbs[first(left)] && actionVerbs[first(right)] {
+			return true
+		}
+	}
+	return false
+}
+
+// looksOversized reports whether an agent ticket is planned too big for one
+// worker: more than maxAcceptanceCriteria acceptance-criteria lines, or a
+// name with full/all/entire/end-to-end in it.
+func looksOversized(t domain.Task) bool {
+	if countCriteria(t.AcceptanceCriteria) > maxAcceptanceCriteria {
+		return true
+	}
+	for _, w := range nameWords(t.Name) {
+		// Whole words only: "full-text search" or "install" aren't scope.
+		switch w {
+		case "full", "all", "entire", "end-to-end":
+			return true
+		}
+	}
+	return false
+}
+
+// countCriteria counts acceptance criteria: list items ("1.", "2)", "-",
+// "*", "[ ]") when the text has any, otherwise its non-blank lines, so a
+// criterion wrapped over two lines counts once in a numbered list.
+func countCriteria(ac string) int {
+	items, lines := 0, 0
+	for _, l := range strings.Split(ac, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		lines++
+		if isListItem(l) {
+			items++
+		}
+	}
+	if items > 0 {
+		return items
+	}
+	return lines
+}
+
+func isListItem(l string) bool {
+	if strings.HasPrefix(l, "- ") || strings.HasPrefix(l, "* ") || strings.HasPrefix(l, "[ ]") || strings.HasPrefix(l, "[x]") {
+		return true
+	}
+	i := 0
+	for i < len(l) && l[i] >= '0' && l[i] <= '9' {
+		i++
+	}
+	return i > 0 && i < len(l) && (l[i] == '.' || l[i] == ')')
+}
+
+// metaTestEnv is the metadata key naming the shared test environment a
+// ticket runs in (a local compose stack, a kind cluster, a staging
+// namespace). Set anywhere in project → epic → story → ticket; the nearest
+// level wins.
+const metaTestEnv = "test_env"
+
+// taskTestEnvs returns each ticket's effective test_env (project → epic →
+// story → ticket metadata, nearest wins), normalized by testEnvValue.
+// Tickets with no test_env are left out. Built from rows already loaded, so
+// check_plan makes no per-ticket query.
+func taskTestEnvs(project domain.Metadata, epics []domain.Epic, stories []domain.Story, tasks []domain.Task) map[int]string {
+	epicMeta := make(map[int]domain.Metadata, len(epics))
+	for _, e := range epics {
+		epicMeta[e.ID] = e.Metadata
+	}
+	storyMeta := make(map[int]domain.Metadata, len(stories))
+	for _, st := range stories {
+		storyMeta[st.ID] = st.Metadata
+	}
+	out := map[int]string{}
+	for _, t := range tasks {
+		eff := project.Merge(epicMeta[t.EpicID]).Merge(storyMeta[t.StoryID]).Merge(t.Metadata)
+		if env := testEnvValue(eff); env != "" {
+			out[t.ID] = env
+		}
+	}
+	return out
+}
+
+// testEnvValue reads test_env from effective metadata: trimmed and
+// lowercased, so "Local-Compose " and "local-compose" are one environment.
+// A missing, null, false or blank value is no environment ("").
+func testEnvValue(m domain.Metadata) string {
+	v, ok := m[metaTestEnv]
+	if !ok || v == nil {
+		return ""
+	}
+	if b, isBool := v.(bool); isBool && !b {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(fmt.Sprint(v)))
+}
+
+// checkTestEnvs warns about tickets that use a shared test environment
+// (test_env metadata) unsafely:
+//   - shared_env_parallel: two open tickets share a test_env and neither
+//     depends on the other (directly or transitively), so AMP can dispatch
+//     both at once and they fight over one environment;
+//   - test_without_cleanup: an open ticket with a test_env whose acceptance
+//     criteria never say it tears the environment down, so it is left
+//     running for the next ticket.
+//
+// Both are warnings, so the plan stays GO. Completed tickets and person's
+// tickets are exempt (isTestEnvCheckExempt).
+func checkTestEnvs(r *PlanReport, tasks []domain.Task, envs map[int]string) {
+	if len(envs) == 0 {
+		return
+	}
+	if groups := sharedEnvParallel(tasks, envs); len(groups) > 0 {
+		var ids []int
+		var lines []string
+		for _, g := range groups {
+			ids = append(ids, g.TaskIDs...)
+			lines = append(lines, fmt.Sprintf("test_env %q: %s", g.Env, joinIDs(g.TaskIDs)))
+		}
+		r.Issues = append(r.Issues, PlanIssue{
+			Kind: "shared_env_parallel", Severity: "warn", TaskIDs: ids,
+			Message: fmt.Sprintf("Tickets sharing a test environment can run at the same time (no dependency path between them): %s. AMP dispatches them in parallel, and they overwrite or tear down each other's environment.",
+				strings.Join(lines, "; ")),
+			Fix: "Serialize the tickets that share one environment with amp_set_task_dependencies (each depends_on the previous), or give each its own test_env.",
+		})
+	}
+	var noCleanup []int
+	for _, t := range tasks {
+		if envs[t.ID] == "" || isTestEnvCheckExempt(t) {
+			continue
+		}
+		if !mentionsTeardown(t.AcceptanceCriteria) {
+			noCleanup = append(noCleanup, t.ID)
+		}
+	}
+	if len(noCleanup) > 0 {
+		r.Issues = append(r.Issues, PlanIssue{
+			Kind: "test_without_cleanup", Severity: "warn", TaskIDs: noCleanup,
+			Message: fmt.Sprintf("%s a test_env but no teardown in %s acceptance criteria: %s. The environment is left running, and the next ticket starts on its leftovers.",
+				countNoun(len(noCleanup), "ticket uses", "tickets use"), pick(len(noCleanup), "its", "their"), joinIDs(noCleanup)),
+			Fix: "Add an acceptance criterion that the ticket tears down everything it started (e.g. `docker ps -a --filter label=amp.ticket=<id>` shows nothing) with amp_update_task.",
+		})
+	}
+}
+
+// isTestEnvCheckExempt reports whether checkTestEnvs skips a ticket: done
+// work or a person's ticket.
+func isTestEnvCheckExempt(t domain.Task) bool {
+	return t.State == domain.TaskStateCompleted || t.IsHuman()
+}
+
+// SharedEnvGroup is one test_env and the open tickets on it that some other
+// open ticket on it can run alongside (no dependency path either way).
+type SharedEnvGroup struct {
+	Env     string
+	TaskIDs []int
+}
+
+// sharedEnvParallel finds, per test_env, the open non-exempt tickets that
+// have at least one unordered partner on the same env: neither reaches the
+// other through DependencyIDs (followed transitively, through any ticket in
+// tasks). Groups are sorted by env, ids ascending.
+func sharedEnvParallel(tasks []domain.Task, envs map[int]string) []SharedEnvGroup {
+	deps := make(map[int][]int, len(tasks))
+	byEnv := map[string][]int{}
+	for _, t := range tasks {
+		deps[t.ID] = t.DependencyIDs
+		if env := envs[t.ID]; env != "" && !isTestEnvCheckExempt(t) {
+			byEnv[env] = append(byEnv[env], t.ID)
+		}
+	}
+	ancestors := map[int]map[int]bool{}
+	var walk func(id int) map[int]bool
+	walk = func(id int) map[int]bool {
+		if a, ok := ancestors[id]; ok {
+			return a
+		}
+		a := map[int]bool{}
+		ancestors[id] = a // set before recursing: a cycle ends here
+		for _, d := range deps[id] {
+			a[d] = true
+			for x := range walk(d) {
+				a[x] = true
+			}
+		}
+		return a
+	}
+	envNames := make([]string, 0, len(byEnv))
+	for env := range byEnv {
+		envNames = append(envNames, env)
+	}
+	sort.Strings(envNames)
+	var out []SharedEnvGroup
+	for _, env := range envNames {
+		ids := byEnv[env]
+		sort.Ints(ids)
+		hit := map[int]bool{}
+		for i := 0; i < len(ids); i++ {
+			for j := i + 1; j < len(ids); j++ {
+				a, b := ids[i], ids[j]
+				if !walk(a)[b] && !walk(b)[a] {
+					hit[a], hit[b] = true, true
+				}
+			}
+		}
+		if len(hit) == 0 {
+			continue
+		}
+		g := SharedEnvGroup{Env: env}
+		for _, id := range ids {
+			if hit[id] {
+				g.TaskIDs = append(g.TaskIDs, id)
+			}
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+// teardownRe matches acceptance-criteria wording that the environment is
+// cleaned up: teardown, tear down, tear-down, tears down, torn down,
+// cleanup, clean up, clean-up, cleaned up.
+var teardownRe = regexp.MustCompile(`(?i)\b(tear(s|ing)?[\s-]?down|torn[\s-]down|clean(s|ed|ing)?[\s-]?up)\b`)
+
+// mentionsTeardown reports whether acceptance criteria say the ticket
+// tears down or cleans up what it started.
+func mentionsTeardown(ac string) bool {
+	return teardownRe.MatchString(ac)
 }
 
 func longestChain(tasks []domain.Task) int {

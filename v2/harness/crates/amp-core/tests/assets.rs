@@ -53,13 +53,15 @@ fn embedded_roster_is_the_eleven_roles() {
 }
 
 /// The manager's self-management tools (amp-harness `manage_tools`, #4252/#4253) and its
-/// worker-control tools (`policy::WORKER_CONTROL_TOOLS`, #4233/#4240): the generated manager
-/// allows all six, every worker role denies all six (#4255).
+/// worker-control tools (`policy::WORKER_CONTROL_TOOLS`, #4233/#4240/#6120): the generated manager
+/// allows all eight, every worker role denies all eight (#4255, #6183).
 #[test]
 fn manager_only_tools_are_allowed_for_the_manager_and_denied_for_every_worker() {
     let mut tools = vec!["amp_manage_agent", "amp_manage_skill", "amp_add_mcp_server"];
     tools.extend_from_slice(amp_core::policy::WORKER_CONTROL_TOOLS);
-    assert_eq!(tools.len(), 6);
+    // 3 self-management tools above + 5 WORKER_CONTROL_TOOLS (amp_stop_worker,
+    // amp_restart_worker, amp_resume_worker, amp_steer_worker, amp_worker_output; #6120).
+    assert_eq!(tools.len(), 8, "{tools:?}");
     let assets = Assets::embedded().unwrap();
     let manager = assets.agent("amp-manager").unwrap();
     for tool in &tools {
@@ -77,7 +79,7 @@ fn manager_only_tools_are_allowed_for_the_manager_and_denied_for_every_worker() 
 }
 
 /// The harness-only amp-self-management skill (#4256) ships, says when the manager may use each
-/// of those six tools, and the manager's prompt points at it.
+/// of those eight tools, and the manager's prompt points at it.
 #[test]
 fn self_management_skill_ships_and_the_manager_prompt_names_it() {
     let assets = Assets::embedded().unwrap();

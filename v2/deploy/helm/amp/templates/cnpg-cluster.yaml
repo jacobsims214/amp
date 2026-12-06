@@ -9,6 +9,17 @@ spec:
   instances: {{ .Values.cnpg.instances }}
   imageName: ghcr.io/cloudnative-pg/postgresql:{{ .Values.cnpg.postgresVersion }}
   primaryUpdateStrategy: unsupervised
+  {{- with .Values.cnpg.postgresql.parameters }}
+  # PostgreSQL settings (values cnpg.postgresql.parameters). CNPG wants every
+  # value as a string. A change to max_connections needs a restart: CNPG
+  # rolls the replicas first and then switches over the primary
+  # (primaryUpdateStrategy: unsupervised).
+  postgresql:
+    parameters:
+      {{- range $k, $v := . }}
+      {{ $k }}: {{ $v | toString | quote }}
+      {{- end }}
+  {{- end }}
   storage:
     size: {{ .Values.cnpg.storage.size }}
     {{- if .Values.cnpg.storage.storageClassName }}

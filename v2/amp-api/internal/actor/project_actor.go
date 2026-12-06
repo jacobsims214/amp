@@ -23,7 +23,7 @@
 package actor
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -37,6 +37,8 @@ import (
 // ProjectActor manages all epics for a single project.
 // It holds an O(1) routing index (taskID→epicID) to route task messages.
 type ProjectActor struct {
+	dl         repoDeadlines // deadline-bound contexts for this message's repo calls
+	childWait  time.Duration // wait on an epic actor's reply; 0 means EpicReplyTimeout (tests shorten it)
 	projectID  int
 	epics      map[int]*actor.PID // epic_id → EpicActor PID
 	epicStates map[int]domain.EpicState
@@ -60,6 +62,7 @@ func NewProjectActor(projectID int, repo *repository.Repo, h *hub.Hub) actor.Act
 
 // Receive is the project actor's message loop — one message at a time.
 func (a *ProjectActor) Receive(ctx actor.Context) {
+	defer a.dl.release()
 	switch msg := ctx.Message().(type) {
 
 	case *actor.Started:
@@ -79,7 +82,11 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplyGetEpic, 1)
 		ctx.Send(pid, &MsgGetEpic{EpicID: msg.EpicID, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitEpic(a, replyCh, msg.EpicID, "MsgGetEpic")
+		if err != nil {
+			reply = ReplyGetEpic{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgUpdateEpic:
 		pid, ok := a.epics[msg.Req.EpicID]
@@ -89,7 +96,11 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplySimple, 1)
 		ctx.Send(pid, &MsgUpdateEpic{Req: msg.Req, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitEpic(a, replyCh, msg.Req.EpicID, "MsgUpdateEpic")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	// ---- Story operations ----
 
@@ -101,7 +112,11 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplyCreateStory, 1)
 		ctx.Send(pid, &MsgCreateStory{Req: msg.Req, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitEpic(a, replyCh, msg.Req.EpicID, "MsgCreateStory")
+		if err != nil {
+			reply = ReplyCreateStory{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgGetStory:
 		// Route to the correct epic — need to find which epic owns this story.
@@ -110,14 +125,25 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 
 	case *MsgUpdateStory:
 		// Broadcast to all epics — first one that owns the story handles it.
-		for _, epicPID := range a.epics {
+		// A stalled epic is skipped; if no epic took the story, its timeout
+		// is reported rather than a plain "not found".
+		var timeouts []error
+		for epicID, epicPID := range a.epics {
 			replyCh := make(chan ReplySimple, 1)
 			ctx.Send(epicPID, &MsgUpdateStory{Req: msg.Req, ReplyCh: replyCh})
-			reply := <-replyCh
+			reply, err := awaitEpic(a, replyCh, epicID, "MsgUpdateStory")
+			if err != nil {
+				timeouts = append(timeouts, err)
+				continue
+			}
 			if reply.Err == nil {
 				msg.ReplyCh <- ReplySimple{}
 				return
 			}
+		}
+		if len(timeouts) > 0 {
+			msg.ReplyCh <- ReplySimple{Err: fmt.Errorf("update story %d: %w", msg.Req.StoryID, errors.Join(timeouts...))}
+			return
 		}
 		msg.ReplyCh <- ReplySimple{Err: fmt.Errorf("story %d not found", msg.Req.StoryID)}
 
@@ -131,7 +157,10 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplyCreateTask, 1)
 		ctx.Send(pid, &MsgCreateTask{Req: msg.Req, ReplyCh: replyCh})
-		reply := <-replyCh
+		reply, err := awaitEpic(a, replyCh, msg.Req.EpicID, "MsgCreateTask")
+		if err != nil {
+			reply = ReplyCreateTask{Err: err}
+		}
 		if reply.Err == nil && reply.Task != nil {
 			a.taskToEpic[reply.Task.ID] = msg.Req.EpicID
 		}
@@ -141,7 +170,11 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 		a.routeTaskMsg(ctx, msg.TaskID, msg)
 
 	case *MsgListTasks:
-		tasks := a.collectAllTasks(ctx)
+		tasks, err := a.collectAllTasks(ctx)
+		if err != nil {
+			msg.ReplyCh <- ReplyListTasks{Err: err}
+			return
+		}
 		// Apply state filter if provided
 		if msg.State != "" {
 			filtered := tasks[:0]
@@ -227,7 +260,7 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 			msg.ReplyCh <- ReplySimple{}
 			return
 		}
-		e, err := a.repo.GetEpic(context.Background(), msg.EpicID)
+		e, err := a.repo.GetEpic(a.dl.ctx(), msg.EpicID)
 		if err != nil {
 			msg.ReplyCh <- ReplySimple{Err: fmt.Errorf("load restored epic %d: %w", msg.EpicID, err)}
 			return
@@ -244,7 +277,11 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 		}
 		replyCh := make(chan ReplySimple, 1)
 		ctx.Send(epic, &MsgRestoreStory{EpicID: msg.EpicID, StoryID: msg.StoryID, ReplyCh: replyCh})
-		msg.ReplyCh <- <-replyCh
+		reply, err := awaitEpic(a, replyCh, msg.EpicID, "MsgRestoreStory")
+		if err != nil {
+			reply = ReplySimple{Err: err}
+		}
+		msg.ReplyCh <- reply
 
 	case *MsgRestoreTask:
 		epic, ok := a.epics[msg.EpicID]
@@ -254,7 +291,10 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 		}
 		adopted := make(chan ReplyGetTask, 1)
 		ctx.Send(epic, &MsgAdoptTask{TaskID: msg.TaskID, StoryID: msg.StoryID, ReplyCh: adopted})
-		reply := <-adopted
+		reply, err := awaitEpic(a, adopted, msg.EpicID, "MsgAdoptTask")
+		if err != nil {
+			reply = ReplyGetTask{Err: err}
+		}
 		if reply.Err == nil {
 			a.taskToEpic[msg.TaskID] = msg.EpicID
 		}
@@ -298,16 +338,24 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 		msg.ReplyCh <- ReplySimple{}
 
 	case *MsgReset:
+		// A stalled epic is still stopped; its timeout is reported in the reply.
+		var timeouts []error
 		for epicID, pid := range a.epics {
 			replyCh := make(chan ReplySimple, 1)
 			ctx.Send(pid, &MsgReset{ReplyCh: replyCh})
-			<-replyCh
+			if _, err := awaitEpic(a, replyCh, epicID, "MsgReset"); err != nil {
+				timeouts = append(timeouts, err)
+			}
 			ctx.Stop(pid)
 			delete(a.epics, epicID)
 		}
 		a.epicStates = make(map[int]domain.EpicState)
 		a.taskToEpic = make(map[int]int)
 		a.log.Info("project reset — all children stopped")
+		if len(timeouts) > 0 {
+			msg.ReplyCh <- ReplySimple{Err: fmt.Errorf("reset project %d: %w", a.projectID, errors.Join(timeouts...))}
+			return
+		}
 		msg.ReplyCh <- ReplySimple{}
 
 	case *MsgDeleteEpic:
@@ -319,7 +367,8 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 		// Tell EpicActor to stop its children.
 		replyCh := make(chan ReplySimple, 1)
 		ctx.Send(pid, &MsgDeleteEpic{EpicID: msg.EpicID, ReplyCh: replyCh})
-		<-replyCh
+		// A stalled epic is still stopped and unindexed; the timeout is reported.
+		_, delErr := awaitEpic(a, replyCh, msg.EpicID, "MsgDeleteEpic")
 		ctx.Stop(pid)
 		delete(a.epics, msg.EpicID)
 		delete(a.epicStates, msg.EpicID)
@@ -329,16 +378,23 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 				delete(a.taskToEpic, taskID)
 			}
 		}
-		msg.ReplyCh <- ReplySimple{}
+		msg.ReplyCh <- ReplySimple{Err: delErr}
 
 	case *MsgDeleteStory:
 		// Find which epic owns this story by broadcasting.
 		// (We don't have a storyToEpic index at project level — broadcast to all epics.)
 		// Epics without it reply without doing anything, so ask them all.
-		for _, epicPID := range a.epics {
+		var timeouts []error
+		for epicID, epicPID := range a.epics {
 			replyCh := make(chan ReplySimple, 1)
 			ctx.Send(epicPID, &MsgDeleteStory{StoryID: msg.StoryID, ReplyCh: replyCh})
-			<-replyCh
+			if _, err := awaitEpic(a, replyCh, epicID, "MsgDeleteStory"); err != nil {
+				timeouts = append(timeouts, err)
+			}
+		}
+		if len(timeouts) > 0 {
+			msg.ReplyCh <- ReplySimple{Err: fmt.Errorf("delete story %d: %w", msg.StoryID, errors.Join(timeouts...))}
+			return
 		}
 		msg.ReplyCh <- ReplySimple{}
 	}
@@ -347,7 +403,7 @@ func (a *ProjectActor) Receive(ctx actor.Context) {
 // ---- Helpers ----
 
 func (a *ProjectActor) loadAndSpawnEpics(ctx actor.Context) {
-	epics, err := a.repo.ListEpics(context.Background(), a.projectID)
+	epics, err := a.repo.ListEpics(a.dl.ctx(), a.projectID)
 	if err != nil {
 		a.log.Error("failed to load epics", "err", err)
 		return
@@ -359,7 +415,7 @@ func (a *ProjectActor) loadAndSpawnEpics(ctx actor.Context) {
 	}
 
 	// Build task routing index.
-	taskIndex, err := a.repo.ListTaskIDsByProject(context.Background(), a.projectID)
+	taskIndex, err := a.repo.ListTaskIDsByProject(a.dl.ctx(), a.projectID)
 	if err != nil {
 		a.log.Error("failed to load task routing index", "err", err)
 		return
@@ -369,7 +425,7 @@ func (a *ProjectActor) loadAndSpawnEpics(ctx actor.Context) {
 }
 
 func (a *ProjectActor) spawnEpicActor(ctx actor.Context, e domain.Epic) *actor.PID {
-	props := actor.PropsFromProducer(func() actor.Actor {
+	props := actorProps(func() actor.Actor {
 		return NewEpicActor(e, ctx.Self(), a.repo, a.hub)
 	})
 	name := fmt.Sprintf("project-%d-epic-%d", a.projectID, e.ID)
@@ -382,7 +438,7 @@ func (a *ProjectActor) spawnEpicActor(ctx actor.Context, e domain.Epic) *actor.P
 }
 
 func (a *ProjectActor) handleCreateEpic(ctx actor.Context, req domain.CreateEpicRequest) (*domain.Epic, error) {
-	epic, err := a.repo.CreateEpic(context.Background(), req)
+	epic, err := a.repo.CreateEpic(a.dl.ctx(), req)
 	if err != nil {
 		return nil, fmt.Errorf("db create epic: %w", err)
 	}
@@ -410,14 +466,19 @@ func (a *ProjectActor) moveTask(ctx actor.Context, msg *MsgMoveTask) ReplyGetTas
 	}
 	detached := make(chan ReplySimple, 1)
 	ctx.Send(from, &MsgDeleteTask{TaskID: msg.TaskID, Detach: true, ReplyCh: detached})
-	<-detached
+	if _, err := awaitEpic(a, detached, msg.FromEpicID, "MsgDeleteTask(detach)"); err != nil {
+		return ReplyGetTask{Err: fmt.Errorf("move task %d: %w", msg.TaskID, err)}
+	}
 	delete(a.taskToEpic, msg.TaskID)
-	if err := a.repo.MoveTask(context.Background(), msg.TaskID, msg.ToEpicID, msg.ToStoryID); err != nil {
+	if err := a.repo.MoveTask(a.dl.ctx(), msg.TaskID, msg.ToEpicID, msg.ToStoryID); err != nil {
 		return ReplyGetTask{Err: fmt.Errorf("db move task: %w", err)}
 	}
 	adopted := make(chan ReplyGetTask, 1)
 	ctx.Send(to, &MsgAdoptTask{TaskID: msg.TaskID, StoryID: msg.ToStoryID, ReplyCh: adopted})
-	reply := <-adopted
+	reply, err := awaitEpic(a, adopted, msg.ToEpicID, "MsgAdoptTask")
+	if err != nil {
+		return ReplyGetTask{Err: fmt.Errorf("move task %d: %w", msg.TaskID, err)}
+	}
 	if reply.Err == nil {
 		a.taskToEpic[msg.TaskID] = msg.ToEpicID
 	}
@@ -433,13 +494,18 @@ func (a *ProjectActor) moveStory(ctx actor.Context, msg *MsgMoveStory) error {
 	}
 	detached := make(chan ReplySimple, 1)
 	ctx.Send(from, &MsgDeleteStory{StoryID: msg.StoryID, ReplyCh: detached})
-	<-detached
-	if err := a.repo.MoveStory(context.Background(), msg.StoryID, msg.ToEpicID); err != nil {
+	if _, err := awaitEpic(a, detached, msg.FromEpicID, "MsgDeleteStory(detach)"); err != nil {
+		return fmt.Errorf("move story %d: %w", msg.StoryID, err)
+	}
+	if err := a.repo.MoveStory(a.dl.ctx(), msg.StoryID, msg.ToEpicID); err != nil {
 		return fmt.Errorf("db move story: %w", err)
 	}
 	adopted := make(chan ReplyAdoptStory, 1)
 	ctx.Send(to, &MsgAdoptStory{StoryID: msg.StoryID, ReplyCh: adopted})
-	reply := <-adopted
+	reply, err := awaitEpic(a, adopted, msg.ToEpicID, "MsgAdoptStory")
+	if err != nil {
+		return fmt.Errorf("move story %d: %w", msg.StoryID, err)
+	}
 	for _, id := range reply.TaskIDs {
 		a.taskToEpic[id] = msg.ToEpicID
 	}
@@ -471,17 +537,35 @@ func (a *ProjectActor) broadcastToEpics(ctx actor.Context, msg interface{}) {
 	}
 }
 
-func (a *ProjectActor) collectAllTasks(ctx actor.Context) []domain.Task {
+// collectAllTasks gathers every epic's tasks. A stalled epic makes it fail
+// rather than return a silently incomplete list.
+func (a *ProjectActor) collectAllTasks(ctx actor.Context) ([]domain.Task, error) {
 	var out []domain.Task
-	for _, pid := range a.epics {
+	for epicID, pid := range a.epics {
 		replyCh := make(chan ReplyListTasks, 1)
 		ctx.Send(pid, &MsgListEpicTasks{ReplyCh: replyCh})
-		reply := <-replyCh
+		reply, err := awaitEpic(a, replyCh, epicID, "MsgListEpicTasks")
+		if err != nil {
+			return nil, fmt.Errorf("list tasks: %w", err)
+		}
 		if reply.Err == nil {
 			out = append(out, reply.Tasks...)
 		}
 	}
-	return out
+	return out, nil
+}
+
+// awaitEpic waits (bounded by EpicReplyTimeout) for an EpicActor's reply to
+// msgName. On timeout it logs which epic and message stalled and returns an
+// error naming them that still matches errors.Is(err, ErrNoReply).
+func awaitEpic[T any](a *ProjectActor, ch <-chan T, epicID int, msgName string) (T, error) {
+	wait := childWait(a.childWait, EpicReplyTimeout)
+	r, err := AwaitWithin(ch, wait)
+	if err != nil {
+		a.log.Error("epic actor did not reply in time", "epic_id", epicID, "msg", msgName, "timeout", wait)
+		return r, fmt.Errorf("epic %d did not answer %s: %w", epicID, msgName, err)
+	}
+	return r, nil
 }
 
 // publish is kept for compatibility — hub is called directly where needed.

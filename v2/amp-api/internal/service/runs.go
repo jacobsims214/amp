@@ -29,6 +29,10 @@ func (s *Service) RecordRun(ctx context.Context, p authz.Principal, taskID int, 
 	if err := s.checkRunOutcome(p, t, run.Outcome); err != nil {
 		return domain.Run{}, err
 	}
+	if s.agentMergeOnDefault(ctx, p, t, run) {
+		// An agent's merged=true onto the default branch: kept, not a merge (AMP #6195).
+		return s.holdAgentDefaultMerge(ctx, p, t, run)
+	}
 	if run.IsMergeReport() {
 		// Recorded once (AMP #2475): a repeat returns the first report's run.
 		rec, err := s.recordMergeReport(ctx, p, t, run, "")

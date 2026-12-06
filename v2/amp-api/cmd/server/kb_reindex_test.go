@@ -14,7 +14,15 @@ import (
 func TestKB_ReindexSingleFlight(t *testing.T) {
 	s := setupMCP(t)
 	ctx := context.Background()
-	key := s.kb.ReindexLockKey(kb.Project(s.projectID))
+	// Without Typesense s.kb is nil, but the lock half below only needs
+	// Postgres: derive the same key from an unconnected service (kb.New makes
+	// no network calls) carrying this run's test namespace.
+	keySvc := s.kb
+	if keySvc == nil {
+		keySvc = kb.New("", "", "", "")
+		keySvc.SetCollectionPrefix(testKBNamespace())
+	}
+	key := keySvc.ReindexLockKey(kb.Project(s.projectID))
 
 	// The advisory lock is per session: a second taker (another replica's
 	// pool connection) is refused until the first releases it.

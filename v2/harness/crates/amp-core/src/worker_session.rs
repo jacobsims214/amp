@@ -10,6 +10,9 @@
 //!   earlier tool calls and thinking took instead of `0 ms`: a run of updates keeps the time of
 //!   its first one, and an update that changes the message's shape (a text block after the
 //!   thinking, say) starts a new entry, so the moment the thinking ended is kept.
+//!   The feed is bounded (#6090): it keeps the newest [`WORKER_FEED_MAX_ENTRIES`] entries and drops
+//!   the oldest, like the manager's feed, so a multi-day session with many finished workers stays
+//!   bounded. [`WorkerFeed::tail`] reads the most recent N entries without copying the rest.
 //! - [`replay`] turns a session JSONL (rpi-harness v4: `{"kind":"entry","type":"message",
 //!   "message":{...}}` lines) back into the events a live view would have seen: the prompt, each
 //!   assistant message, and each tool call with its result. Streaming frames and records are
@@ -20,7 +23,7 @@
 //! - [`latest_session`] finds a ticket's newest session file under `<state>/sessions/<id>/`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -33,15 +36,30 @@ use serde_json::Value;
 /// What a tool call that never got a result shows in a replayed session.
 pub const NO_RESULT: &str = "no result: the run ended before this call finished";
 
-/// One worker's events, as emitted. Cheap to share (`Arc`).
-#[derive(Debug, Default)]
+/// The most entries a [`WorkerFeed`] keeps; older ones are dropped (the same bound as the
+/// manager feed's `FeedLimits::max_events`).
+pub const WORKER_FEED_MAX_ENTRIES: usize = 2000;
+
+/// One worker's events, as emitted, the newest [`WORKER_FEED_MAX_ENTRIES`] of them. Cheap to
+/// share (`Arc`).
+#[derive(Debug)]
 pub struct WorkerFeed {
     inner: Mutex<FeedInner>,
+    cap: usize,
+}
+
+impl Default for WorkerFeed {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            cap: WORKER_FEED_MAX_ENTRIES,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct FeedInner {
-    entries: Vec<(u64, Option<SystemTime>, AgentEvent)>,
+    entries: VecDeque<(u64, Option<SystemTime>, AgentEvent)>,
     next: u64,
 }
 
@@ -64,6 +82,14 @@ impl WorkerFeed {
         Arc::new(Self::default())
     }
 
+    /// A feed that keeps at most `cap` entries (at least one).
+    pub fn with_cap(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::default(),
+            cap: cap.max(1),
+        })
+    }
+
     /// A feed holding `events` (a replayed session).
     pub fn from_events(events: Vec<TimedEvent>) -> Arc<Self> {
         let feed = Self::new();
@@ -80,12 +106,13 @@ impl WorkerFeed {
 
     /// Records one event that happened `at`. A streaming delta replaces the delta right before
     /// it of the same kind (the same message with the same blocks, or the same tool call), with a
-    /// new sequence number and the time of the first delta of the run.
+    /// new sequence number and the time of the first delta of the run. Past the cap, the oldest
+    /// entries are dropped.
     pub fn push_at(&self, event: &AgentEvent, at: Option<SystemTime>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.next += 1;
         let seq = inner.next;
-        let last = inner.entries.last().map(|(_, t, e)| (*t, e));
+        let last = inner.entries.back().map(|(_, t, e)| (*t, e));
         let replace = match (last.map(|(_, e)| e), event) {
             (Some(prev @ AgentEvent::MessageUpdate { .. }), AgentEvent::MessageUpdate { .. }) => {
                 shape(prev) == shape(event)
@@ -105,14 +132,18 @@ impl WorkerFeed {
             _ => at,
         };
         if replace {
-            inner.entries.pop();
+            inner.entries.pop_back();
         }
-        inner.entries.push((seq, at, event.clone()));
+        inner.entries.push_back((seq, at, event.clone()));
+        while inner.entries.len() > self.cap {
+            inner.entries.pop_front();
+        }
     }
 
     /// The events after sequence number `seen` (0 = from the start), and the sequence number to
     /// pass next time. An update that replaced one already seen comes again (applying it twice
-    /// is harmless: it carries the whole partial message).
+    /// is harmless: it carries the whole partial message). Entries already dropped by the cap are
+    /// skipped: the result starts at the oldest entry still held.
     pub fn since(&self, seen: u64) -> (Vec<TimedEvent>, u64) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let start = inner
@@ -120,11 +151,30 @@ impl WorkerFeed {
             .iter()
             .rposition(|(seq, _, _)| *seq <= seen)
             .map_or(0, |i| i + 1);
-        let events = inner.entries[start..]
-            .iter()
+        let events = inner
+            .entries
+            .range(start..)
             .map(|(_, at, e)| (*at, e.clone()))
             .collect();
         (events, inner.next)
+    }
+
+    /// The most recent `n` events (oldest first), and the sequence number to pass to
+    /// [`WorkerFeed::since`] to follow on from them. Only those `n` are cloned.
+    pub fn tail(&self, n: usize) -> (Vec<TimedEvent>, u64) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let start = inner.entries.len().saturating_sub(n);
+        let events = inner
+            .entries
+            .range(start..)
+            .map(|(_, at, e)| (*at, e.clone()))
+            .collect();
+        (events, inner.next)
+    }
+
+    /// The most entries this feed keeps.
+    pub fn cap(&self) -> usize {
+        self.cap
     }
 
     /// How many entries the feed holds (tests).
@@ -318,6 +368,80 @@ mod tests {
             message: Arc::clone(&m),
             assistant_message_event: rpi_ai::types::AssistantMessageEvent::Start { partial: m },
         }
+    }
+
+    fn text_of(e: &AgentEvent) -> String {
+        match e {
+            AgentEvent::MessageUpdate { message, .. } => match &message.content[0] {
+                Content::Text(t) => t.text.clone(),
+                other => panic!("not text: {other:?}"),
+            },
+            other => panic!("not an update: {other:?}"),
+        }
+    }
+
+    /// Distinct entries: a `TurnStart` between updates stops them being coalesced.
+    fn push_distinct(feed: &WorkerFeed, n: usize) {
+        for i in 0..n {
+            feed.push(&AgentEvent::TurnStart);
+            feed.push(&update(&format!("m{i}")));
+        }
+    }
+
+    #[test]
+    fn feed_is_capped_and_drops_the_oldest() {
+        let feed = WorkerFeed::with_cap(4);
+        push_distinct(&feed, 10); // 20 entries pushed
+        assert_eq!(feed.len(), 4, "never more than the cap");
+        let (all, next) = feed.since(0);
+        assert_eq!(all.len(), 4);
+        // The newest four survive: TurnStart, m8, TurnStart, m9.
+        assert_eq!(text_of(&all[1].1), "m8");
+        assert_eq!(text_of(&all[3].1), "m9");
+        assert!(matches!(all[0].1, AgentEvent::TurnStart));
+        assert_eq!(
+            next, 20,
+            "sequence numbers keep counting past dropped entries"
+        );
+        // A reader behind the dropped entries resumes at the oldest kept one.
+        assert_eq!(feed.since(3).0.len(), 4);
+        assert_eq!(feed.since(18).0.len(), 2);
+    }
+
+    #[test]
+    fn default_feed_is_bounded_by_the_constant() {
+        let feed = WorkerFeed::new();
+        assert_eq!(feed.cap(), WORKER_FEED_MAX_ENTRIES);
+        push_distinct(&feed, WORKER_FEED_MAX_ENTRIES);
+        assert_eq!(feed.len(), WORKER_FEED_MAX_ENTRIES);
+        let (all, _) = feed.since(0);
+        let first = all.iter().find_map(|(_, e)| match e {
+            AgentEvent::MessageUpdate { .. } => Some(text_of(e)),
+            _ => None,
+        });
+        assert_eq!(
+            first.as_deref(),
+            Some(format!("m{}", WORKER_FEED_MAX_ENTRIES / 2).as_str()),
+            "the oldest half was dropped"
+        );
+    }
+
+    #[test]
+    fn tail_reads_the_most_recent_n() {
+        let feed = WorkerFeed::with_cap(10);
+        push_distinct(&feed, 3); // TS m0 TS m1 TS m2
+        let (last2, next) = feed.tail(2);
+        assert_eq!(last2.len(), 2);
+        assert!(matches!(last2[0].1, AgentEvent::TurnStart));
+        assert_eq!(text_of(&last2[1].1), "m2");
+        assert_eq!(next, 6);
+        assert_eq!(
+            feed.tail(100).0.len(),
+            6,
+            "n past the length returns everything"
+        );
+        assert!(feed.tail(0).0.is_empty());
+        assert!(WorkerFeed::new().tail(5).0.is_empty());
     }
 
     #[test]

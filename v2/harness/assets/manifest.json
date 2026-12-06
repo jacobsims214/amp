@@ -1,7 +1,7 @@
 {
  "generated_by": "v2/scripts/build-harness-assets.sh — do not edit; edit v2/.opencode or v2/scripts/lib/harness_overrides.yaml",
  "source": "v2/.opencode",
- "source_sha256": "36d97a6cbb9833adca0539e1b26b9204d2cf02bdf84d7dc431bdd327f0c5fbee",
+ "source_sha256": "6007cac34a0321a328338284dde051ce6442310b7ac97e797f965f0f4890b12f",
  "default_agent": "amp-manager",
  "excluded_skills": [
   "amp-agent-builder"
@@ -145,6 +145,14 @@
    ]
   },
   {
+   "name": "amp-verify",
+   "description": "Record the browser as proof of a visual check. Write the ticket's journeys (.amp/journeys/<task_id>.json), run record.py, which drives agent-browser through each one while it records, and upload the video.mp4 it makes as receipt evidence. Use it for every visual check on a receipt, because a screenshot or a test log is not a visual check.",
+   "files": [
+    "SKILL.md",
+    "scripts/record.py"
+   ]
+  },
+  {
    "name": "aws-sso-auth",
    "description": "Use when you need to authenticate with AWS via SSO and run AWS CLI commands against AWS accounts and services (EKS, S3, CloudWatch, IAM, etc.). Covers aws-sso exec authentication flow, credential management, common AWS CLI commands, EKS cluster token, and troubleshooting auth issues.",
    "files": [
@@ -212,7 +220,7 @@
   },
   {
    "name": "testing-strategy",
-   "description": "Use when writing or reviewing tests in Go or React/TypeScript — covers table-driven tests, testify assertions, interface mocking, RTL query priority, MSW v2 handlers, and what not to test.",
+   "description": "Use when writing or reviewing tests in Go or React/TypeScript — covers table-driven tests, testify assertions, interface mocking, RTL query priority, MSW v2 handlers, what not to test, and test environments (reuse the shared stack, label with amp.ticket=<id>, prove teardown).",
    "files": [
     "SKILL.md"
    ]
@@ -260,7 +268,7 @@
   },
   {
    "name": "amp-self-management",
-   "description": "Manager only, amp-harness. When and how to use amp_manage_agent, amp_manage_skill, amp_add_mcp_server, amp_stop_worker, amp_restart_worker and amp_resume_worker. Agents, skills and MCP servers only when the person explicitly asks, never to widen permissions, never with secrets in chat; stop, restart and resume only with a stated reason. Read it before calling any of them.",
+   "description": "Manager only, amp-harness. When and how to use amp_manage_agent, amp_manage_skill, amp_add_mcp_server, amp_stop_worker, amp_restart_worker, amp_resume_worker, amp_steer_worker and amp_worker_output. Agents, skills and MCP servers only when the person explicitly asks, never to widen permissions, never with secrets in chat; steer a running worker or read its output before stopping it; stop, restart and resume only with a stated reason. Read it before calling any of them.",
    "files": [
     "SKILL.md"
    ],
