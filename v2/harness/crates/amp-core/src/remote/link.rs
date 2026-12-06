@@ -3725,6 +3725,20 @@ impl Actor {
         Ok((link, expires))
     }
 
+    /// Aborts the link's tasks and waits (bounded) until they have stopped. `abort()` only takes
+    /// effect at a task's next await, so a task in synchronous code (the poster writing the daemon
+    /// record in `reserve()`) runs on until it gets there; awaiting the handle waits for that.
+    async fn stop_tasks(&mut self) {
+        let tasks = std::mem::take(&mut self.tasks);
+        for t in &tasks {
+            t.abort();
+        }
+        let all = futures::future::join_all(tasks);
+        if tokio::time::timeout(TASK_STOP_WAIT, all).await.is_err() {
+            tracing::warn!("remote: the link's tasks did not stop in time");
+        }
+    }
+
     /// Ends the session: `bye` and `DELETE` when the relay should hear it, then everything stops.
     /// A daemon stops for a restart (12.6): no `bye`, no `DELETE`. What the outbox holds goes
     /// out (bounded by `bye_wait`), the record is written with the relay's `accepted_through`,
@@ -3735,9 +3749,9 @@ impl Actor {
         if self.poster.send(PosterMsg::Flush(done)).is_ok() {
             let _ = tokio::time::timeout(self.tuning().bye_wait, rx).await;
         }
-        for t in self.tasks.drain(..) {
-            t.abort();
-        }
+        // The poster may be inside a reserve() (synchronous, so abort() alone doesn't stop it):
+        // the final save comes after it has stopped (#6335).
+        self.stop_tasks().await;
         drop(self.live.take());
         if let Some(d) = &self.daemon
             && let Err(e) = d.save()
@@ -3803,9 +3817,9 @@ impl Actor {
                 }
             }
         }
-        for t in self.tasks.drain(..) {
-            t.abort();
-        }
+        // Stopped before the daemon record goes, so a reserve() still running in the poster
+        // can't write it back after drop_session (#6335).
+        self.stop_tasks().await;
         // Ended here (or its end is a pending end now): nothing is left behind (#2424).
         if let Some(record) = self.live.take() {
             record.release();
@@ -4012,6 +4026,9 @@ struct Poster {
     daemon: Option<Arc<DaemonSession>>,
 }
 
+/// How long ending or suspending a session waits for its aborted tasks to stop. They stop at
+/// their next await; only a write in progress (milliseconds) can hold one up.
+const TASK_STOP_WAIT: Duration = Duration::from_secs(1);
 const BATCH_EVENTS: usize = 64;
 const BATCH_BYTES: usize = 2 * 1024 * 1024 - 64;
 

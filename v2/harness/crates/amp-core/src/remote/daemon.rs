@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
 };
 
@@ -130,6 +130,16 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// Whether a directory fsync failure has been logged at warn yet in this process.
 static DIR_SYNC_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// Makes every [`write_durable`] temp file name in this process unique (#6335).
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The temp file a write of `name` in `dir` goes through: `.{name}.{pid}.{n}.tmp`, unique per
+/// call, so two writes of the same file never share (and truncate) one temp file.
+fn temp_path(dir: &Path, name: &str) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()))
+}
+
 /// [`write_durable`] with the directory-sync step injected, so tests can make it fail.
 fn write_durable_with(
     path: &Path,
@@ -142,7 +152,7 @@ fn write_durable_with(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("record");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let tmp = temp_path(dir, name);
     let mut o = OpenOptions::new();
     o.create(true).write(true).truncate(true);
     #[cfg(unix)]
@@ -276,10 +286,16 @@ impl DaemonStore {
 }
 
 /// The live record of the session a daemon runs: what the link and its poster update.
+///
+/// Every write of the record holds `write` across taking the snapshot and writing it (#6335), so
+/// writes land in the order their snapshots were taken and the last one on disk is the newest.
+/// Without it, a snapshot taken before a [`reserve`](Self::reserve) could be written after it and
+/// lower `seq_ceiling` on disk below seqs already signed. Lock order: `write`, then `record`.
 #[derive(Debug)]
 pub struct DaemonSession {
     store: DaemonStore,
     record: Mutex<DaemonRecord>,
+    write: Mutex<()>,
     saved_at_ms: AtomicI64,
 }
 
@@ -292,6 +308,7 @@ impl DaemonSession {
         Self {
             store,
             record: Mutex::new(record),
+            write: Mutex::new(()),
             saved_at_ms: AtomicI64::new(0),
         }
     }
@@ -314,6 +331,12 @@ impl DaemonSession {
 
     /// Writes the record now.
     pub fn save(&self) -> Result<(), String> {
+        let _w = lock(&self.write);
+        self.save_locked()
+    }
+
+    /// Snapshots the record and writes it; the caller holds `write`.
+    fn save_locked(&self) -> Result<(), String> {
         let r = self.record();
         self.store.save(&r)?;
         self.saved_at_ms.store(now_ms(), Ordering::Relaxed);
@@ -321,8 +344,11 @@ impl DaemonSession {
     }
 
     /// Raises `seq_ceiling` to `ceiling` and writes the record durably before any event above
-    /// the old ceiling is signed (#6304). On a failed write the old ceiling stays.
+    /// the old ceiling is signed (#6304). On a failed write the old ceiling stays. The whole
+    /// raise-write-restore runs under `write`, so no other write sees the raised ceiling of a
+    /// reserve that then fails, and none can land after it with an older one.
     pub fn reserve(&self, ceiling: i64) -> Result<(), String> {
+        let _w = lock(&self.write);
         let old = {
             let mut r = lock(&self.record);
             let old = r.seq_ceiling;
@@ -332,7 +358,7 @@ impl DaemonSession {
             r.seq_ceiling = Some(ceiling);
             old
         };
-        let result = self.save();
+        let result = self.save_locked();
         if result.is_err() {
             lock(&self.record).seq_ceiling = old;
         }
@@ -517,9 +543,106 @@ mod tests {
             !synced,
             "the directory is not synced when the rename failed"
         );
-        assert!(
-            !d.join(".record.json.".to_string() + &std::process::id().to_string() + ".tmp")
-                .exists()
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "the temp file is removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn every_write_gets_its_own_temp_file() {
+        let d = Path::new("/state");
+        let a = temp_path(d, "remote-daemon.json");
+        let b = temp_path(d, "remote-daemon.json");
+        assert_ne!(a, b);
+        let pid = std::process::id().to_string();
+        for t in [&a, &b] {
+            let name = t.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with(&format!(".remote-daemon.json.{pid}.")), "{name}");
+            assert!(name.ends_with(".tmp"), "{name}");
+        }
+    }
+
+    #[test]
+    fn concurrent_writes_of_one_file_all_succeed() {
+        let d = dir("concurrent");
+        let path = d.join("record.json");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for j in 0..50 {
+                        write_durable(path, format!("{i}-{j}").as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        let left = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(left, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The poster raises the ceiling while the actor writes its shutdown record (#6335): the
+    /// ceiling on disk never goes down, and it ends at the highest one reserved.
+    #[test]
+    fn a_shutdown_save_racing_a_ceiling_bump_never_lowers_the_ceiling_on_disk() {
+        let d = dir("race");
+        let store = DaemonStore::new(&d);
+        let s = DaemonSession::new(store.clone(), record());
+        s.save().unwrap();
+        let done = AtomicBool::new(false);
+        const BUMPS: i64 = 40;
+        std::thread::scope(|scope| {
+            // The poster: reserve after reserve; each one is on disk when it returns.
+            scope.spawn(|| {
+                // Stops the others even when an assert below fails.
+                struct Done<'a>(&'a AtomicBool);
+                impl Drop for Done<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _done = Done(&done);
+                for i in 1..=BUMPS {
+                    let c = ceiling_for(i * SEQ_BLOCK + 1);
+                    s.reserve(c).unwrap();
+                    let on_disk = store.load().unwrap().seq_ceiling.unwrap();
+                    assert!(on_disk >= c, "reserved {c}, but {on_disk} is on disk");
+                }
+            });
+            // The actor (and accepted()): saves of whatever the record holds.
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        s.save().unwrap();
+                        // Paced, so the poster isn't starved of the (unfair) write lock.
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                });
+            }
+            // A watcher: the ceiling on disk only goes up.
+            scope.spawn(|| {
+                let mut seen = 0;
+                while !done.load(Ordering::SeqCst) {
+                    if let Some(c) = store.load().and_then(|r| r.seq_ceiling) {
+                        assert!(c >= seen, "the ceiling on disk went from {seen} down to {c}");
+                        seen = c;
+                    }
+                }
+            });
+        });
+        // The final shutdown save.
+        s.save().unwrap();
+        assert_eq!(
+            store.load().unwrap().seq_ceiling,
+            Some(ceiling_for(BUMPS * SEQ_BLOCK + 1))
         );
         let _ = std::fs::remove_dir_all(&d);
     }
