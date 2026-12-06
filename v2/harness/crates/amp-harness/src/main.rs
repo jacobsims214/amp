@@ -260,8 +260,20 @@ fn take_agent_token() {
 /// Done always, not only when AMP_AGENT_TOKEN is set: AMP_TOKEN and other secrets can sit in the
 /// initial environment too, and the process holds login tokens in memory. The cost is no core
 /// dumps for amp-harness on Linux. A failure is reported and startup goes on.
+///
+/// Opt-out: `AMP_HARNESS_DUMPABLE=1` skips it (#6343). Only for sandboxes that identify a
+/// process's binary through /proc, which fails for a non-dumpable process: under NVIDIA OpenShell
+/// amp-harness then gets no DNS and EACCES on connect. There the environment holds only
+/// OpenShell placeholders, never real secrets, so the hardening protects nothing. Set by
+/// v2/agent-container/openshell/run.sh; never set it for plain Docker.
 #[cfg(target_os = "linux")]
 fn harden_process() {
+    if dumpable_opt_out(std::env::var_os(ENV_DUMPABLE).as_deref()) {
+        eprintln!(
+            "amp-harness: {ENV_DUMPABLE}=1: not marking the process non-dumpable (sandbox mode, e.g. OpenShell)"
+        );
+        return;
+    }
     if let Err(e) = nix::sys::prctl::set_dumpable(false) {
         eprintln!("amp-harness: warning: can't mark the process non-dumpable: {e}");
     }
@@ -269,6 +281,18 @@ fn harden_process() {
 
 #[cfg(not(target_os = "linux"))]
 fn harden_process() {}
+
+/// Opt-out of [`harden_process`]; read before [`take_agent_token`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ENV_DUMPABLE: &str = "AMP_HARNESS_DUMPABLE";
+
+/// Only an explicit `1` or `true` opts out; anything else (unset, empty, `0`) keeps the hardening.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dumpable_opt_out(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
 
 fn main() -> ExitCode {
     harden_process();
@@ -488,8 +512,26 @@ async fn logout(args: ServerArgs) -> Result<(), McpError> {
 mod tests {
     use std::ffi::OsString;
 
-    use super::{Cli, flags_after_subcommand};
+    use super::{Cli, dumpable_opt_out, flags_after_subcommand};
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn only_an_explicit_value_opts_out_of_hardening() {
+        let opt = |v: Option<&str>| dumpable_opt_out(v.map(std::ffi::OsStr::new));
+        assert!(opt(Some("1")));
+        assert!(opt(Some("true")));
+        assert!(opt(Some(" TRUE ")));
+        for keep in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("yes"),
+            Some("2"),
+        ] {
+            assert!(!opt(keep), "{keep:?} must keep the process non-dumpable");
+        }
+    }
 
     #[test]
     fn cli_definition_is_valid() {

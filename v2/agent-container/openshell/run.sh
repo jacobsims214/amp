@@ -44,14 +44,14 @@
 # amp provider, `openshell sandbox upload` the token file and start the entrypoint with
 # `sandbox exec` and AMP_AGENT_TOKEN_FILE (--upload can't be combined with a main command yet).
 #
-# KNOWN LIMITATION (OpenShell v0.1.11, found in #6291): amp-harness marks itself non-dumpable
-# at start (PR_SET_DUMPABLE 0, #6333, so agents can't read its /proc/<pid>/environ). OpenShell
-# identifies the calling binary through /proc, and for a non-dumpable process that fails: its DNS
-# lookups get "Temporary failure in name resolution" and connect() gets EACCES, so amp-harness
-# reaches neither AMP nor the model APIs (serve stays `ready`, amp `offline`). Reproduced with
-# python: same sandbox, getaddrinfo/connect work, then fail right after prctl(PR_SET_DUMPABLE, 0).
-# git, gh and curl are unaffected. Needs an amp-harness opt-out (under OpenShell the environment
-# holds only placeholders, so the hardening buys nothing there).
+# Non-dumpable hardening (found in #6291, fixed in #6343): amp-harness normally marks itself
+# non-dumpable at start (PR_SET_DUMPABLE 0, #6333, so agents can't read its /proc/<pid>/environ).
+# OpenShell identifies the calling binary through /proc, and for a non-dumpable process that
+# fails: DNS gets "Temporary failure in name resolution" and connect() gets EACCES, so
+# amp-harness would reach neither AMP nor the model APIs. Here the environment holds only
+# placeholders, so the hardening protects nothing: the sandbox is started with
+# AMP_HARNESS_DUMPABLE=1, which skips it (amp-harness logs one line saying so). Don't set it for
+# plain Docker, where the environment holds real secrets.
 #
 # Entrypoint. OpenShell replaces the image's ENTRYPOINT with its own supervisor and runs the
 # command after `--` as the sandbox's main process, so the image's tini + amp-agent-entrypoint
@@ -166,7 +166,8 @@ up() {
 	[ -z "${GH_TOKEN:-}" ] || import_and_create "$here/providers/github.yaml" github GH_TOKEN
 
 	# --- plain (non-secret) configuration --------------------------------------------------
-	local envs=(--env "AMP_URL=${amp_url}")
+	# AMP_HARNESS_DUMPABLE=1: OpenShell can't attribute a non-dumpable amp-harness (see header).
+	local envs=(--env "AMP_URL=${amp_url}" --env "AMP_HARNESS_DUMPABLE=1")
 	[ -z "${AMP_PROJECT_ID:-}" ] || envs+=(--env "AMP_PROJECT_ID=${AMP_PROJECT_ID}")
 	for p in GIT_REPO_URL GIT_REF GIT_USER_NAME GIT_USER_EMAIL GIT_USERNAME AMP_HARNESS_MODEL \
 		AMP_HARNESS_ROLE AMP_HARNESS_PROFILE AMP_HARNESS_LABEL AMP_HARNESS_STOP_TIMEOUT \
