@@ -11,17 +11,16 @@
  * - the shell's notices ("Stopped.", errors) as it phrases them; nothing for a completed run;
  * - the dock: the worker summary line (with a row per live worker; the sheet holds the rest), the
  *   working line with its timer (and the retry countdown), the queue, the message box with Send
- *   and Stop in one row, and the status line. Every dock row is `shrink-0`: the transcript is the
+ *   and Stop in one row (Composer.tsx), and the status line. Every dock row is `shrink-0`: the transcript is the
  *   only region that gives and takes, so a tall dock squeezes the chat, never the other way round.
  *
  * Everything from the harness is untrusted: text is shown as text or through SafeMarkdown,
  * never as HTML.
  */
 import { useEffect, useId, useRef, useState } from 'react'
-import { Check, ChevronRight, ChevronUp, Loader2, Minus, ShieldAlert, Square, TriangleAlert, X } from 'lucide-react'
+import { Check, ChevronRight, ChevronUp, Loader2, Minus, ShieldAlert, TriangleAlert, X } from 'lucide-react'
 import { composing, useDialogFocus } from '../../hooks/useDialogFocus'
 import { SafeMarkdown } from './SafeMarkdown'
-import { promptProblem } from '../../remote/envelope'
 import { formatCost, sessionTokens, type Block, type Outgoing, type Totals, type TranscriptItem } from '../../remote/session'
 import {
   WORKER_TOOLS, clean, formatElapsed, formatSpan, latestSentence, parseArgs, resultDetail, resultSummary,
@@ -253,6 +252,14 @@ export function TranscriptRow({ item, now, myDeviceId = null }: { item: Transcri
           <span>Untrusted data from the relay was dropped ({item.verdict.replace(/_/g, ' ')}).</span>
         </div>
       )
+    case 'command':
+      // A slash command this device ran and what it printed (5.9.2): untrusted plain text, under the command.
+      return (
+        <div className="grid gap-1 min-w-0" data-testid="command-output">
+          <span className="font-mono text-[12px] font-semibold text-ink-2 truncate">{item.text}</span>
+          <pre className="m-0 p-2 bg-surface border border-line font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words max-h-96 overflow-auto text-ink">{item.output}</pre>
+        </div>
+      )
   }
 }
 
@@ -266,9 +273,9 @@ export function OutgoingRow({ out }: { out: Outgoing }) {
   const bad = out.state === 'refused' || out.state === 'failed' || out.state === 'no_answer'
   return (
     <div className="flex flex-col items-end" data-testid="outgoing">
-      {out.text && <div className={`max-w-[min(85%,680px)] px-3 py-2 text-[14px] leading-6 whitespace-pre-wrap break-words border ${bad ? 'border-danger bg-surface text-ink' : 'border-line-str bg-surface-3 text-ink-2'}`}>{out.text}</div>}
+      {out.text && <div className={`max-w-[min(85%,680px)] px-3 py-2 ${out.op === 'slash' ? 'font-mono text-[13px]' : 'text-[14px]'} leading-6 whitespace-pre-wrap break-words border ${bad ? 'border-danger bg-surface text-ink' : 'border-line-str bg-surface-3 text-ink-2'}`}>{out.text}</div>}
       <span className={`text-[11px] mt-1 ${bad ? 'text-danger-ink' : 'text-ink-3'}`}>
-        {out.op !== 'prompt' && `${out.op === 'stop' ? 'Stop' : 'Disconnect'}: `}{bad && out.problem ? out.problem : OUT_LABEL[out.state]}
+        {out.op === 'stop' ? 'Stop: ' : out.op === 'detach' ? 'Disconnect: ' : ''}{bad && out.problem ? out.problem : OUT_LABEL[out.state]}
       </span>
     </div>
   )
@@ -667,62 +674,8 @@ export function PresenceBadge({ online, connection }: { online: boolean | null; 
   )
 }
 
-export function Composer({ disabled, disabledReason, busy, queued = 0, online, onSend, onStop, safeArea = false }: {
-  disabled: boolean; disabledReason: string | null; busy: boolean
-  /** Messages already waiting behind the running one, for the reason line. */
-  queued?: number
-  online: boolean; onSend: (text: string) => void; onStop: () => void
-  /** True when the composer is the bottom dock row (keyboard up): it then carries the phone's
-   *  safe-area inset, which otherwise sits on the status line below it (audit #3026 F6). */
-  safeArea?: boolean
-}) {
-  const [text, setText] = useState('')
-  const [problem, setProblem] = useState<string | null>(null)
-  const submit = () => {
-    const p = promptProblem(text)
-    if (p) { setProblem(p); return }
-    setProblem(null)
-    onSend(text)
-    setText('')
-  }
-  // One line above the row saying what a press will do (the mockup's dock note): why this message
-  // queues, or why it cannot be sent at all. Nothing when a plain message simply sends.
-  const reason = disabled ? disabledReason
-    : busy ? `Agent busy — your message joins the queue${queued > 0 ? ` (${queued} ahead)` : ''}.`
-    : null
-  return (
-    // `shrink-0`: the transcript is the dock's only flexible row (audit F2), so a tall dock never
-    // squeezes the chat and the chat never squeezes the rows you type and steer with.
-    <div className={`shrink-0 border-t border-line bg-surface px-safe-3 sm:px-safe-5 pt-2 pb-2.5 grid gap-1.5${safeArea ? ' pb-[calc(0.625rem+env(safe-area-inset-bottom))]' : ''}`} data-testid="composer">
-      {reason && <p className="m-0 px-0.5 text-[11px] text-ink-3" data-testid="composer-reason">{reason}</p>}
-      <form className="flex gap-2 items-end" onSubmit={e => { e.preventDefault(); submit() }}>
-        <label htmlFor="remote-message" className="sr-only">Message</label>
-        {/* Never user-resizable (audit F5): `resize-none` beats preflight's `textarea{resize:vertical}`
-            (it sits in the utilities layer, which is ordered after base) and `.amp-input` sets no
-            `resize` of its own, so no UA grip can appear — computed `resize` is `none` in Chromium at
-            390 and 1200 px. `field-sizing-content` grows the box with what is typed, capped at 12rem,
-            so the box no longer changes height on the first keystroke; when the composer is blocked
-            the placeholder is left empty, because the reason above the row already says why. */}
-        <textarea id="remote-message" rows={1} value={text} disabled={disabled}
-          placeholder={disabled ? '' : 'Message the agent…'}
-          onChange={e => setText(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit() } }}
-          className="amp-input flex-1 min-w-0 resize-none field-sizing-content min-h-[42px] max-h-48 !text-[16px] sm:!text-[14px] leading-6 py-2" />
-        <button type="submit" className="amp-btn amp-btn-primary h-[42px] shrink-0" disabled={disabled}>{busy ? 'Queue' : 'Send'}</button>
-        {/* Stop rides in the row, not as a full-width bar under it (audit F3: it was the biggest
-            target on the screen, a mis-tap away from Send). Still cheap: enabled whenever the laptop
-            is online, even mid-run (R-M7), and it is never disabled to save space. One glyph in every
-            state — the mockup's solid square — so the button never changes meaning mid-run. */}
-        <button type="button" onClick={onStop} disabled={!online}
-          className="amp-btn amp-btn-accent h-[42px] w-[42px] shrink-0 px-0" aria-label="Stop the agent"
-          title={online ? 'Stop the agent' : 'The laptop is offline, so it cannot be stopped from here'} data-testid="stop-inline">
-          <Square size={14} fill="currentColor" strokeWidth={0} aria-hidden="true" />
-        </button>
-      </form>
-      {problem && <p className="m-0 text-[12px] text-danger-ink" role="alert">{problem}</p>}
-    </div>
-  )
-}
+// The message box (and its `/` menu) lives in Composer.tsx (#6267); re-exported so the page's imports stay put.
+export { Composer } from './Composer'
 
 export function Banner({ tone, children }: { tone: 'danger' | 'warn' | 'info'; children: React.ReactNode }) {
   const cls = tone === 'danger' ? 'border-danger text-danger-ink' : tone === 'warn' ? 'border-warning text-warning-ink' : 'border-line-str text-ink-2'

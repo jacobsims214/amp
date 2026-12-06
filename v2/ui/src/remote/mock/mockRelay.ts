@@ -12,7 +12,8 @@ import { pairingLinkFor } from '../pairingLink'
 import type { RemoteDeps } from '../remote-context'
 import { RelayError, type EventStreamHandlers, type RelayTransport } from '../transport'
 import type {
-  ChatEvent, CommandEnvelope, HarnessPin, HelloBody, HistoryBody, PromptBody, QueueItem, RelayFrame, SessionDetail, SessionStatus, SessionSummary,
+  ChatEvent, CommandEnvelope, CommandsBody, HarnessPin, HelloBody, HistoryBody, PromptBody, QueueItem, RelayFrame, SessionDetail, SessionStatus,
+  SessionSummary, SlashBody,
 } from '../types'
 
 export const MOCK_SIG = 'mock-signature'
@@ -66,6 +67,22 @@ export interface MockRelayOptions {
    * holds. `answer: 'silent'` never answers (the 10 s timer), `'refuse'` refuses every request.
    */
   history?: { entries: ChatEvent[][]; pageEntries?: number; answer?: 'page' | 'silent' | 'refuse' }
+  /** Advertise `slash` and send this `commands` event after the hello (5.9.1); `true`: MOCK_COMMANDS. */
+  slash?: CommandsBody | boolean
+}
+
+/** A harness's `commands` event (5.9.1, 5.9.3): the remote-safe commands and the local-only names. */
+export const MOCK_COMMANDS: CommandsBody = {
+  commands: [
+    { name: 'compact', usage: '/compact [instructions]', summary: 'Summarise older turns to free up context', args: 'optional' },
+    { name: 'model', usage: '/model [provider/model]', summary: 'List the models, or switch this chat\'s model', args: 'optional' },
+    { name: 'ticket', usage: '/ticket [id|none]', summary: 'Show, switch or clear the current ticket', args: 'optional' },
+    { name: 'plan', usage: '/plan', summary: 'Plan approval state, epics and stories', args: 'none' },
+    { name: 'questions', usage: '/questions', summary: 'Open ticket questions', args: 'none' },
+    { name: 'usage', usage: '/usage', summary: 'Tokens and cost for this session', args: 'none' },
+    { name: 'workers', usage: '/workers', summary: 'The workers panel, as text', args: 'none' },
+  ],
+  local_only: ['connect', 'remote', 'server', 'config', 'sessions', 'quit', 'exit', 'q', 'open', 'worker', 'close', 'help', '?', 'abort', 'stop'],
 }
 
 /** Old turns for the mock's session file: `n` question-and-answer pairs, entry ids `hm_`/`hp_` (6.6.1). */
@@ -131,6 +148,9 @@ export class MockRelay {
   private buffer: { seq: number; wire: string }[] = []
   private listeners = new Set<Listener>()
   private hello: string | null = null
+  private commandsWire: string | null = null
+  /** The `commands` the fake harness sends (5.9.1); null: `slash` not advertised. */
+  readonly commands: CommandsBody | null
   private status: string | null = null
   private statusBody: SessionStatus = baseStatus()
   private queue: (QueueItem & { text: string })[] = []
@@ -156,13 +176,15 @@ export class MockRelay {
     this.others = opts.others ?? []
     if (opts.status) this.statusBody = { ...this.statusBody, ...opts.status }
     this.history = opts.history ?? null
+    this.commands = opts.slash === true ? MOCK_COMMANDS : opts.slash || null
     const hello: HelloBody = {
       harness: { harness_id: MOCK_HARNESS_ID, harness_pub: MOCK_HARNESS_PUB, host: 'jacobs-mbp', os: 'macos', version: '0.4.0' },
-      user_id: 1001, ops: opts.history ? ['prompt', 'stop', 'detach', 'history'] : ['prompt', 'stop', 'detach'],
+      user_id: 1001, ops: ['prompt', 'stop', 'detach', ...(opts.history ? ['history'] : []), ...(this.commands ? ['slash'] : [])],
       started_at_ms: Date.now() - 3_600_000, expires_at_ms: null, idle_timeout_s: null,
       status: this.statusBody,
     }
     this.emit('hello', hello)
+    if (this.commands) this.emit('commands', this.commands)
     if (opts.stream) for (const e of opts.stream) this.emit('chat_event', e.event, null, e.at_ms)
     else if (opts.seed) {
       // A little time between the seeded events, so durations read like a real run.
@@ -212,6 +234,7 @@ export class MockRelay {
     const wire = JSON.stringify(env)
     if (op === 'hello') this.hello = wire
     if (op === 'status') this.status = wire
+    if (op === 'commands') this.commandsWire = wire
     if (op === 'chat_event') this.liveChat.push(body as ChatEvent)
     // A history page is never put in the ring (6.6.6): only the viewers attached now get it.
     if (op !== 'history_page') this.buffer.push({ seq: env.seq, wire })
@@ -244,6 +267,7 @@ export class MockRelay {
       oldest_seq: this.buffer[0]?.seq ?? null, latest_seq: this.buffer.at(-1)?.seq ?? null }) })
     if (this.hello) fn({ event: 'snapshot', data: this.hello })
     if (this.status) fn({ event: 'snapshot', data: this.status })
+    if (this.commandsWire) fn({ event: 'snapshot', data: this.commandsWire })
     for (const b of this.buffer) if (fromSeq == null || b.seq >= fromSeq) fn({ event: 'envelope', data: b.wire })
     this.listeners.add(fn)
     return () => { this.listeners.delete(fn) }
@@ -284,6 +308,8 @@ export class MockRelay {
         this.chat({ type: 'notice', level: 'info', code: 'stopped', text: 'Stopped.' })
         if (wasRunning) this.chat({ type: 'run_end', run_id: wasRunning, outcome: 'aborted', error: null })
         this.setBusy(false)
+      } else if (env.op === 'slash' && this.commands) {
+        this.answerSlash(env, env.body as SlashBody)
       } else if (env.op === 'history' && this.history) {
         this.answerHistory(env, env.body as HistoryBody)
       } else if (env.op === 'detach') {
@@ -291,6 +317,44 @@ export class MockRelay {
         this.emit('bye', { reason: 'detached' })
       }
     }, 0)
+  }
+
+  /** 5.9.2, roughly as the harness does: refuses what isn't listed, `busy` for an idle-only command
+   *  mid-run, `started` for compact (then the compaction events), `done` with `output` for the rest. */
+  private answerSlash(env: CommandEnvelope, body: SlashBody) {
+    const ref = { device_id: env.device_id, seq: env.seq }
+    const refuse = (code: string, message: string) => this.emit('refused', { ref, op: 'slash', code, message, last_seq: null }, env.device_id)
+    const ack = (result: 'started' | 'done', output: string | null) =>
+      this.emit('ack', { ref, op: 'slash', result, prompt_id: null, queue_position: null, output }, env.device_id)
+    const { name, args } = body
+    if (this.commands!.local_only.includes(name)) return refuse('local_only', `/${name} works only at the laptop.`)
+    if (!this.commands!.commands.some(c => c.name === name)) return refuse('unknown_command', `Unknown command /${name}.`)
+    const idleOnly = name === 'compact' || (name === 'model' && args != null)
+    if (idleOnly && this.running) return refuse('busy', 'A run is in progress.')
+    this.chat({ type: 'notice', level: 'info', code: 'remote_slash', text: `/${name}${args ? ` ${args.slice(0, 80)}` : ''} (from ${MOCK_DEVICE_NAME})` })
+    const s = this.statusBody
+    switch (name) {
+      case 'compact':
+        ack('started', null)
+        this.chat({ type: 'compaction', active: true, manual: true })
+        this.runTimers.push(setTimeout(() => this.chat({ type: 'compaction', active: false, manual: true }), this.stepMs * 8))
+        return
+      case 'usage':
+        return ack('done', `Session usage\n  input        48,210 tokens\n  output        6,904 tokens\n  cache read  212,330 tokens\n  cost         $${((s.cost_usd_micros ?? 0) / 1e6).toFixed(2)}\n  context      ${s.context_pct ?? 0}% (auto-compacts at 85%)`)
+      case 'model':
+        if (args) {
+          this.statusBody = { ...s, model: args }
+          this.emit('status', this.statusBody)
+          return ack('done', `Model set to ${args} for this chat.`)
+        }
+        return ack('done', `Models for this chat (current: ${s.model ?? 'none'})\n  anthropic/claude-opus-5-5\n  anthropic/claude-sonnet-5\n  openai/gpt-5.5`)
+      case 'ticket':
+        if (args === 'none') { this.statusBody = { ...s, ticket_id: null, ticket_name: null }; this.emit('status', this.statusBody); return ack('done', 'Ticket cleared.') }
+        if (args) return ack('done', `Ticket #${args} not found in project ${s.project?.name ?? '?'}.`)
+        return ack('done', s.ticket_id != null ? `Current ticket: #${s.ticket_id} ${s.ticket_name ?? ''}`.trim() : 'No current ticket.')
+      default:
+        return ack('done', `/${name}: nothing to show in the mock.`)
+    }
   }
 
   /** 6.6.4/6.6.5: the latest page is the newest `pageEntries` file entries plus the live chat; older
@@ -479,7 +543,7 @@ export function devMockDeps(kind: string = '1', stream?: { at_ms: number; event:
   const relay = replay
     ? new MockRelay({ stream: replay, others, online: !opts.offline, status: { model: 'faux/faux-1', context_pct: 4, cost_usd_micros: 177_000,
         project: { id: 158, name: 'QA 2365 plan' }, ticket_id: 514, branch: 'remote-m1', workers_running: opts.scene === 'workers' ? 2 : 0 } })
-    : new MockRelay({ seed: true, others, history: { entries: historyEntries(12), pageEntries: 6 } })
+    : new MockRelay({ seed: true, others, history: { entries: historyEntries(12), pageEntries: 6 }, slash: true })
   // Stopped inside a run (a cut replay, the worker scene): the fake harness is busy.
   const open = replay?.reduce<string | null>((run, e) => e.event.type === 'run_start' ? e.event.run_id : e.event.type === 'run_end' ? null : run, null)
   if (open) relay.markRunning(open)

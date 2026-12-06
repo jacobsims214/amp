@@ -12,7 +12,7 @@ import { RelayError } from './transport'
 import { isSessionEnded } from '../lib/session'
 import { forgetPairingLink, pairingLinkFor, type PairingLink } from './pairingLink'
 import { initialSessionState, refusalText, sessionReducer, type SessionState } from './session'
-import type { CommandBody, CommandOp, HarnessPin, RefusedBody, SessionDetail } from './types'
+import type { CommandBody, CommandOp, CommandsBody, HarnessPin, RefusedBody, SessionDetail, SlashBody } from './types'
 
 /** Reopen the stream after this long without a byte (keepalives come every 20 s). */
 export const SILENCE_MS = 60_000
@@ -179,6 +179,10 @@ export function useRemoteSession(sessionId: string) {
 
   const sendPrompt = useCallback((text: string) => sendCommand('prompt', { text, client_msg_id: newClientMsgId() }, text), [sendCommand])
   const stop = useCallback(() => sendCommand('stop', {}), [sendCommand])
+  /** A `slash` command (5.9.2), built by `slashIntent`; `text` is the line as typed, shown with its output. */
+  const sendSlash = useCallback((body: SlashBody, text: string) => sendCommand('slash', body, text), [sendCommand])
+  /** Output this page produced itself (`/help`, 5.9.1), shown as a command's output. */
+  const showLocal = useCallback((text: string, output: string) => dispatch({ type: 'local_command', text, output }), [])
 
   // ── History (6.6) ─────────────────────────────────────────────────────────
   // A `history` command shows no outgoing row: its answer is a `history_page` (or a `refused`), and
@@ -351,5 +355,9 @@ export function useRemoteSession(sessionId: string) {
     }
   }, [transport, sessionId, deviceId, sendCommand])
 
-  return { phase, state, sendPrompt, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
+  // What the composer may run (5.9.1): null when the harness doesn't advertise `slash` (a typed `/…` is
+  // then prompt text, as with an older harness); an empty list until its `commands` event arrives.
+  const commands: CommandsBody | null = opAdvertised(state.hello, 'slash') ? (state.commands ?? { commands: [], local_only: [] }) : null
+
+  return { phase, state, sendPrompt, sendSlash, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
 }

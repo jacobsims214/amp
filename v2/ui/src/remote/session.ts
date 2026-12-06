@@ -4,7 +4,7 @@
  * outgoing commands. Pure, so it is tested without React.
  */
 import type {
-  AckBody, ByeBody, ChatEvent, CommandOp, Envelope, EventVerdict, HelloBody, HistoryPageBody, PairResultBody, QueueItem, RefusedBody, RelayFrame,
+  AckBody, ByeBody, ChatEvent, CommandOp, CommandsBody, Envelope, EventVerdict, HelloBody, HistoryPageBody, PairResultBody, QueueItem, RefusedBody, RelayFrame,
   SessionStatus, Usage, WorkerInfo,
 } from './types'
 
@@ -27,6 +27,9 @@ export type TranscriptItem =
   | { kind: 'retry'; key: string; attempt: number; max_retries: number; delay_ms: number; error: string; at: number }
   | { kind: 'gap'; key: string }
   | { kind: 'security'; key: string; verdict: EventVerdict }
+  /** A slash command this device ran and what it printed (`ack.output`, 5.9.2), or `/help` drawn here.
+   *  Only this device sees it: the harness's `remote_slash` notice is what every viewer gets. */
+  | { kind: 'command'; key: string; text: string; output: string; at: number }
 
 /** All the text of one kind in an assistant message. */
 export const blockText = (a: { blocks: Block[] }, kind: Block['kind']) => a.blocks.filter(b => b.kind === kind).map(b => b.text).join('')
@@ -103,12 +106,15 @@ export interface SessionState {
   helloSeq: number
   statusSeq: number
   history: HistoryState
+  /** The latest `commands` event (5.9.1), and the seq it came in (an older one is ignored, like status). */
+  commands: CommandsBody | null
+  commandsSeq: number
 }
 
 export const initialSessionState: SessionState = {
   hello: null, status: null, items: [], queue: [], workers: [], outgoing: [], online: null,
   connection: 'connecting', running: null, runStartedAt: null, totals: noTotals, workersAt: null, compaction: null, ended: null, versionMismatch: false, lastAppliedSeq: 0,
-  helloSeq: 0, statusSeq: 0, history: initialHistory,
+  helloSeq: 0, statusSeq: 0, history: initialHistory, commands: null, commandsSeq: 0,
 }
 
 export type SessionAction =
@@ -131,6 +137,8 @@ export type SessionAction =
   | { type: 'history_request'; seq: number; before: string | null }
   /** It couldn't be sent, or nothing answered it in 10 s (`problem` null). */
   | { type: 'history_failed'; seq: number; problem: string | null }
+  /** A command answered by this page itself (`/help`, 5.9.1): shown like a slash command's output. */
+  | { type: 'local_command'; text: string; output: string }
 
 let keyCounter = 0
 const nextKey = (p: string) => `${p}-${++keyCounter}`
@@ -148,6 +156,10 @@ export function refusalText(code: string, message?: string | null): string {
     too_large: 'That message is too large.',
     history_unavailable: 'The laptop couldn\'t read its session file.',
     bad_cursor: 'The laptop didn\'t recognise where to continue from.',
+    local_only: 'That command works only at the laptop.',
+    unknown_command: 'The laptop doesn\'t know that command.',
+    invalid_args: 'The laptop doesn\'t take that argument for this command.',
+    busy: 'The agent is busy. Try that command again when the run ends.',
   }
   return known[code] ?? (message ? message : `The laptop refused it (${code}).`)
 }
@@ -303,6 +315,18 @@ function applyHelloOrStatus(s: SessionState, env: Envelope): SessionState {
   return { ...s, hello, helloSeq: env.seq, ...(newer ? { status: hello.status!, statusSeq: env.seq } : {}) }
 }
 
+/** A `commands` event or snapshot (5.9.1). Malformed rows are dropped; an older one than shown is ignored. */
+function applyCommands(s: SessionState, env: Envelope): SessionState {
+  if (env.seq < s.commandsSeq) return s
+  const b = env.body as Partial<CommandsBody> | null
+  const commands = (Array.isArray(b?.commands) ? b.commands : [])
+    .filter(c => c && typeof c.name === 'string' && typeof c.usage === 'string' && typeof c.summary === 'string'
+      && (c.args === 'none' || c.args === 'optional' || c.args === 'required'))
+    .slice(0, 64)
+  const local_only = (Array.isArray(b?.local_only) ? b.local_only : []).filter((n): n is string => typeof n === 'string').slice(0, 64)
+  return { ...s, commands: { commands, local_only }, commandsSeq: env.seq }
+}
+
 function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): SessionState {
   const base = { ...s, lastAppliedSeq: env.seq }
   switch (env.op) {
@@ -314,7 +338,11 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
     case 'ack': {
       const b = env.body as AckBody
       if (!myDeviceId || env.device_id !== myDeviceId || b.ref?.device_id !== myDeviceId) return base
-      return { ...base, outgoing: base.outgoing.map(o => o.seq === b.ref.seq
+      // A slash command that printed: its output goes under the command it ran (5.9.2), for this device only.
+      const out = base.outgoing.find(o => o.seq === b.ref.seq)
+      const printed = out?.op === 'slash' && typeof b.output === 'string' && b.output.trim() !== ''
+        ? [{ kind: 'command' as const, key: nextKey('c'), text: out.text ?? `/${b.op}`, output: b.output, at: env.ts }] : []
+      return { ...base, items: printed.length ? [...base.items, ...printed] : base.items, outgoing: base.outgoing.map(o => o.seq === b.ref.seq
         ? { ...o, state: b.result, prompt_id: b.prompt_id ?? o.prompt_id, problem: null } : o)
         // stop/detach results need no placeholder once answered
         .filter(o => !(o.seq === b.ref.seq && o.op !== 'prompt')) }
@@ -334,6 +362,8 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
       return { ...base, ended: { reason: (env.body as ByeBody).reason ?? 'harness_ended' } }
     case 'history_page':
       return applyHistoryPage(base, env, myDeviceId)
+    case 'commands':
+      return applyCommands(base, env)
     case 'pair_result': {
       // This device's own pairing is handled by the pairing screen (usePairing). Here, tell
       // the reader when the laptop accepted another device, so a pairing they didn't make shows.
@@ -394,7 +424,8 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
       return { ...s, lastAppliedSeq: Math.max(s.lastAppliedSeq, a.seq) }
     case 'snapshot':
       // Snapshots restore the status bar; they never move lastAppliedSeq (5.7).
-      return a.env.op === 'hello' || a.env.op === 'status' ? applyHelloOrStatus(s, a.env) : s
+      return a.env.op === 'hello' || a.env.op === 'status' ? applyHelloOrStatus(s, a.env)
+        : a.env.op === 'commands' ? applyCommands(s, a.env) : s
     case 'relay': {
       const f = a.frame
       if (f.type === 'attached') return { ...s, online: f.online, connection: 'live' }
@@ -428,7 +459,7 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
         if (it.kind === 'tool' && !it.result && it.endedAt == null) return { ...it, endedAt: a.ts }
         return it
       })
-      return { ...s, items, running: null, runStartedAt: null, compaction: null, lastAppliedSeq: a.seq - 1, helloSeq: 0, statusSeq: 0,
+      return { ...s, items, running: null, runStartedAt: null, compaction: null, lastAppliedSeq: a.seq - 1, helloSeq: 0, statusSeq: 0, commandsSeq: 0,
         history: { ...s.history, wanted: true } }
     }
     case 'history_wanted':
@@ -436,6 +467,8 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
     case 'history_request':
       return { ...s, history: { ...s.history, wanted: a.before === null ? false : s.history.wanted,
         loading: a.before === null ? 'latest' : 'older', pendingSeq: a.seq, error: null } }
+    case 'local_command':
+      return { ...s, items: [...s.items, { kind: 'command', key: nextKey('c'), text: a.text, output: a.output, at: Date.now() }] }
     case 'history_failed': {
       const h = s.history
       if (a.seq !== h.pendingSeq) return s
