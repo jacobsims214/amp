@@ -1217,6 +1217,10 @@ STOPSIGNAL SIGTERM
 
 `--start-period` covers the first registration; `--retries` rides out a short AMP restart.
 
+**In a container:** the AMP agent image runs `serve` configured from environment variables, with
+secrets as mounted files, compose and OpenShell setups, and published multi-arch images. See
+[`v2/agent-container/README.md`](../agent-container/README.md).
+
 ## Chat (M2-7)
 
 ```sh

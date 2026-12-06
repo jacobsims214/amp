@@ -18,9 +18,17 @@
 # give the container a few seconds more; the image default of 7 fits Docker's default 10 s):
 #
 #   docker run -d --name amp-agent --stop-timeout 30 -e AMP_HARNESS_STOP_TIMEOUT=25 \
-#     -e AMP_URL=https://amp.example.com -e AMP_AGENT_TOKEN=aat_... -e AMP_PROJECT_ID=2 \
-#     -e OPENROUTER_API_KEY=... -e GIT_REPO_URL=https://github.com/org/repo.git -e GH_TOKEN=... \
+#     -e AMP_URL=https://amp.example.com -e AMP_PROJECT_ID=2 \
+#     -v ./secrets/amp_agent_token:/run/secrets/amp_agent_token:ro \
+#     -e AMP_AGENT_TOKEN_FILE=/run/secrets/amp_agent_token \
+#     -v ./secrets/openrouter_api_key:/run/secrets/openrouter_api_key:ro \
+#     -e OPENROUTER_API_KEY_FILE=/run/secrets/openrouter_api_key \
+#     -e GIT_REPO_URL=https://github.com/org/repo.git \
+#     -v ./secrets/gh_token:/run/secrets/gh_token:ro -e GH_TOKEN_FILE=/run/secrets/gh_token \
 #     -v amp-agent-state:/data/state -v amp-agent-work:/workspace amp-agent:local
+#
+# Secrets go in as mounted files (*_FILE), never `-e NAME=secret`: an -e value stays readable in
+# /proc/1/environ by the agent's own tool calls. See agent-container/README.md.
 #
 # Corporate / VPN CAs: drop *.pem / *.crt into v2/certs/ (gitignored) before building; they are
 # trusted in both stages, as in amp-api/Dockerfile.
