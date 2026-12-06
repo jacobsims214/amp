@@ -1,0 +1,104 @@
+# OpenShell sandbox policy for the AMP agent image (v2/agent-container, #6291, epic 258).
+#
+# Used by ./run.sh, which renders the two AMP placeholders ({{AMP_HOST}}, {{AMP_PORT}}) from
+# AMP_URL and passes the result to `openshell sandbox create --policy`. Schema:
+# https://docs.nvidia.com/openshell/latest/how-it-works/policies/schema (OpenShell v0.1.11+).
+#
+# What it allows, and nothing else (egress is deny-by-default):
+#   - amp-harness -> AMP (MCP at /mcp, the relay at /relay/v1/..., the REST API): any method.
+#   - amp-harness -> the model providers it ships with: OpenRouter, Anthropic.
+#   - git / gh   -> github.com (clone, fetch, push) and api.github.com (REST + GraphQL).
+# Credentials are NOT in this file and never in the sandbox: they are OpenShell providers
+# (./providers/*.yaml) whose placeholders the supervisor swaps for the real value only on a
+# request to the matching host. See run.sh's header for how the AMP agent token rides on that.
+#
+# Binary matching: a rule applies to the executable that opens the connection or any of its
+# parents. amp-harness is the process that talks to AMP and the model APIs; its bash tool calls
+# are its children, so they match the amp-harness rules too (that is how OpenShell scopes by
+# ancestry, see the network-rules docs). git-remote-https matches through its git parent.
+#
+# Loopback is never an allowed destination: an AMP on the gateway host is reached as
+# host.openshell.internal, which run.sh substitutes for localhost/127.0.0.1 in AMP_URL.
+
+version: 1
+
+filesystem_policy:
+  # The image's WORKDIR (/workspace) is the sandbox workspace (Docker driver); include it.
+  include_workdir: true
+  read_only:
+    - /usr
+    - /lib
+    - /etc
+    - /opt
+  read_write:
+    - /workspace # AMP_WORKSPACE default: the cloned repo and .amp.json
+    - /data # XDG_STATE_HOME=/data/state (sessions, remote session record), XDG_CONFIG_HOME=/data/config
+    - /home/agent # ~/.gitconfig (credential helper), caches of git/gh/npm/go
+    - /tmp
+
+landlock:
+  # Docker Desktop's LinuxKit kernel (6.12) has Landlock ABI >= 3; refuse to start without it
+  # rather than run with no filesystem rules.
+  compatibility: hard_requirement
+
+process:
+  # The image's `agent` user (uid/gid 1000). OpenShell rejects root.
+  run_as_user: "1000"
+  run_as_group: "1000"
+
+network_policies:
+  amp:
+    name: AMP (MCP, relay, API)
+    endpoints:
+      - host: "{{AMP_HOST}}"
+        port: {{AMP_PORT}}
+        protocol: rest
+        enforcement: enforce
+        access: full
+    binaries:
+      - path: /usr/local/bin/amp-harness
+
+  model_providers:
+    name: Model providers (amp-harness built-in roster)
+    endpoints:
+      - host: openrouter.ai
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: api.anthropic.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/local/bin/amp-harness
+
+  github:
+    name: GitHub (git transport + API)
+    endpoints:
+      # Git smart HTTP: GET info/refs, POST git-upload-pack (fetch) and git-receive-pack (push).
+      - host: github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: "**" }
+          - allow: { method: HEAD, path: "**" }
+          - allow: { method: POST, path: "/**/git-upload-pack" }
+          - allow: { method: POST, path: "/**/git-receive-pack" }
+      - host: api.github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: api.github.com
+        port: 443
+        path: /graphql
+        protocol: graphql
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/bin/git
+      - path: /usr/lib/git-core/git-remote-http # git-remote-https is a link to it
+      - path: /usr/bin/gh

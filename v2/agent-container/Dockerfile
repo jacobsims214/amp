@@ -117,7 +117,10 @@ ENV HOME=/home/agent \
 
 USER agent
 WORKDIR /workspace
-VOLUME ["/workspace", "/data/state"]
+# /workspace is deliberately not a VOLUME: OpenShell's Docker driver uses the WORKDIR as the
+# sandbox workspace and refuses an image whose declared volume masks it ("image-declared volume
+# '/workspace' masks OCI WorkingDir", #6291). With plain Docker, mount it: -v work:/workspace.
+VOLUME ["/data/state"]
 
 # The daemon handles SIGTERM itself (checkpoint, cancel workers, suspend remote, exit 0).
 STOPSIGNAL SIGTERM
