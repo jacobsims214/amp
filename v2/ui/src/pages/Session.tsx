@@ -8,21 +8,23 @@
  */
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { ArrowLeft, MonitorSmartphone, MoreHorizontal, ScanLine, Unplug } from 'lucide-react'
+import { AlertTriangle, ArrowDown, ArrowLeft, History, MonitorSmartphone, MoreHorizontal, RotateCcw, ScanLine, Unplug } from 'lucide-react'
 import { useAuth } from '../hooks/useAuth'
 import { remoteAvailable, useRemote } from '../remote/remote-context'
 import { acceptPairingLink } from '../remote/pairingLink'
 import { useRemoteSession } from '../remote/useRemoteSession'
-import { endReasonText, isBusy } from '../remote/session'
+import { endReasonText, isBusy, type HistoryState, type TranscriptItem } from '../remote/session'
 import type { SessionDetail, SessionStatus } from '../remote/types'
 import { BandLoader } from '../components/brand/BandLoader'
 import { PairingPanel } from '../components/remote/PairingPanel'
 import { ConfirmButton } from '../components/ui/ConfirmButton'
+import { Skeleton } from '../components/ui/Skeleton'
+import { useDelayedFlag } from '../hooks/useDelayedFlag'
 import {
   AmpConnectionBadge, Banner, Composer, HeaderFacts, OutgoingRow, PresenceBadge, QueueStrip, StatusLine, TicketChip, TicketLine, ToolGroup,
   TranscriptRow, WorkerChips, WorkingLine,
 } from '../components/remote/SessionParts'
-import { groupRows, useNow } from '../remote/transcriptView'
+import { groupRows, useNow, type Row } from '../remote/transcriptView'
 
 const SESSION_ID = /^rs_[A-Za-z0-9_-]{22}$/
 
@@ -158,9 +160,28 @@ export function Session() {
 }
 
 function SessionView({ sessionId }: { sessionId: string }) {
-  const { phase, state, sendPrompt, stop, disconnect, paired, retryLoad, canSign } = useRemoteSession(sessionId)
+  const { phase, state, sendPrompt, stop, disconnect, paired, retryLoad, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
+  // Mirrors `stick` for the render: the jump-to-latest pill shows while the reader is away from the bottom.
+  const [atBottom, setAtBottom] = useState(true)
+  /** The last item the reader had seen when they left the bottom: the pill counts what came after it. */
+  const [seenKey, setSeenKey] = useState<string | null>(null)
+  const items = useRef<TranscriptItem[]>(state.items)
+  useLayoutEffect(() => { items.current = state.items })
+  /** Where the reader was when they asked for an older page, so the prepend doesn't move what they see. */
+  const anchor = useRef<{ height: number; top: number } | null>(null)
+  const lastTop = useRef(0)
+  const older = useRef(() => {})
+  useLayoutEffect(() => {
+    older.current = () => {
+      const el = scroller.current
+      const h = state.history
+      if (!el || !historyOn || h.loading || !h.loaded || !h.cursor) return
+      anchor.current = { height: el.scrollHeight, top: el.scrollTop }
+      loadOlder()
+    }
+  })
   const busy = isBusy(state)
   // A phone keyboard covers the bottom of the screen; what it covers should be the rows a person is
   // not using while typing (audit #3026 F2/F6, the approved mockup's keyboard state). Called up here
@@ -169,18 +190,46 @@ function SessionView({ sessionId }: { sessionId: string }) {
   // Live timers (thinking, running calls, workers, the working line, uptime) tick once a second.
   const now = useNow(phase.kind === 'ready')
 
-  // Follow the bottom while the reader is there; leave them alone if they scrolled up.
+  // Follow the bottom while the reader is there; leave them alone if they scrolled up. An older page
+  // lands above what they are reading, so the scroll position moves down by exactly what was added
+  // (6.6.5): rows that arrive below while it loads don't move the reader, so the anchor follows them.
   useLayoutEffect(() => {
     const el = scroller.current
-    if (el && stick.current) el.scrollTop = el.scrollHeight
-  }, [state.items, state.outgoing])
+    if (!el) return
+    if (anchor.current) {
+      if (state.history.loading === 'older') { anchor.current = { height: el.scrollHeight, top: el.scrollTop }; return }
+      el.scrollTop = anchor.current.top + (el.scrollHeight - anchor.current.height)
+      lastTop.current = el.scrollTop
+      anchor.current = null
+      return
+    }
+    if (stick.current) el.scrollTop = el.scrollHeight
+  }, [state.items, state.outgoing, state.history.loading])
   useEffect(() => {
     const el = scroller.current
     if (!el) return
-    const onScroll = () => { stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80 }
+    const onScroll = () => {
+      const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+      stick.current = near
+      setAtBottom(near)
+      setSeenKey(k => near ? null : k ?? items.current.at(-1)?.key ?? '')
+      // Scrolling up into the top loads the next older page (one per arrival at the top, never a loop).
+      const up = el.scrollTop < lastTop.current
+      lastTop.current = el.scrollTop
+      if (up && el.scrollTop < 48) older.current()
+    }
     el.addEventListener('scroll', onScroll, { passive: true })
     return () => el.removeEventListener('scroll', onScroll)
   }, [phase.kind])
+  const jumpToLatest = () => {
+    const el = scroller.current
+    if (!el) return
+    stick.current = true
+    setSeenKey(null)
+    setAtBottom(true)
+    el.scrollTop = el.scrollHeight
+    lastTop.current = el.scrollTop
+  }
 
   if (phase.kind === 'loading') return <Frame title="Remote session"><div className="flex justify-center py-16"><BandLoader label="Connecting to the session" /></div></Frame>
   if (phase.kind === 'not_found') return <Message title="No such session"><p className="m-0">It may have ended, or it belongs to someone else. Only the person who started a session can open it.</p></Message>
@@ -221,6 +270,12 @@ function SessionView({ sessionId }: { sessionId: string }) {
   const composerDisabled = disabledReason !== null
   const visibleOutgoing = state.outgoing.filter(o => o.state !== 'queued')
   const rows = groupRows(state.items)
+  const history = state.history
+  // The first row that arrived live (after the history the laptop sent) carries the "Live" divider.
+  const liveRow = history.loaded && history.count > 0 ? firstRowFrom(rows, state.items, history.count) : null
+  const seenAt = seenKey === null ? -1 : state.items.findIndex(it => it.key === seenKey)
+  const newCount = !atBottom && seenAt >= 0 ? state.items.length - 1 - seenAt : 0
+  const waitingForHistory = historyOn && !history.loaded && (history.loading === 'latest' || (history.wanted && !history.error))
   // A retry shows while it is the latest thing that happened in the run (the TUI's status slot).
   const lastItem = state.items.at(-1)
   const retry = busy && lastItem?.kind === 'retry' ? lastItem : null
@@ -247,16 +302,33 @@ function SessionView({ sessionId }: { sessionId: string }) {
 
       {/* The one region that grows and shrinks: every dock row below is `shrink-0`, so the chat takes
           whatever the dock leaves (audit #3026 F2: the transcript was the row that lost every fight). */}
-      <div ref={scroller} className="flex-1 min-h-0 overflow-y-auto" aria-label="Transcript" aria-live="polite" data-testid="transcript">
+      <div ref={scroller} className="flex-1 min-h-0 overflow-y-auto overscroll-contain" aria-label="Transcript" aria-live="polite" data-testid="transcript">
         <div className="max-w-[860px] mx-auto px-3 sm:px-5 py-4 grid grid-cols-[minmax(0,1fr)] gap-3.5">
-          {state.items.length === 0 && visibleOutgoing.length === 0 && (
+          {historyOn && <HistoryTop history={history} host={host} loading={waitingForHistory} canAsk={online && canSign}
+            onOlder={() => older.current()} onRetry={retryHistory} />}
+          {state.items.length === 0 && visibleOutgoing.length === 0 && !waitingForHistory && !history.error && (
             <p className="m-0 text-[13px] text-ink-3 text-center py-8">{state.connection === 'live' ? 'Nothing here yet. Send a message to the agent.' : 'Connecting…'}</p>
           )}
-          {rows.map(r => r.kind === 'tools'
-            ? <ToolGroup key={r.key} calls={r.calls} workers={state.workers} now={now} />
-            : <TranscriptRow key={r.item.key} item={r.item} now={now} myDeviceId={phase.deviceId} />)}
+          {history.loaded && history.count > 0 && <Divider>From the laptop</Divider>}
+          {rows.map(r => {
+            const key = r.kind === 'tools' ? r.key : r.item.key
+            const row = r.kind === 'tools'
+              ? <ToolGroup key={r.key} calls={r.calls} workers={state.workers} now={now} />
+              : <TranscriptRow key={r.item.key} item={r.item} now={now} myDeviceId={phase.deviceId} />
+            return r === liveRow ? [<Divider key={`live-${key}`} live>Live</Divider>, row] : row
+          })}
           {visibleOutgoing.map(o => <OutgoingRow key={`${o.op}-${o.seq}`} out={o} />)}
         </div>
+        {/* Jump to latest (approved mockup): held 12px above the transcript's bottom edge while the
+            reader is away from it. A zero-height sticky row, so it never adds to what scrolls. */}
+        {!atBottom && (
+          <div className="sticky bottom-3 h-0 flex justify-center pointer-events-none">
+            <button type="button" onClick={jumpToLatest} data-testid="jump-latest" aria-label={newCount > 0 ? `Jump to latest, ${newCount} new` : 'Jump to latest'}
+              className="pointer-events-auto -translate-y-full inline-flex items-center gap-1.5 min-h-9 px-3.5 py-2 rounded-full bg-ink amp-label !text-[12px] !tracking-[.1em] !text-bg shadow-[0_6px_18px_color-mix(in_srgb,var(--ink)_22%,transparent)] focus-visible:outline-2 focus-visible:outline-accent">
+              <ArrowDown size={14} aria-hidden="true" />{newCount > 0 ? `${newCount} new` : 'Latest'}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* With a phone keyboard up, only the header's first row, the transcript and the composer keep
@@ -280,6 +352,74 @@ function SessionView({ sessionId }: { sessionId: string }) {
       )}
     </Frame>
   )
+}
+
+/** The row in which the item at `from` (or the first visible one after it) is drawn. */
+function firstRowFrom(rows: Row[], items: TranscriptItem[], from: number): Row | null {
+  const at = new Map(items.map((it, i) => [it.key, i]))
+  return rows.find(r => (at.get(r.kind === 'tools' ? r.calls[0].key : r.item.key) ?? -1) >= from) ?? null
+}
+
+/** A labelled rule across the transcript: where the laptop's history ends and the live chat starts. */
+function Divider({ children, live = false }: { children: React.ReactNode; live?: boolean }) {
+  return (
+    <div role="separator" aria-label={typeof children === 'string' ? children : undefined}
+      className={`flex items-center gap-2.5 before:content-[''] before:flex-1 before:h-px before:bg-line after:content-[''] after:flex-1 after:h-px after:bg-line ${live ? 'text-st-prog' : 'text-ink-3'}`}>
+      <span className="amp-label !text-[10.5px] whitespace-nowrap" style={{ color: 'inherit' }}>{children}</span>
+    </div>
+  )
+}
+
+/**
+ * The top of the transcript when the laptop sends history (protocol 6.6, approved mockup #6246):
+ * skeleton rows while the first page loads, "Load older messages" while there is more, an inline
+ * row with Try again when a request failed, and a quiet line once the start of the chat is shown.
+ */
+function HistoryTop({ history, host, loading, canAsk, onOlder, onRetry }: {
+  history: HistoryState; host: string; loading: boolean; canAsk: boolean; onOlder: () => void; onRetry: () => void
+}) {
+  // Skeletons only for a wait you'd notice (design/loading.md: >300 ms), and then long enough to read.
+  const skeleton = useDelayedFlag(loading, 300, 400)
+  if (history.error) {
+    const what = history.error.kind === 'older' ? 'Couldn\'t load older messages' : 'Couldn\'t load the history'
+    const why = history.error.text ?? `${host} didn't answer in 10 s.`
+    return (
+      <div role="alert" data-testid="history-error"
+        className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1.5 border border-danger border-l-[3px] bg-surface px-2.5 py-2 text-[12.5px] text-danger-ink">
+        <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
+        <span>{what}: {why}</span>
+        <button type="button" className="amp-btn amp-btn-sm" onClick={onRetry} disabled={!canAsk}><RotateCcw size={13} aria-hidden="true" />Try again</button>
+      </div>
+    )
+  }
+  if (loading) {
+    if (!skeleton) return null
+    return (
+      <div className="grid gap-3.5" data-testid="history-loading">
+        <div role="status" className="flex items-center justify-center gap-2 text-[12.5px] text-ink-2">Fetching history from {host}…</div>
+        <div className="grid justify-items-end"><Skeleton w="58%" h={40} /></div>
+        <div className="grid gap-1.5"><Skeleton w="30%" h={12} /><Skeleton w="92%" h={12} /><Skeleton w="84%" h={12} /><Skeleton w="61%" h={12} /></div>
+        <div className="grid"><Skeleton w="100%" h={96} /></div>
+        <div className="grid justify-items-end"><Skeleton w="44%" h={40} /></div>
+      </div>
+    )
+  }
+  if (history.loading === 'older') {
+    return <div role="status" className="grid gap-1.5 py-1" data-testid="history-older-loading">
+      <span className="sr-only">Loading older messages…</span>
+      <Skeleton w="70%" h={12} /><Skeleton w="45%" h={12} />
+    </div>
+  }
+  if (!history.loaded) return null
+  if (history.cursor) {
+    return (
+      <div className="flex flex-col items-center gap-1 pt-1 pb-0.5">
+        <button type="button" className="amp-btn amp-btn-sm min-h-9" onClick={onOlder} disabled={!canAsk}><History size={13} aria-hidden="true" />Load older messages</button>
+        <p className="m-0 text-[11.5px] text-ink-3 text-center">From the session file on {host}</p>
+      </div>
+    )
+  }
+  return history.count > 0 ? <p className="m-0 text-[11.5px] text-ink-3 text-center" data-testid="history-start">Start of the session</p> : null
 }
 
 const emptyStatus: SessionStatus = {

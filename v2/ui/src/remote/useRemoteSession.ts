@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { useRemote } from './remote-context'
-import { buildCommand, checkEvent, isSecurityVerdict, newClientMsgId, nextSeq, type EventCheck } from './envelope'
+import { buildCommand, checkEvent, CommandInputError, historyBody, isSecurityVerdict, newClientMsgId, nextSeq, opAdvertised, type EventCheck } from './envelope'
 import { NotPairedError } from './crypto'
 import { KeyGateError } from './keyGate'
 import { RelayError } from './transport'
@@ -180,6 +180,52 @@ export function useRemoteSession(sessionId: string) {
   const sendPrompt = useCallback((text: string) => sendCommand('prompt', { text, client_msg_id: newClientMsgId() }, text), [sendCommand])
   const stop = useCallback(() => sendCommand('stop', {}), [sendCommand])
 
+  // ── History (6.6) ─────────────────────────────────────────────────────────
+  // A `history` command shows no outgoing row: its answer is a `history_page` (or a `refused`), and
+  // the transcript's own history rows show that it is loading or failed.
+  const requestHistory = useCallback(async (before: string | null) => {
+    if (!deviceId || !harnessId) return
+    const seq = nextSeq(lastSent.current, Date.now())
+    lastSent.current = seq
+    dispatch({ type: 'history_request', seq, before })
+    try {
+      const env = await crypto.signCommand(buildCommand({ session_id: sessionId, harness_id: harnessId, device_id: deviceId, seq, ts: Date.now(),
+        op: 'history', body: historyBody(before) }))
+      await transport.postCommand(sessionId, env)
+      clearTimeout(ackTimers.current.get(seq))
+      // The 10 s "no answer from the laptop" timer (5.2) applies; the page or a refusal clears it.
+      ackTimers.current.set(seq, setTimeout(() => dispatch({ type: 'history_failed', seq, problem: null }), ACK_TIMEOUT_MS))
+    } catch (e) {
+      const problem = e instanceof KeyGateError ? e.message
+        : e instanceof RelayError ? refusalText(e.code, e.message)
+        : e instanceof CommandInputError ? e.message
+        : 'Couldn\'t reach AMP. Check your connection.'
+      dispatch({ type: 'history_failed', seq, problem })
+    }
+  }, [crypto, transport, sessionId, deviceId, harnessId])
+
+  const history = state.history
+  const historyOn = opAdvertised(state.hello, 'history')
+  const canRequestHistory = historyOn && !!deviceId && state.connection === 'live' && state.online === true && !state.ended && !state.versionMismatch
+  // The snapshot on attach, and again after a gap, events_dropped or a seq reset (6.6.4): sent once
+  // the stream is live, the hello advertises `history` and this device can sign.
+  useEffect(() => {
+    if (history.wanted && history.loading !== 'latest' && canRequestHistory) void requestHistory(null)
+  }, [history.wanted, history.loading, canRequestHistory, requestHistory])
+
+  /** The next older page, on the reader's action (the control, or scrolling to the top), one at a time (6.6.5). */
+  const loadOlder = useCallback(() => {
+    const h = stateRef.current.history
+    if (!canRequestHistory || h.loading || !h.loaded || !h.cursor) return
+    void requestHistory(h.cursor)
+  }, [canRequestHistory, requestHistory])
+  /** "Try again" on a failed history row. */
+  const retryHistory = useCallback(() => {
+    const h = stateRef.current.history
+    if (!canRequestHistory || h.loading) return
+    void requestHistory(h.error?.kind === 'older' && h.cursor ? h.cursor : null)
+  }, [canRequestHistory, requestHistory])
+
   /** Handles a refused `seq_not_increasing` by re-signing once with last_seq + 1 (5.3). */
   const maybeResend = useCallback((b: RefusedBody) => {
     if (b.code !== 'seq_not_increasing' || !b.ref || b.last_seq == null) return false
@@ -214,11 +260,11 @@ export function useRemoteSession(sessionId: string) {
         if (r.seqReset) dispatch({ type: 'seq_reset', seq: env.seq, ts: env.ts })
         lastApplied.current = env.seq
         lastAppliedTs.current = env.ts
-        if ((env.op === 'ack' || env.op === 'refused') && env.device_id === deviceId) {
+        if ((env.op === 'ack' || env.op === 'refused' || env.op === 'history_page') && env.device_id === deviceId) {
           const ref = (env.body as { ref?: { device_id: string; seq: number } | null }).ref
           if (ref && ref.device_id === deviceId) {
             clearTimeout(ackTimers.current.get(ref.seq))
-            if (env.op === 'refused' && maybeResend(env.body as RefusedBody)) return dispatch({ type: 'skip', seq: env.seq })
+            if (env.op === 'refused' && (env.body as RefusedBody).op !== 'history' && maybeResend(env.body as RefusedBody)) return dispatch({ type: 'skip', seq: env.seq })
           }
         }
         dispatch({ type: 'event', env, myDeviceId: deviceId })
@@ -243,6 +289,8 @@ export function useRemoteSession(sessionId: string) {
 
     const connect = () => {
       const from = lastApplied.current > 0 ? lastApplied.current + 1 : null
+      // No resume point: what this page knew was in memory only, so it asks the laptop again (6.6.4).
+      if (from === null) dispatch({ type: 'history_wanted' })
       close = transport.openEvents(sessionId, from, {
         onOpen: () => { backoff = 1000; armSilence() },
         onActivity: armSilence,
@@ -303,5 +351,5 @@ export function useRemoteSession(sessionId: string) {
     }
   }, [transport, sessionId, deviceId, sendCommand])
 
-  return { phase, state, sendPrompt, stop, disconnect, paired, retryLoad, canSign: !!deviceId }
+  return { phase, state, sendPrompt, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
 }

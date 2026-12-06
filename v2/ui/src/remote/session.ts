@@ -4,7 +4,7 @@
  * outgoing commands. Pure, so it is tested without React.
  */
 import type {
-  AckBody, ByeBody, ChatEvent, CommandOp, Envelope, EventVerdict, HelloBody, PairResultBody, QueueItem, RefusedBody, RelayFrame,
+  AckBody, ByeBody, ChatEvent, CommandOp, Envelope, EventVerdict, HelloBody, HistoryPageBody, PairResultBody, QueueItem, RefusedBody, RelayFrame,
   SessionStatus, Usage, WorkerInfo,
 } from './types'
 
@@ -49,6 +49,32 @@ export interface Outgoing {
 
 export type Connection = 'connecting' | 'live' | 'reconnecting'
 
+/**
+ * History from the laptop's session file (protocol 6.6). The latest page (the snapshot on attach)
+ * replaces the transcript; older pages are prepended one at a time, on the reader's action.
+ */
+export interface HistoryState {
+  /** A fresh latest page is due (6.6.4): attached without a resume point, a relay gap,
+   *  `events_dropped`, or a seq reset. The page sends it once `history` is advertised. */
+  wanted: boolean
+  /** Which request is out, and its command seq (its answer is the `history_page` that refs it). */
+  loading: 'latest' | 'older' | null
+  pendingSeq: number | null
+  /** The last request failed: `text` is the laptop's refusal in words, or null for "no answer in 10 s". */
+  error: { kind: 'latest' | 'older'; text: string | null } | null
+  /** A latest page has been applied since the page opened. */
+  loaded: boolean
+  /** Where the next older page ends (null: none, or the start was reached). */
+  cursor: string | null
+  startReached: boolean
+  /** How many items at the top of `items` came from history (the rest arrived live). */
+  count: number
+}
+
+export const initialHistory: HistoryState = {
+  wanted: false, loading: null, pendingSeq: null, error: null, loaded: false, cursor: null, startReached: false, count: 0,
+}
+
 export interface SessionState {
   hello: HelloBody | null
   status: SessionStatus | null
@@ -76,12 +102,13 @@ export interface SessionState {
    *  event older than what's shown is ignored, so a relay can't replay a stale status (#2393). */
   helloSeq: number
   statusSeq: number
+  history: HistoryState
 }
 
 export const initialSessionState: SessionState = {
   hello: null, status: null, items: [], queue: [], workers: [], outgoing: [], online: null,
   connection: 'connecting', running: null, runStartedAt: null, totals: noTotals, workersAt: null, compaction: null, ended: null, versionMismatch: false, lastAppliedSeq: 0,
-  helloSeq: 0, statusSeq: 0,
+  helloSeq: 0, statusSeq: 0, history: initialHistory,
 }
 
 export type SessionAction =
@@ -98,6 +125,12 @@ export type SessionAction =
   | { type: 'ended'; reason: string }
   /** The harness's seq went back (5.7 step 8, #6304): `seq` is the resetting hello's, applied next. */
   | { type: 'seq_reset'; seq: number; ts: number }
+  /** Attached without a resume point: ask for the latest history page (6.6.4). */
+  | { type: 'history_wanted' }
+  /** A signed `history` command went out (or is about to). */
+  | { type: 'history_request'; seq: number; before: string | null }
+  /** It couldn't be sent, or nothing answered it in 10 s (`problem` null). */
+  | { type: 'history_failed'; seq: number; problem: string | null }
 
 let keyCounter = 0
 const nextKey = (p: string) => `${p}-${++keyCounter}`
@@ -113,6 +146,8 @@ export function refusalText(code: string, message?: string | null): string {
     stale_ts: 'This device\'s clock is off by more than a minute.',
     session_ended: 'This session has ended.',
     too_large: 'That message is too large.',
+    history_unavailable: 'The laptop couldn\'t read its session file.',
+    bad_cursor: 'The laptop didn\'t recognise where to continue from.',
   }
   return known[code] ?? (message ? message : `The laptop refused it (${code}).`)
 }
@@ -137,6 +172,8 @@ function resyncAfterGap(s: SessionState, ev: Extract<ChatEvent, { type: 'notice'
   })
   return {
     ...s, running: null, runStartedAt: null, compaction: null,
+    // The laptop's own transcript fills in what was dropped (6.6.4).
+    history: { ...s.history, wanted: true },
     items: [...items, { kind: 'notice', key: nextKey('n'), level: ev.level, code: ev.code ?? null, text: ev.text, at: ts }],
   }
 }
@@ -285,11 +322,18 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
     case 'refused': {
       const b = env.body as RefusedBody
       if (!myDeviceId || env.device_id !== myDeviceId || !b.ref || b.ref.device_id !== myDeviceId) return base
+      if (b.op === 'history' || b.ref.seq === base.history.pendingSeq) {
+        if (b.ref.seq !== base.history.pendingSeq) return base
+        const kind = base.history.loading ?? 'latest'
+        return { ...base, history: { ...base.history, loading: null, pendingSeq: null, error: { kind, text: refusalText(b.code, b.message) } } }
+      }
       return { ...base, outgoing: base.outgoing.map(o => o.seq === b.ref!.seq
         ? { ...o, state: 'refused', problem: refusalText(b.code, b.message) } : o) }
     }
     case 'bye':
       return { ...base, ended: { reason: (env.body as ByeBody).reason ?? 'harness_ended' } }
+    case 'history_page':
+      return applyHistoryPage(base, env, myDeviceId)
     case 'pair_result': {
       // This device's own pairing is handled by the pairing screen (usePairing). Here, tell
       // the reader when the laptop accepted another device, so a pairing they didn't make shows.
@@ -300,6 +344,44 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
     }
     default:
       return base
+  }
+}
+
+/** The transcript a history page's events make on their own (6.6.1 types, plus the live tail). */
+function replay(events: ChatEvent[], ts: number, outgoing: Outgoing[]): SessionState {
+  let s: SessionState = { ...initialSessionState, outgoing }
+  for (const ev of Array.isArray(events) ? events : []) s = applyChat(s, ev, ts)
+  return s
+}
+
+/**
+ * A `history_page` (6.6.4, 6.6.5). Only this device's own pages count; another viewer's only
+ * advances the seq. The latest page (`through_seq` set) replaces the transcript and the live state
+ * it carries, older pages included, and keeps this browser's unanswered outgoing rows. An older
+ * page is prepended, but only when it continues from the cursor shown now: one that answers a
+ * request made before a re-snapshot is stale.
+ */
+function applyHistoryPage(s: SessionState, env: Envelope, myDeviceId: string | null): SessionState {
+  const b = env.body as HistoryPageBody
+  if (!myDeviceId || env.device_id !== myDeviceId || b?.ref?.device_id !== myDeviceId) return s
+  const h = s.history
+  const answered = b.ref.seq === h.pendingSeq
+  const settled = answered ? { loading: null, pendingSeq: null, error: null } : {}
+  const cursor = typeof b.cursor === 'string' ? b.cursor : null
+  const ts = typeof env.ts === 'number' ? env.ts : Date.now()
+  if (b.through_seq != null) {
+    const page = replay(b.events, ts, s.outgoing)
+    return {
+      ...s, items: page.items, outgoing: page.outgoing, running: page.running, runStartedAt: page.runStartedAt, queue: page.queue,
+      workers: page.workers, workersAt: page.workersAt, compaction: page.compaction, totals: page.totals,
+      history: { ...h, ...settled, loaded: true, cursor, startReached: cursor === null, count: page.items.length },
+    }
+  }
+  if (!h.loaded || b.before == null || b.before !== h.cursor) return answered ? { ...s, history: { ...h, ...settled } } : s
+  const older = replay(b.events, ts, []).items
+  return {
+    ...s, items: [...older, ...s.items],
+    history: { ...h, ...settled, cursor, startReached: cursor === null, count: h.count + older.length },
   }
 }
 
@@ -318,7 +400,7 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
       if (f.type === 'attached') return { ...s, online: f.online, connection: 'live' }
       if (f.type === 'online') return { ...s, online: true }
       if (f.type === 'offline') return { ...s, online: false, running: null, runStartedAt: null, compaction: null }
-      if (f.type === 'gap') return { ...s, items: [...s.items, { kind: 'gap', key: nextKey('g') }] }
+      if (f.type === 'gap') return { ...s, history: { ...s.history, wanted: true }, items: [...s.items, { kind: 'gap', key: nextKey('g') }] }
       if (f.type === 'ended') return { ...s, ended: { reason: f.reason } }
       return s
     }
@@ -346,7 +428,18 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
         if (it.kind === 'tool' && !it.result && it.endedAt == null) return { ...it, endedAt: a.ts }
         return it
       })
-      return { ...s, items, running: null, runStartedAt: null, compaction: null, lastAppliedSeq: a.seq - 1, helloSeq: 0, statusSeq: 0 }
+      return { ...s, items, running: null, runStartedAt: null, compaction: null, lastAppliedSeq: a.seq - 1, helloSeq: 0, statusSeq: 0,
+        history: { ...s.history, wanted: true } }
+    }
+    case 'history_wanted':
+      return { ...s, history: { ...s.history, wanted: true } }
+    case 'history_request':
+      return { ...s, history: { ...s.history, wanted: a.before === null ? false : s.history.wanted,
+        loading: a.before === null ? 'latest' : 'older', pendingSeq: a.seq, error: null } }
+    case 'history_failed': {
+      const h = s.history
+      if (a.seq !== h.pendingSeq) return s
+      return { ...s, history: { ...h, loading: null, pendingSeq: null, error: { kind: h.loading ?? 'latest', text: a.problem } } }
     }
   }
 }

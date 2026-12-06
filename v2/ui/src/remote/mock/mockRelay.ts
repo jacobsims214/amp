@@ -12,7 +12,7 @@ import { pairingLinkFor } from '../pairingLink'
 import type { RemoteDeps } from '../remote-context'
 import { RelayError, type EventStreamHandlers, type RelayTransport } from '../transport'
 import type {
-  ChatEvent, CommandEnvelope, HarnessPin, HelloBody, PromptBody, QueueItem, RelayFrame, SessionDetail, SessionStatus, SessionSummary,
+  ChatEvent, CommandEnvelope, HarnessPin, HelloBody, HistoryBody, PromptBody, QueueItem, RelayFrame, SessionDetail, SessionStatus, SessionSummary,
 } from '../types'
 
 export const MOCK_SIG = 'mock-signature'
@@ -59,6 +59,30 @@ export interface MockRelayOptions {
   status?: Partial<SessionStatus>
   /** More sessions for the list (the Sessions page in dev), besides this one. */
   others?: SessionSummary[]
+  /**
+   * Answer `history` (protocol 6.6) as a harness would from its session file, and advertise it in
+   * `hello.ops`. `entries` is the chat from before `/remote` (one array of ChatEvents per saved
+   * message, oldest first); the live chat follows it. `pageEntries` is how many entries a page
+   * holds. `answer: 'silent'` never answers (the 10 s timer), `'refuse'` refuses every request.
+   */
+  history?: { entries: ChatEvent[][]; pageEntries?: number; answer?: 'page' | 'silent' | 'refuse' }
+}
+
+/** Old turns for the mock's session file: `n` question-and-answer pairs, entry ids `hm_`/`hp_` (6.6.1). */
+export function historyEntries(n: number): ChatEvent[][] {
+  const out: ChatEvent[][] = []
+  for (let i = 0; i < n; i++) {
+    const u = out.length
+    out.push([{ type: 'user_message', prompt_id: `hp_${u}`, text: `Earlier question ${i + 1}`, origin: 'local', device_id: null, device_name: null }])
+    const a = out.length
+    out.push([
+      { type: 'message_start', message_id: `hm_${a}`, model: 'claude-opus-5-5', provider: 'anthropic' },
+      { type: 'text_delta', message_id: `hm_${a}`, delta: `Earlier answer ${i + 1}.` },
+      { type: 'message_end', message_id: `hm_${a}`, stop_reason: 'end_turn', error: null, model: 'claude-opus-5-5', provider: 'anthropic',
+        usage: { input_tokens: 800, output_tokens: 30, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd_micros: 2_000 } },
+    ])
+  }
+  return out
 }
 
 const baseStatus = (): SessionStatus => ({
@@ -121,15 +145,20 @@ export class MockRelay {
   readonly others: SessionSummary[]
   /** Set by revoke-all. */
   revoked = false
+  /** The `history` the fake harness answers (6.6); null: not advertised. */
+  history: MockRelayOptions['history'] | null
+  /** Every chat_event the fake harness sent: the live part of its session file. */
+  private liveChat: ChatEvent[] = []
 
   constructor(opts: MockRelayOptions = {}) {
     this.stepMs = opts.stepMs ?? 250
     this.online = opts.online ?? true
     this.others = opts.others ?? []
     if (opts.status) this.statusBody = { ...this.statusBody, ...opts.status }
+    this.history = opts.history ?? null
     const hello: HelloBody = {
       harness: { harness_id: MOCK_HARNESS_ID, harness_pub: MOCK_HARNESS_PUB, host: 'jacobs-mbp', os: 'macos', version: '0.4.0' },
-      user_id: 1001, ops: ['prompt', 'stop', 'detach'],
+      user_id: 1001, ops: opts.history ? ['prompt', 'stop', 'detach', 'history'] : ['prompt', 'stop', 'detach'],
       started_at_ms: Date.now() - 3_600_000, expires_at_ms: null, idle_timeout_s: null,
       status: this.statusBody,
     }
@@ -183,7 +212,9 @@ export class MockRelay {
     const wire = JSON.stringify(env)
     if (op === 'hello') this.hello = wire
     if (op === 'status') this.status = wire
-    this.buffer.push({ seq: env.seq, wire })
+    if (op === 'chat_event') this.liveChat.push(body as ChatEvent)
+    // A history page is never put in the ring (6.6.6): only the viewers attached now get it.
+    if (op !== 'history_page') this.buffer.push({ seq: env.seq, wire })
     this.fan({ event: 'envelope', data: wire })
     return wire
   }
@@ -253,11 +284,43 @@ export class MockRelay {
         this.chat({ type: 'notice', level: 'info', code: 'stopped', text: 'Stopped.' })
         if (wasRunning) this.chat({ type: 'run_end', run_id: wasRunning, outcome: 'aborted', error: null })
         this.setBusy(false)
+      } else if (env.op === 'history' && this.history) {
+        this.answerHistory(env, env.body as HistoryBody)
       } else if (env.op === 'detach') {
         ack('done', null, null)
         this.emit('bye', { reason: 'detached' })
       }
     }, 0)
+  }
+
+  /** 6.6.4/6.6.5: the latest page is the newest `pageEntries` file entries plus the live chat; older
+   *  pages step back through the file. Cursors are `e_<index of the page's first entry>`. */
+  private answerHistory(env: CommandEnvelope, body: HistoryBody) {
+    const h = this.history!
+    const ref = { device_id: env.device_id, seq: env.seq }
+    if (h.answer === 'silent') return
+    if (h.answer === 'refuse') {
+      this.emit('refused', { ref, op: 'history', code: 'history_unavailable', message: 'The session file can\'t be read.', last_seq: null }, env.device_id)
+      return
+    }
+    const per = h.pageEntries ?? 3
+    let end = h.entries.length
+    if (body.before !== null) {
+      const m = /^e_(\d+)$/.exec(body.before)
+      if (!m || Number(m[1]) > h.entries.length) {
+        this.emit('refused', { ref, op: 'history', code: 'bad_cursor', message: 'Unknown cursor.', last_seq: null }, env.device_id)
+        return
+      }
+      end = Number(m[1])
+    }
+    const start = Math.max(0, end - per)
+    const picked = h.entries.slice(start, end)
+    const events = [...picked.flat(), ...(body.before === null ? this.liveChat : [])]
+    const cursor = start > 0 ? `e_${start}` : null
+    this.emit('history_page', {
+      ref, before: body.before, through_seq: body.before === null ? this.seq : null, events, cursor, start_reached: cursor === null,
+      entries: picked.length, truncated: false,
+    }, env.device_id)
   }
 
   private publishQueue() {
@@ -416,7 +479,7 @@ export function devMockDeps(kind: string = '1', stream?: { at_ms: number; event:
   const relay = replay
     ? new MockRelay({ stream: replay, others, online: !opts.offline, status: { model: 'faux/faux-1', context_pct: 4, cost_usd_micros: 177_000,
         project: { id: 158, name: 'QA 2365 plan' }, ticket_id: 514, branch: 'remote-m1', workers_running: opts.scene === 'workers' ? 2 : 0 } })
-    : new MockRelay({ seed: true, others })
+    : new MockRelay({ seed: true, others, history: { entries: historyEntries(12), pageEntries: 6 } })
   // Stopped inside a run (a cut replay, the worker scene): the fake harness is busy.
   const open = replay?.reduce<string | null>((run, e) => e.event.type === 'run_start' ? e.event.run_id : e.event.type === 'run_end' ? null : run, null)
   if (open) relay.markRunning(open)
