@@ -18,7 +18,7 @@
  * never as HTML.
  */
 import { useEffect, useId, useRef, useState } from 'react'
-import { Check, ChevronRight, ChevronUp, Loader2, Minus, ShieldAlert, TriangleAlert, X } from 'lucide-react'
+import { Check, ChevronRight, ChevronUp, File as FileIcon, Image as ImageIcon, Loader2, Minus, ShieldAlert, TriangleAlert, X } from 'lucide-react'
 import { composing, useDialogFocus } from '../../hooks/useDialogFocus'
 import { SafeMarkdown } from './SafeMarkdown'
 import { formatCost, sessionTokens, type Block, type Outgoing, type Totals, type TranscriptItem } from '../../remote/session'
@@ -30,7 +30,7 @@ import {
   ampConnectionWord, compactionLabel, displayStateOf, epicStory, errorDetail, errorLine, planApprovalText, thinkingLabel,
   workerLine, workerState, workerUsage,
 } from '../../remote/transcriptView'
-import type { QueueItem, SessionStatus, WorkerInfo, WorkerState } from '../../remote/types'
+import type { MessageAttachment, QueueItem, SessionStatus, WorkerInfo, WorkerState } from '../../remote/types'
 import { StateDot, StateTag } from '../ui/StateTag'
 import { STATE_LABEL } from '../../lib/ticketState'
 
@@ -40,6 +40,28 @@ type Assistant = Extract<TranscriptItem, { kind: 'assistant' }>
 const formatBytes = (n: number) => n < 1024 ? `${n} B` : n < 1_048_576 ? `${Math.round(n / 1024)} KB` : `${(n / 1_048_576).toFixed(1)} MB`
 
 // ── User and assistant turns ────────────────────────────────────────────────
+
+/**
+ * A file a sent prompt named (`user_message.attachments`, 5.9.5), in the Composer's chip style but
+ * read-only. The event carries no thumbnail, so an image gets the image glyph; the page never fetches
+ * a file's bytes from the harness. Name and mime are untrusted and shown as plain text.
+ */
+function MessageAttachmentChip({ file }: { file: MessageAttachment }) {
+  const name = clean(String(file.name ?? '')) || 'file'
+  const size = Number.isFinite(file.size) && file.size >= 0 ? formatBytes(file.size) : null
+  const Icon = file.image ? ImageIcon : FileIcon
+  return (
+    <li className="flex min-w-0 max-w-[240px] items-center gap-2 border border-line bg-surface-2 py-[5px] pl-[5px] pr-2.5"
+      style={{ borderRadius: 'var(--radius)' }} data-testid="message-attachment" data-image={file.image ? 'true' : 'false'}>
+      <div className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center ${file.image ? 'bg-[linear-gradient(135deg,#2a2d31_0_55%,#3a3f45_55%)] text-[#C9CDD2]' : 'bg-surface-3 text-ink-2'}`}
+        style={{ borderRadius: 'var(--radius)' }} aria-hidden="true"><Icon size={16} /></div>
+      <div className="grid min-w-0 leading-[1.25]">
+        <span className="truncate text-[12px] font-semibold text-ink" title={name}>{name}</span>
+        <span className="amp-num whitespace-nowrap text-[11px] text-ink-3">{[size, file.image ? 'image' : null].filter(Boolean).join(' · ') || 'file'}</span>
+      </div>
+    </li>
+  )
+}
 
 function UserMessage({ item, myDeviceId }: { item: Extract<TranscriptItem, { kind: 'user' }>; myDeviceId: string | null }) {
   const remote = item.origin === 'remote'
@@ -51,7 +73,12 @@ function UserMessage({ item, myDeviceId }: { item: Extract<TranscriptItem, { kin
           <span className="amp-label !text-[9.5px]">Remote</span>{item.device_name ?? 'a paired device'}{mine ? ' (this device)' : ''}
         </span>
       )}
-      <div className="max-w-[min(85%,680px)] bg-ink text-bg px-3 py-2 text-[14px] leading-6 whitespace-pre-wrap break-words">{item.text}</div>
+      {item.text && <div className="max-w-[min(85%,680px)] bg-ink text-bg px-3 py-2 text-[14px] leading-6 whitespace-pre-wrap break-words">{item.text}</div>}
+      {!!item.attachments?.length && (
+        <ul className={`m-0 flex max-w-[min(85%,680px)] list-none flex-wrap justify-end gap-1.5 p-0 ${item.text ? 'mt-1.5' : ''}`} aria-label="Attachments" data-testid="message-attachments">
+          {item.attachments.map((f, i) => <MessageAttachmentChip key={`${f.upload_id}-${i}`} file={f} />)}
+        </ul>
+      )}
       {!remote && <span className="text-[10.5px] text-ink-3 mt-1">typed on the laptop</span>}
     </div>
   )

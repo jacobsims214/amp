@@ -275,3 +275,39 @@ describe('Mobile layout and colour (#6263)', () => {
     expect(screen.getByTestId('composer')).toHaveClass('px-safe-3', 'sm:px-safe-5')
   })
 })
+
+describe('Attachments on a sent message (#6315)', () => {
+  const base: TranscriptItem = { kind: 'user', key: 'u1', prompt_id: 'p1', text: 'look at these', origin: 'remote', device_id: 'd1', device_name: 'Phone', at: 0 }
+
+  it('draws a chip per attachment under the bubble: name, size, and an image glyph only (no fetched thumbnail)', () => {
+    const item: TranscriptItem = { ...base, attachments: [
+      { upload_id: 'up1', name: 'screen.png', mime: 'image/png', size: 2048, image: true },
+      { upload_id: 'up2', name: 'notes.txt', mime: 'text/plain', size: 300, image: false },
+    ] }
+    render(<TranscriptRow item={item} now={NOW} />)
+    const chips = within(screen.getByRole('list', { name: 'Attachments' })).getAllByTestId('message-attachment')
+    expect(chips).toHaveLength(2)
+    expect(chips[0]).toHaveTextContent('screen.png')
+    expect(chips[0]).toHaveTextContent('2 KB · image')
+    expect(chips[0]).toHaveAttribute('data-image', 'true')
+    expect(chips[1]).toHaveTextContent('notes.txt')
+    expect(chips[1]).toHaveTextContent('300 B')
+    expect(screen.getByTestId('user-message').querySelector('img')).toBeNull()
+    expect(screen.getByText('look at these')).toBeInTheDocument()
+  })
+
+  it('draws no chips when the message has none (null, empty, or an older harness that omits the field)', () => {
+    for (const attachments of [undefined, null, []]) {
+      const { unmount } = render(<TranscriptRow item={{ ...base, attachments }} now={NOW} />)
+      expect(screen.queryByTestId('message-attachments')).toBeNull()
+      expect(screen.queryByTestId('message-attachment')).toBeNull()
+      unmount()
+    }
+  })
+
+  it('a files-only prompt shows the chips without an empty bubble', () => {
+    render(<TranscriptRow item={{ ...base, text: '', attachments: [{ upload_id: 'up1', name: 'a.pdf', mime: 'application/pdf', size: 5_000_000, image: false }] }} now={NOW} />)
+    expect(screen.getByTestId('message-attachment')).toHaveTextContent('4.8 MB')
+    expect(screen.getByTestId('user-message').querySelector('.bg-ink')).toBeNull()
+  })
+})

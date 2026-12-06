@@ -5,7 +5,7 @@
  */
 import type {
   AckBody, ByeBody, ChatEvent, CommandOp, CommandsBody, Envelope, EventVerdict, HelloBody, HistoryPageBody, PairResultBody, QuestionItem, QueueItem, RefusedBody, RelayFrame,
-  SessionStatus, Usage, WorkerInfo,
+  MessageAttachment, SessionStatus, Usage, WorkerInfo,
 } from './types'
 
 /** A run of thinking or text inside one assistant message, with when it started and ended
@@ -13,7 +13,9 @@ import type {
 export interface Block { kind: 'thinking' | 'text'; text: string; startedAt: number; endedAt: number | null }
 
 export type TranscriptItem =
-  | { kind: 'user'; key: string; prompt_id: string; text: string; origin: 'local' | 'remote'; device_id: string | null; device_name: string | null; at: number }
+  | { kind: 'user'; key: string; prompt_id: string; text: string; origin: 'local' | 'remote'; device_id: string | null; device_name: string | null; at: number
+      /** `user_message.attachments` (5.9.5): the files the prompt named, drawn by name only. */
+      attachments?: MessageAttachment[] | null }
   | { kind: 'assistant'; key: string; message_id: string; model: string; provider: string; blocks: Block[];
       done: boolean; stop_reason: string | null; error: string | null; usage: Usage | null; at: number
       /** The TUI's one sentence for `error` (#2388); null from an older harness. */
@@ -229,7 +231,7 @@ function applyChat(s: SessionState, ev: ChatEvent, ts: number): SessionState {
       return {
         ...s,
         items: [...items, { kind: 'user', key: nextKey('u'), prompt_id: ev.prompt_id, text: ev.text, origin: ev.origin,
-          device_id: ev.device_id ?? null, device_name: ev.device_name ?? null, at: ts }],
+          device_id: ev.device_id ?? null, device_name: ev.device_name ?? null, at: ts, attachments: ev.attachments ?? null }],
         // Our own prompt is now in the transcript: drop its outgoing placeholder.
         outgoing: s.outgoing.filter(o => o.prompt_id !== ev.prompt_id),
       }

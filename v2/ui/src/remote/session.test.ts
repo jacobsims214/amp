@@ -29,6 +29,16 @@ describe('sessionReducer', () => {
     expect(s.lastAppliedSeq).toBe(seq)
   })
 
+  it('keeps user_message.attachments on the user turn (#6315); null when the event has none', () => {
+    const files = [{ upload_id: 'up1', name: 'a.png', mime: 'image/png', size: 10, image: true }]
+    const s = run([
+      chat({ type: 'user_message', prompt_id: 'p1', text: '', origin: 'remote', device_id: 'me', device_name: 'Phone', attachments: files }),
+      chat({ type: 'user_message', prompt_id: 'p2', text: 'hi', origin: 'local', device_id: null, device_name: null }),
+    ])
+    expect(s.items[0]).toMatchObject({ kind: 'user', attachments: files })
+    expect(s.items[1]).toMatchObject({ kind: 'user', attachments: null })
+  })
+
   it('tracks the run and the queue', () => {
     let s = run([chat({ type: 'run_start', run_id: 'r1', prompt_id: 'p1' })])
     expect(isBusy(s)).toBe(true)
