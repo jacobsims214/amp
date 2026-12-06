@@ -4,7 +4,7 @@
  * outgoing commands. Pure, so it is tested without React.
  */
 import type {
-  AckBody, ByeBody, ChatEvent, Envelope, EventVerdict, HelloBody, PairResultBody, QueueItem, RefusedBody, RelayFrame,
+  AckBody, ByeBody, ChatEvent, CommandOp, Envelope, EventVerdict, HelloBody, PairResultBody, QueueItem, RefusedBody, RelayFrame,
   SessionStatus, Usage, WorkerInfo,
 } from './types'
 
@@ -38,7 +38,7 @@ const noTotals: Totals = { input: 0, output: 0, cache_read: 0, cache_write: 0, c
 /** A prompt or command this browser sent, until the harness answers. */
 export interface Outgoing {
   seq: number
-  op: 'prompt' | 'stop' | 'detach'
+  op: CommandOp
   client_msg_id: string | null
   text: string | null
   state: 'sending' | 'forwarded' | 'started' | 'queued' | 'done' | 'refused' | 'no_answer' | 'failed'
@@ -96,6 +96,8 @@ export type SessionAction =
   | { type: 'outgoing_update'; seq: number; patch: Partial<Outgoing> }
   | { type: 'outgoing_timeout'; seq: number }
   | { type: 'ended'; reason: string }
+  /** The harness's seq went back (5.7 step 8, #6304): `seq` is the resetting hello's, applied next. */
+  | { type: 'seq_reset'; seq: number; ts: number }
 
 let keyCounter = 0
 const nextKey = (p: string) => `${p}-${++keyCounter}`
@@ -336,6 +338,16 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
         ? { ...o, state: 'no_answer', problem: 'No answer from the laptop.' } : o) }
     case 'ended':
       return { ...s, ended: { reason: a.reason } }
+    case 'seq_reset': {
+      // Resync as on events_dropped (5.7 step 8): nothing open before the reset is still going, and the
+      // new hello/status count even though their seqs are below the ones shown.
+      const items: TranscriptItem[] = s.items.map(it => {
+        if (it.kind === 'assistant' && !it.done) return { ...it, blocks: it.blocks.map(b => b.endedAt == null ? { ...b, endedAt: a.ts } : b) }
+        if (it.kind === 'tool' && !it.result && it.endedAt == null) return { ...it, endedAt: a.ts }
+        return it
+      })
+      return { ...s, items, running: null, runStartedAt: null, compaction: null, lastAppliedSeq: a.seq - 1, helloSeq: 0, statusSeq: 0 }
+    }
   }
 }
 

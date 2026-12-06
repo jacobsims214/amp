@@ -95,6 +95,7 @@ export function seedChatEvents(): ChatEvent[] {
     // #2388: a compaction that started and finished.
     { type: 'compaction', active: true, manual: false },
     { type: 'compaction', active: false, manual: false },
+    { type: 'questions', items: [] },
   ]
 }
 

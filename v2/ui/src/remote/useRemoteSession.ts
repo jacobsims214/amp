@@ -53,6 +53,8 @@ export function useRemoteSession(sessionId: string) {
   const stateRef = useRef<SessionState>(state)
   useLayoutEffect(() => { stateRef.current = state })
   const lastApplied = useRef(0)
+  /** The envelope ts of the newest applied event (5.7, #6304): a hello signed later may reset the seq. */
+  const lastAppliedTs = useRef<number | null>(null)
   const lastSent = useRef(0)
   const sent = useRef(new Map<number, Sent>())
   const ackTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>())
@@ -201,7 +203,7 @@ export function useRemoteSession(sessionId: string) {
     let backoff = 1000
     let chain: Promise<void> = Promise.resolve()
     const enqueue = (fn: () => Promise<void> | void) => { chain = chain.then(fn).catch(() => {}) }
-    const rx = () => ({ session_id: sessionId, pinned_harness: pin, last_applied_seq: lastApplied.current })
+    const rx = () => ({ session_id: sessionId, pinned_harness: pin, last_applied_seq: lastApplied.current, last_applied_ts: lastAppliedTs.current })
 
     const halt = () => { stopped = true; clearTimeout(silence); clearTimeout(retry); close?.(); close = null }
 
@@ -209,7 +211,9 @@ export function useRemoteSession(sessionId: string) {
       if (stopped) return
       if (r.verdict === 'ok' && r.env) {
         const env = r.env
+        if (r.seqReset) dispatch({ type: 'seq_reset', seq: env.seq, ts: env.ts })
         lastApplied.current = env.seq
+        lastAppliedTs.current = env.ts
         if ((env.op === 'ack' || env.op === 'refused') && env.device_id === deviceId) {
           const ref = (env.body as { ref?: { device_id: string; seq: number } | null }).ref
           if (ref && ref.device_id === deviceId) {
@@ -221,6 +225,7 @@ export function useRemoteSession(sessionId: string) {
         if (env.op === 'bye') halt()
       } else if (r.verdict === 'ignored_unknown_op' && r.env) {
         lastApplied.current = r.env.seq
+        lastAppliedTs.current = r.env.ts
         dispatch({ type: 'skip', seq: r.env.seq })
       } else if (r.verdict === 'unsupported_version') {
         dispatch({ type: 'version_mismatch' })
