@@ -1110,7 +1110,7 @@ async fn local_only_ops_are_refused_and_slash_text_is_literal() {
         "set_tool_policy",
         "approve_plan",
         "approve_tool",
-        "answer",
+        // `answer` is an op now (#6272, `remote_answer_*` below).
         "set_model",
         "stop_worker",
         "cancel_queued",
@@ -2221,4 +2221,104 @@ async fn remote_stop_during_compaction_stops_it() {
         .filter(|e| matches!(e, Entry::Compaction(_)))
         .count();
     assert_eq!(compactions, 0, "nothing written");
+}
+
+/// #6272 (5.9.4), end to end through the TUI: the board's ticket questions are published in the
+/// `questions` event, a paired device's answer goes to AMP with `amp_answer_question` as
+/// `/questions` does, and an answer AMP refuses is `answer_failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_answer_goes_to_amp_and_drops_the_question() {
+    let opts = MockOptions::default();
+    let mut r = rig(opts.clone(), "answer", &opts.oauth_token).await;
+    let meta = amp_core::meta::MetaHandle::stub(
+        amp_tui::chrome::sample::meta(true),
+        Arc::new(|tool, args| match tool {
+            "amp_answer_question" if args["task_id"] == 2110 => {
+                Err("tools/call amp_answer_question: task 2110 is not blocked".into())
+            }
+            "amp_answer_question" => Ok(json!({"ok": true})),
+            other => Err(format!("{other}: not in the stub")),
+        }),
+    );
+    r.shell.set_meta(meta.clone());
+    let device = r.enable_and_pair().await;
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| is_chat(e, "questions")))
+            .await,
+        "{:?}",
+        r.mock.events()
+    );
+    let q = r
+        .mock
+        .events()
+        .into_iter()
+        .find(|e| is_chat(e, "questions"))
+        .unwrap();
+    let ids: Vec<&str> = q["body"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["question_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["tq_2107", "tq_2110"], "{q}");
+    assert_eq!(q["body"]["items"][0]["text"], "Overlay or inline?");
+    assert_eq!(q["body"]["items"][0]["answerable"], true);
+
+    let mut seq = now_ms();
+    seq += 1;
+    let ok_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        ok_seq,
+        "answer",
+        json!({"question_id": "tq_2107", "option": null, "text": "Overlay."}),
+    )));
+    seq += 1;
+    let bad_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        bad_seq,
+        "answer",
+        json!({"question_id": "tq_2110", "option": null, "text": "KB."}),
+    )));
+    let replied = |m: &MockRelay, s: i64| {
+        m.events()
+            .into_iter()
+            .find(|e| (e["op"] == "ack" || e["op"] == "refused") && e["body"]["ref"]["seq"] == s)
+    };
+    assert!(
+        r.drive(WAIT, |m| replied(m, ok_seq).is_some()
+            && replied(m, bad_seq).is_some())
+            .await,
+        "{:?}",
+        r.mock.events()
+    );
+    let ack = replied(&r.mock, ok_seq).unwrap();
+    assert_eq!(ack["op"], "ack", "{ack}");
+    assert_eq!(ack["body"]["result"], "done");
+    let refused = replied(&r.mock, bad_seq).unwrap();
+    assert_eq!(refused["body"]["code"], "answer_failed", "{refused}");
+    assert!(!refused.to_string().contains("KB."), "{refused}");
+    assert_eq!(
+        meta.stub_calls(),
+        vec![
+            (
+                "amp_answer_question".to_owned(),
+                json!({"task_id": 2107, "answer": "Overlay."})
+            ),
+            (
+                "amp_answer_question".to_owned(),
+                json!({"task_id": 2110, "answer": "KB."})
+            ),
+        ]
+    );
+    // The answered question leaves the snapshot for every viewer.
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| is_chat(e, "questions")
+            && e["body"]["items"].as_array().unwrap().len() == 1
+            && e["body"]["items"][0]["question_id"] == "tq_2110"))
+            .await,
+        "{:?}",
+        r.mock.events()
+    );
 }

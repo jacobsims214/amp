@@ -1895,6 +1895,7 @@ impl Shell {
                 .supervisor
                 .as_ref()
                 .map_or(0, |s| s.workers().len() as i64),
+            questions: remote_questions(meta.as_deref(), self.confirm.as_ref()),
             ..remote_status_more(meta.as_deref(), &self.info, &self.totals)
         };
         *cell.lock().unwrap_or_else(|e| e.into_inner()) = status;
@@ -1951,6 +1952,12 @@ impl Shell {
                     reply,
                 });
             }
+            crate::remote::RemoteCall::Answer {
+                task_id,
+                answer,
+                device_name,
+                reply,
+            } => self.remote_answer(task_id, answer, device_name, reply),
         }
         self.refresh_remote_status();
     }
@@ -5949,6 +5956,44 @@ impl Shell {
         }
     }
 
+    /// A paired device's answer to ticket `task_id`'s question (5.9.4, #6272): sent with
+    /// `amp_answer_question` on the poller's connection, as `/questions` does, and the person at
+    /// the laptop is told which device answered. The answer itself isn't shown here.
+    fn remote_answer(
+        &mut self,
+        task_id: i64,
+        answer: String,
+        device_name: String,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        let Some(meta) = self.meta.clone() else {
+            let _ = reply.send(Err("this chat has no AMP connection".into()));
+            return;
+        };
+        let tx = self.msgs_tx.clone();
+        tokio::spawn(async move {
+            let result = meta
+                .call(
+                    "amp_answer_question",
+                    json!({"task_id": task_id, "answer": answer}),
+                    WRITE_TIMEOUT,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| crate::chrome::clean(&e));
+            let device = crate::chrome::clean(&device_name);
+            let (text, error) = match &result {
+                Ok(()) => (format!("answered #{task_id} from {device} (remote)"), false),
+                Err(e) => (
+                    format!("remote answer to #{task_id} from {device} failed: {e}"),
+                    true,
+                ),
+            };
+            let _ = tx.send(ShellMsg::Notice { text, error });
+            let _ = reply.send(result);
+        });
+    }
+
     /// Sends a confirmed answer with `amp_answer_question` on the poller's connection.
     fn send_answer(&mut self, ticket: i64, answer: String) {
         let Some(meta) = self.meta.clone() else {
@@ -7271,6 +7316,34 @@ fn clean_answer(text: &str) -> String {
 /// #2388: what the remote link's status carries besides the basics: the rest of the TUI's
 /// header (ticket name, state, epic › story, the AMP connection), footer (thinking, role, cwd,
 /// session tokens) and status line (board counts, plan approval).
+/// What is open for a person, for the link's `questions` event (5.9.4, #6272): a
+/// self-management confirm on screen first (local-only, no detail), then the project board's
+/// ticket questions (answerable; AMP's board gives no options, so none).
+fn remote_questions(
+    meta: Option<&amp_core::meta::AmpMeta>,
+    confirm: Option<&PendingConfirm>,
+) -> Vec<amp_core::remote::envelope::QuestionItem> {
+    let mut items: Vec<_> = confirm
+        .filter(|c| !c.is_stale())
+        .map(|c| c.request.remote_question(None))
+        .into_iter()
+        .collect();
+    if let Some(board) = meta.and_then(|m| m.board.get()) {
+        items.extend(board.questions.iter().map(|q| {
+            amp_core::remote::envelope::QuestionItem::ticket(
+                format!("tq_{}", q.id),
+                q.id,
+                &q.name,
+                &q.question,
+                Vec::new(),
+                None,
+                None,
+            )
+        }));
+    }
+    items
+}
+
 fn remote_status_more(
     meta: Option<&amp_core::meta::AmpMeta>,
     info: &ShellInfo,

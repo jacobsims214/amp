@@ -15,6 +15,9 @@ type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 
 /// How long the link waits for a remote `slash` command's output (#6266).
 const SLASH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long the link waits for AMP to take a remote answer (5.9.4, #6272): the shell's own
+/// `amp_answer_question` bound plus the queue's grace.
+const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// One call from the remote link.
 #[derive(Debug)]
@@ -36,6 +39,15 @@ pub enum RemoteCall {
         args: Option<String>,
         device_name: String,
         reply: oneshot::Sender<SlashOutcome>,
+    },
+    /// Answer ticket `task_id`'s question in AMP (`amp_answer_question`, as `/questions` does)
+    /// for a paired device (5.9.4, #6272). The link has already checked that it is an open,
+    /// answerable ticket question and built the answer text.
+    Answer {
+        task_id: i64,
+        answer: String,
+        device_name: String,
+        reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -111,6 +123,31 @@ impl RemoteHost for ShellRemote {
                     "no answer within {} s; it may still finish at the laptop",
                     SLASH_WAIT.as_secs()
                 ))),
+            }
+        })
+    }
+
+    fn answer(
+        &self,
+        task_id: i64,
+        answer: String,
+        device_name: String,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.tx.send(RemoteCall::Answer {
+            task_id,
+            answer,
+            device_name,
+            reply,
+        });
+        Box::pin(async move {
+            if !sent {
+                return Err("the chat is closing".into());
+            }
+            match tokio::time::timeout(ANSWER_WAIT, rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("the chat is closing".into()),
+                Err(_) => Err("AMP did not answer in time".into()),
             }
         })
     }

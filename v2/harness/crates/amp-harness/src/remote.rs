@@ -162,6 +162,15 @@ impl RemoteHost for WithSessionFile {
     ) -> BoxFuture<'static, amp_core::remote::SlashOutcome> {
         self.host.run_slash(name, args, device_name)
     }
+
+    fn answer(
+        &self,
+        task_id: i64,
+        answer: String,
+        device_name: String,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        self.host.answer(task_id, answer, device_name)
+    }
 }
 
 /// Keychain accounts of MCP servers' secrets (`mcp:[repo:<id>:]<server>:…`).

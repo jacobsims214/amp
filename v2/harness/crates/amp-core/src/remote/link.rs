@@ -50,8 +50,9 @@ use crate::manager_feed::{FeedEntry, ManagerFeed};
 /// At most this many prompts wait in the follow-up queue (section 5.4).
 pub const QUEUE_MAX: usize = 5;
 /// The ops this harness advertises in `hello.ops` and accepts (section 5.6 step 12): M1's,
-/// `history` (6.6: the latest page, #6258; older pages, #6262) and `slash` (5.9.2, #6266).
-pub const OPS: [&str; 5] = ["prompt", "stop", "detach", "history", "slash"];
+/// `history` (6.6: the latest page, #6258; older pages, #6262), `slash` (5.9.2, #6266) and
+/// `answer` (5.9.4, #6272).
+pub const OPS: [&str; 6] = ["prompt", "stop", "detach", "history", "slash", "answer"];
 
 /// What the host did with a remote `slash` command (5.9.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +202,31 @@ pub trait RemoteHost: Send + Sync {
         let _ = (name, args, device_name);
         Box::pin(async { SlashOutcome::Refused(Code::UnknownCommand) })
     }
+    /// Answers the ticket question of `task_id` in AMP as the session's owner, the call the TUI's
+    /// `/questions` makes (`amp_answer_question`), and tells the person at the laptop that
+    /// `device_name` answered (5.9.4). Only ticket questions reach it: the link refuses a
+    /// `local_confirm` itself. `Err` says why AMP didn't take it, never the answer. Default: no
+    /// AMP to answer with.
+    fn answer(
+        &self,
+        task_id: i64,
+        answer: String,
+        device_name: String,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let _ = (task_id, answer, device_name);
+        Box::pin(async { Err("this chat has no AMP connection to answer with".into()) })
+    }
+}
+
+/// The answer a remote `answer` puts in AMP (5.9.4): the chosen option as `Chose: <label>`, the
+/// text as typed, or both, the label first. `None` with neither.
+pub fn answer_text(label: Option<&str>, text: Option<&str>) -> Option<String> {
+    match (label, text) {
+        (Some(l), Some(t)) => Some(format!("Chose: {l}\n\n{t}")),
+        (Some(l), None) => Some(format!("Chose: {l}")),
+        (None, Some(t)) => Some(t.to_owned()),
+        (None, None) => None,
+    }
 }
 
 /// Whether the chat is busy for remote devices: a manager reply is running, by the host's word
@@ -245,6 +271,10 @@ pub struct HostStatus {
     pub plan_approval: Option<(i64, i64)>,
     /// The harness's own AMP connection.
     pub amp_connection: Option<AmpConnection>,
+    /// What is open for a person (5.9.4): the project's ticket questions and a self-management
+    /// confirm waiting at the laptop ([`crate::approval::ConfirmRequest::remote_question`]). Not
+    /// part of `status`: the link sends it as the `questions` chat event when it changes.
+    pub questions: Vec<envelope::QuestionItem>,
 }
 
 /// The session's token totals (`status.usage`).
@@ -1162,6 +1192,12 @@ struct Actor {
     last_status_ms: i64,
     /// The last `commands` body sent (5.9.1): sent again when the host's list changes.
     last_commands: Option<Value>,
+    /// The last `questions` items sent (5.9.4): `None` until one is sent (none is sent while
+    /// nothing is open); sent again when the set or the content changes.
+    last_questions: Option<Vec<envelope::QuestionItem>>,
+    /// Questions a device answered that the host's snapshot still lists (its board poll hasn't
+    /// seen the answer yet): left out of `questions` so every viewer sees it go at once.
+    answered: std::collections::HashSet<String>,
     stream_gen: u64,
     backoff: Duration,
     reconnect_at: Option<tokio::time::Instant>,
@@ -1232,6 +1268,8 @@ impl Actor {
             last_status: None,
             last_status_ms: 0,
             last_commands: None,
+            last_questions: None,
+            answered: Default::default(),
             stream_gen: 0,
             backoff: link.shared.deps.tuning.backoff_base,
             reconnect_at: None,
@@ -1378,6 +1416,35 @@ impl Actor {
         self.last_status_ms = now_ms();
         // 5.9.1: right after every hello, since `slash` is advertised.
         self.send_commands();
+        // 5.9.4: a viewer that (re)starts from this hello learns what is open.
+        self.last_questions = None;
+        self.maybe_questions();
+    }
+
+    /// The open questions as viewers see them: the host's, less those a device just answered.
+    fn open_questions(&mut self) -> Vec<envelope::QuestionItem> {
+        let items = self.deps().host.status().questions;
+        // Forget answers the host's snapshot no longer lists.
+        self.answered
+            .retain(|id| items.iter().any(|q| q.question_id == *id));
+        items
+            .into_iter()
+            .filter(|q| !self.answered.contains(&q.question_id))
+            .collect()
+    }
+
+    /// The `questions` chat event (5.9.4), a snapshot like `queue`: sent when the set or the
+    /// content changed; nothing while nothing was ever open.
+    fn maybe_questions(&mut self) {
+        let items = self.open_questions();
+        let changed = match &self.last_questions {
+            Some(last) => *last != items,
+            None => !items.is_empty(),
+        };
+        if changed {
+            self.send("chat_event", None, envelope::questions_event(&items));
+            self.last_questions = Some(items);
+        }
     }
 
     /// The `commands` event (5.9.1): what a device may run with `slash`.
@@ -1689,6 +1756,7 @@ impl Actor {
         self.maybe_status(false);
         if self.last_commands.is_some() {
             self.maybe_commands();
+            self.maybe_questions();
         }
         None
     }
@@ -1912,6 +1980,12 @@ impl Actor {
     }
 
     fn refuse(&mut self, r: &Refusal) {
+        self.refuse_saying(r, None);
+    }
+
+    /// [`Self::refuse`] with the refusal's own `message` in place of the code's (`answer_failed`
+    /// says why AMP didn't take an answer).
+    fn refuse_saying(&mut self, r: &Refusal, message: Option<String>) {
         self.log_action(
             r.op.as_deref().unwrap_or("?"),
             r.device_id.as_deref(),
@@ -1926,7 +2000,11 @@ impl Actor {
         }
         self.refused_at.insert(key, now);
         let device = r.device_id.clone();
-        self.send("refused", device.as_deref(), envelope::refused_body(r));
+        let mut body = envelope::refused_body(r);
+        if let Some(m) = message {
+            body["message"] = Value::String(m);
+        }
+        self.send("refused", device.as_deref(), body);
     }
 
     async fn on_command(&mut self, text: &[u8]) -> Option<(String, bool)> {
@@ -2067,6 +2145,14 @@ impl Actor {
             Command::Slash { name, args } => {
                 self.slash(device_id, device_name, seq, name, args).await;
             }
+            Command::Answer {
+                question_id,
+                option,
+                text,
+            } => {
+                self.answer(device_id, device_name, seq, question_id, option, text)
+                    .await;
+            }
             // Not advertised in `hello.ops` yet, so the command check refuses them first.
             other => {
                 self.refuse(&Refusal {
@@ -2150,6 +2236,71 @@ impl Actor {
         self.maybe_status(true);
     }
 
+    /// `answer` (5.9.4): only an open, answerable ticket question is answered, in AMP as the
+    /// session's owner; a `local_confirm` (a self-management confirm, [`crate::approval`]) stays
+    /// at the laptop. `ack done` once AMP took it, and the next `questions` leaves it out.
+    async fn answer(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        seq: i64,
+        question_id: String,
+        option: Option<u32>,
+        text: Option<String>,
+    ) {
+        let refusal = |code| Refusal {
+            code,
+            device_id: Some(device_id.clone()),
+            seq: Some(seq),
+            op: Some("answer".into()),
+            last_seq: None,
+        };
+        let open = self.open_questions();
+        let checked = match open.iter().find(|q| q.question_id == question_id) {
+            None => Err(Code::UnknownQuestion),
+            Some(q) if !q.answerable || q.kind != envelope::QuestionKind::TicketQuestion => {
+                Err(Code::LocalOnly)
+            }
+            Some(q) => match (q.task_id, option) {
+                (None, _) => Err(Code::LocalOnly),
+                (Some(_), Some(i)) if i as usize >= q.options.len() => Err(Code::InvalidBody),
+                (Some(task_id), _) => {
+                    let label = option.map(|i| q.options[i as usize].label.as_str());
+                    answer_text(label, text.as_deref())
+                        .map(|a| (task_id, a))
+                        .ok_or(Code::InvalidBody)
+                }
+            },
+        };
+        let (task_id, answer) = match checked {
+            Ok(a) => a,
+            Err(code) => {
+                self.refuse(&refusal(code));
+                return;
+            }
+        };
+        match self.deps().host.answer(task_id, answer, device_name).await {
+            Ok(()) => {
+                self.send(
+                    "ack",
+                    Some(&device_id),
+                    envelope::ack_body(&device_id, seq, "answer", "done", None, None),
+                );
+                self.log_action("answer", Some(&device_id), "done");
+                self.answered.insert(question_id);
+                self.maybe_questions();
+            }
+            Err(e) => {
+                // Why AMP didn't take it, never the answer (the browser keeps it to resend).
+                let why = cap(&self.deps().redactor.redact(&e), 200);
+                self.refuse_saying(
+                    &refusal(Code::AnswerFailed),
+                    Some(format!("AMP did not take the answer: {why}")),
+                );
+            }
+        }
+    }
+
     /// `history` (6.6.3): the latest page for `before: null`, built here between two events so
     /// the outbox can give it `through_seq` = its seq - 1 (6.6.4); for a cursor this session
     /// issued, the static older page ending there (6.6.5, `through_seq: null`), any other cursor
@@ -2203,9 +2354,26 @@ impl Actor {
                 return;
             }
         };
+        // 6.6.4 item 3: the latest page ends with `questions` while any is open (5.9.4).
+        let questions = match (&older, &self.last_questions) {
+            (None, Some(items)) if !items.is_empty() => Some(envelope::questions_event(items)),
+            _ => None,
+        };
         let parts = match older {
             // Deltas held back by the redaction guard are not in the tail: they follow the page.
-            None => history::latest_page(&entries, &self.tail, limit, history::PAGE_BODY_BUDGET),
+            None => {
+                let room = questions
+                    .as_ref()
+                    .map_or(0, |q| serde_json::to_vec(q).map_or(0, |b| b.len()));
+                let mut parts = history::latest_page(
+                    &entries,
+                    &self.tail,
+                    limit,
+                    history::PAGE_BODY_BUDGET.saturating_sub(room),
+                );
+                parts.events.extend(questions);
+                parts
+            }
             Some(i) => history::older_page(&entries, i, limit, history::PAGE_BODY_BUDGET),
         };
         if let Some(c) = &parts.cursor {
@@ -2831,6 +2999,18 @@ mod tests {
     }
 
     /// #2455: every end reason has its own words; losing project access isn't a Revoke all.
+    /// 5.9.4: the chosen option as `Chose: <label>`, the text, or both with the label first.
+    #[test]
+    fn answer_text_puts_the_label_first() {
+        assert_eq!(answer_text(Some("Stripe"), None).unwrap(), "Chose: Stripe");
+        assert_eq!(answer_text(None, Some("use B")).unwrap(), "use B");
+        assert_eq!(
+            answer_text(Some("Stripe"), Some("cheaper")).unwrap(),
+            "Chose: Stripe\n\ncheaper"
+        );
+        assert_eq!(answer_text(None, None), None);
+    }
+
     #[test]
     fn end_notice_per_reason() {
         assert_eq!(
