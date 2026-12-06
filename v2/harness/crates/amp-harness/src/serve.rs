@@ -52,9 +52,10 @@
 //!   [`STATUS_EVERY`]). `amp-harness serve --health` reads it, prints one JSON line and exits 0
 //!   only while the daemon is ready, linked, and the file is fresh: a container `HEALTHCHECK`.
 //!
-//! Pairing a new device needs an approval this daemon can't give from a keyboard: a pairing
-//! request expires refused (logged as a `chat_event` notice); devices paired before keep working.
-//! A device is approved in AMP instead (protocol 7.8, #6276): the link runs in daemon mode, so it
+//! Pairing a new device needs an approval this daemon can't give from a keyboard, so it opens no
+//! pairing window and makes no pairing link (protocol 7.6 step 13, #6347: `pairing_link_open` is
+//! false, and the chat says once that devices are approved in AMP); devices paired before keep
+//! working. A device is approved in AMP instead (protocol 7.8, #6276): the link runs in daemon mode, so it
 //! never asks at a keyboard and never signs a device decision.
 
 use std::{

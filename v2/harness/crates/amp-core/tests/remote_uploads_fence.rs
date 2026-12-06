@@ -163,7 +163,7 @@ impl Phone {
             .expect("hello");
         let sid = mock.session_id().unwrap();
         let hid = hello["harness_id"].as_str().unwrap().to_owned();
-        let (secret, _) = pairing::parse_link_fragment(&enabled.link).unwrap();
+        let (secret, _) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
         let device = KeyPair::generate();
         let msg = pairing::build_pair_request(&secret, &sid, &hid, &device, "Phone", now_ms());
         assert!(mock.send_pair_request(msg, USER, "x@example.test"));

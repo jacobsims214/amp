@@ -206,7 +206,7 @@ impl Rig {
     fn notices(&mut self) -> Vec<(NoticeLevel, String)> {
         let mut out = Vec::new();
         while let Ok(e) = self.local.try_recv() {
-            if let LocalEvent::Notice { level, text } = e {
+            if let LocalEvent::Notice { level, text, .. } = e {
                 out.push((level, text));
             }
         }

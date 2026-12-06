@@ -39,9 +39,9 @@ pub mod token;
 pub mod uploads;
 
 pub use link::{
-    AmpConnection, AttachedStart, BoardCounts, Enabled, FixedToken, HostStatus, LinkTuning,
-    LocalEvent, PairingPrompt, RemoteDeps, RemoteError, RemoteHost, RemoteLink, RemoteOn,
-    RemoteSetup, RemoteState, SessionTokens, SlashOutcome, TokenSource, cwd_basename,
+    AmpConnection, AttachedStart, BoardCounts, DAEMON_PAIRING, Enabled, FixedToken, HostStatus,
+    LinkTuning, LocalEvent, PairingPrompt, RemoteDeps, RemoteError, RemoteHost, RemoteLink,
+    RemoteOn, RemoteSetup, RemoteState, SessionTokens, SlashOutcome, TokenSource, cwd_basename,
     no_remote_commands, remote_commands,
 };
 pub use outbox::{OutboxLimits, OutboxStats};

@@ -2745,6 +2745,10 @@ impl Shell {
         ));
         match (on.link, on.link_expires_at_ms) {
             (Some(url), Some(until)) if until > now => self.show_pairing_link(&url, until, now),
+            // #6347: a daemon opens no pairing window; AMP approves its devices.
+            _ if link.mode() == amp_core::remote::envelope::HarnessMode::Daemon => {
+                self.view.add_notice(crate::remote_ui::AMP_APPROVAL_HINT)
+            }
             _ => self
                 .view
                 .add_notice("No pairing link is open: /remote pair makes one."),
@@ -2863,7 +2867,12 @@ impl Shell {
                     ),
                 };
                 self.view.add_notice(&text);
-                self.show_pairing_link(&on.link, on.link_expires_at_ms, now);
+                match (on.link, on.link_expires_at_ms) {
+                    (Some(url), Some(until)) => self.show_pairing_link(&url, until, now),
+                    // #6347: a daemon opens no pairing window (7.6 step 13): no link, no QR
+                    // code and no "answer y here", only where its devices are approved.
+                    _ => self.view.add_notice(crate::remote_ui::AMP_APPROVAL_HINT),
+                }
             }
             RemoteReply::Enabled(Err(e)) => self.view.add_error(&format!("/remote: {}", e.message)),
             // The link says "Remote control is off." itself.
@@ -2895,6 +2904,9 @@ impl Shell {
                     amp_core::chat_event::NoticeLevel::Warn => self.view.add_warning(&text),
                     amp_core::chat_event::NoticeLevel::Error => self.view.add_error(&text),
                 },
+                crate::remote_ui::UiEvent::LocalLine(level, text) => self
+                    .view
+                    .add_local_line(&text, level != amp_core::chat_event::NoticeLevel::Info),
                 crate::remote_ui::UiEvent::Pairing => self.show_pairing_question(now),
                 crate::remote_ui::UiEvent::Badge(badge) => self.view.footer().set_badge(badge),
             }

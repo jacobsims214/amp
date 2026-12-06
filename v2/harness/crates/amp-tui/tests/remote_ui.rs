@@ -19,16 +19,18 @@ use amp_core::{
     events::{ChannelEmitter, FanOutEmitter},
     manager_feed::ManagerFeed,
     remote::{
-        FixedToken, LinkTuning, RemoteDeps, RemoteLink, RemoteSetup,
+        DAEMON_PAIRING, FixedToken, LinkTuning, RemoteDeps, RemoteLink, RemoteSetup,
         crypto::{self, KeyPair, KeyStore},
         envelope,
-        mock_relay::{MockOptions, MockRelay},
+        mock_relay::{MockOptions, MockRelay, is_chat},
         pairing,
         redact::Redactor,
         relay::now_ms,
     },
 };
-use amp_tui::{Desktop, Platform, RunDone, Shell, ShellInfo, clipboard::osc52};
+use amp_tui::{
+    Desktop, Platform, RunDone, Shell, ShellInfo, clipboard::osc52, remote_ui::AMP_APPROVAL_HINT,
+};
 use rpi_agent::AgentEvent;
 use rpi_ai::{
     ThinkingLevel,
@@ -111,6 +113,16 @@ fn tuning() -> LinkTuning {
 }
 
 async fn rig(tag: &str, opts: MockOptions, size: (usize, usize)) -> Rig {
+    rig_mode(tag, opts, size, envelope::HarnessMode::Interactive).await
+}
+
+/// [`rig`] with the link in `mode` (`amp-harness serve` sets [`envelope::HarnessMode::Daemon`]).
+async fn rig_mode(
+    tag: &str,
+    opts: MockOptions,
+    size: (usize, usize),
+    mode: envelope::HarnessMode,
+) -> Rig {
     let script = FauxScript::new();
     let provider = FauxProvider::new(script.clone());
     let model = provider.default_model().clone();
@@ -183,6 +195,7 @@ async fn rig(tag: &str, opts: MockOptions, size: (usize, usize)) -> Rig {
         switches: Arc::new(|| Ok(())),
         tuning: tuning(),
     });
+    link.set_mode(mode);
     shell.set_remote(Ok(link), None);
     let clock: TestClock = Arc::new(Mutex::new(std::time::Instant::now()));
     let read = Arc::clone(&clock);
@@ -846,4 +859,126 @@ async fn an_amp_device_request_is_answered_at_the_keyboard_or_closed_by_amp() {
         .await;
     assert!(!r.shell.pairing_pending());
     assert_eq!(r.mock.device_request(&rid2).unwrap()["decided_via"], "ui");
+}
+
+/// The chat_event notices the viewers got whose text holds `needle`, once a marker notice put in
+/// the transcript after them is out (so everything the feed had before it is too).
+async fn viewer_notices(r: &mut Rig, needle: &str) -> Vec<Value> {
+    let marker = format!("marker {}", crypto::b64u(&crypto::random_bytes(6)));
+    r.shell.view().add_notice(&marker);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !r
+        .mock
+        .events()
+        .iter()
+        .any(|e| is_chat(e, "notice") && e["body"]["text"] == marker.as_str())
+    {
+        assert!(tokio::time::Instant::now() < deadline, "no marker");
+        r.shell.poll();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    r.mock
+        .events()
+        .into_iter()
+        .filter(|e| {
+            is_chat(e, "notice")
+                && e["body"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains(needle))
+        })
+        .collect()
+}
+
+/// #6347: a daemon (`amp-harness serve`) has no keyboard, so turning remote on opens no pairing
+/// window (7.6 step 13): no link, QR code, "answer y here" or `/remote copy` hint, on its screen
+/// or for its viewers, only one line saying devices are approved in AMP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_start_says_devices_are_approved_in_amp() {
+    let mut r = rig_mode(
+        "daemon",
+        MockOptions::default(),
+        (80, 24),
+        envelope::HarnessMode::Daemon,
+    )
+    .await;
+    r.shell.submit("/remote").await;
+    r.until("Remote control is on").await;
+    let screen = r.until(AMP_APPROVAL_HINT).await;
+    r.wait_hello().await;
+    for banned in [
+        "answer y here",
+        "/remote copy",
+        "QR code",
+        "https://amp.local/sessions/",
+    ] {
+        assert!(!screen.contains(banned), "`{banned}` on screen:\n{screen}");
+    }
+    assert_eq!(screen.matches(AMP_APPROVAL_HINT).count(), 1, "{screen}");
+    assert_eq!(r.mock.pairing(), None, "a daemon opens no pairing window");
+
+    // What its viewers (and the serve log) get from the feed.
+    let all = viewer_notices(&mut r, "").await;
+    let texts: Vec<&str> = all
+        .iter()
+        .filter_map(|e| e["body"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        texts.iter().filter(|t| **t == AMP_APPROVAL_HINT).count(),
+        1,
+        "{texts:?}"
+    );
+    for banned in ["answer y here", "/remote copy", "QR code", "/sessions/"] {
+        assert!(
+            !texts.iter().any(|t| t.contains(banned)),
+            "`{banned}` sent to the viewers: {texts:?}"
+        );
+    }
+
+    // `/remote status` says the same; `/remote pair` makes no window.
+    r.shell.submit("/remote status").await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while r.screen().matches(AMP_APPROVAL_HINT).count() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "{}", r.screen());
+        r.shell.poll();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    r.shell.submit("/remote pair").await;
+    r.until(DAEMON_PAIRING).await;
+    assert_eq!(r.mock.pairing(), None);
+}
+
+/// #6347: an interactive chat shows the link's coded notices (here `device_added`) in its
+/// transcript but never puts them in the manager feed: the viewers get exactly one copy, the
+/// coded one the link sent itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_viewers_get_one_coded_device_added() {
+    let mut r = rig("added-once", MockOptions::default(), (160, 40)).await;
+    r.shell.submit("/remote").await;
+    r.until("https://amp.local/sessions/").await;
+    r.wait_hello().await;
+    let sid = r.mock.session_id().unwrap();
+    let hid = r.hello()["harness_id"].as_str().unwrap().to_owned();
+    let device = KeyPair::generate();
+    let signed = envelope::sign_device_request(
+        &device,
+        &crypto::new_nonce(),
+        &sid,
+        &hid,
+        "Chrome on macOS",
+        now_ms(),
+        &crypto::new_nonce(),
+    );
+    let rid = r
+        .mock
+        .add_device_request(&signed, USER, "jsims@example.test");
+    r.until("[y/N] (or approve in AMP)").await;
+    r.mock.decide_device_request(&rid, true).unwrap();
+    r.until("was approved in AMP. Revoke it").await;
+    let copies = viewer_notices(&mut r, "was approved in AMP. Revoke it").await;
+    assert_eq!(
+        copies.len(),
+        1,
+        "one device_added for the viewers: {copies:?}"
+    );
+    assert_eq!(copies[0]["body"]["code"], "device_added");
 }

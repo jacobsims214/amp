@@ -569,7 +569,15 @@ impl PairingPrompt {
 #[derive(Debug)]
 pub enum LocalEvent {
     Pairing(PairingPrompt),
-    Notice { level: NoticeLevel, text: String },
+    /// A line for the local chat. `local_only`: the viewers already got it as a coded
+    /// `chat_event` notice, so the chat shows it here only and never puts it in the manager
+    /// feed, which the link forwards to the viewers (#6347: `device_added`,
+    /// `token_refresh_refused`).
+    Notice {
+        level: NoticeLevel,
+        text: String,
+        local_only: bool,
+    },
 }
 
 /// Why `enable` failed.
@@ -587,12 +595,18 @@ impl RemoteError {
     }
 }
 
+/// `/remote pair` on a daemon (7.6 step 13, #6347).
+pub const DAEMON_PAIRING: &str =
+    "This harness has no keyboard to answer a pairing link: new devices are approved in AMP.";
+
 /// What `enable` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enabled {
     pub session_id: String,
-    pub link: String,
-    pub link_expires_at_ms: i64,
+    /// The pairing link, `None` for a daemon: a harness with no keyboard never mints a pairing
+    /// secret or opens a pairing window (7.6 step 13, #6347); its devices are approved in AMP.
+    pub link: Option<String>,
+    pub link_expires_at_ms: Option<i64>,
     /// `None`: no lifetime (#2424).
     pub expires_at_ms: Option<i64>,
     pub fingerprint: String,
@@ -994,28 +1008,32 @@ impl RemoteLink {
         }
         let token = ConnectToken::default();
         token.set(&reg.connect_token);
-        let now = now_ms();
-        let window = PairingWindow::new(now);
-        let link = pairing::pairing_link(
-            &deps.setup.web_origin,
-            &reg.session_id,
-            window.secret(),
-            key.id(),
-        );
-        // The pairing secret and the tokens are secrets too.
-        deps.redactor.add_values([
-            oauth.clone(),
-            reg.connect_token.clone(),
-            crate::remote::crypto::b64u(window.secret()),
-        ]);
-        if let Err(e) = client
-            .open_pairing(
+        // The tokens are secrets too.
+        deps.redactor
+            .add_values([oauth.clone(), reg.connect_token.clone()]);
+        // 7.6 step 13 (#6347): a daemon has no keyboard to answer a link pairing, so it mints no
+        // secret and opens no window; AMP approves its devices (7.8).
+        let pairing = (self.mode() != HarnessMode::Daemon).then(|| {
+            let window = PairingWindow::new(now_ms());
+            let link = pairing::pairing_link(
+                &deps.setup.web_origin,
                 &reg.session_id,
-                &token.get(),
-                window.id(),
-                window.expires_at_ms(),
-            )
-            .await
+                window.secret(),
+                key.id(),
+            );
+            deps.redactor
+                .add_values([crate::remote::crypto::b64u(window.secret())]);
+            (window, link)
+        });
+        if let Some((window, _)) = &pairing
+            && let Err(e) = client
+                .open_pairing(
+                    &reg.session_id,
+                    &token.get(),
+                    window.id(),
+                    window.expires_at_ms(),
+                )
+                .await
         {
             // Don't leave a registered session behind.
             let _ = client
@@ -1029,8 +1047,8 @@ impl RemoteLink {
         *lock(&self.shared.control) = Some(ctl_tx);
         let enabled = Enabled {
             session_id: reg.session_id.clone(),
-            link: link.clone(),
-            link_expires_at_ms: window.expires_at_ms(),
+            link: pairing.as_ref().map(|(_, link)| link.clone()),
+            link_expires_at_ms: pairing.as_ref().map(|(w, _)| w.expires_at_ms()),
             expires_at_ms: reg.expires_at(),
             fingerprint: key.display_fingerprint(),
         };
@@ -1056,7 +1074,7 @@ impl RemoteLink {
             client,
             reg,
             token,
-            (window, link),
+            pairing,
             user_id,
             ctl_rx,
             start,
@@ -1344,6 +1362,16 @@ impl RemoteLink {
         let _ = self.shared.local_tx.send(LocalEvent::Notice {
             level,
             text: text.into(),
+            local_only: false,
+        });
+    }
+
+    /// A notice for the local chat only: the viewers got it as a coded `chat_event` (#6347).
+    fn local_notice(&self, level: NoticeLevel, text: impl Into<String>) {
+        let _ = self.shared.local_tx.send(LocalEvent::Notice {
+            level,
+            text: text.into(),
+            local_only: true,
         });
     }
 }
@@ -1612,7 +1640,7 @@ impl Actor {
         client: RelayClient,
         reg: super::relay::Registered,
         token: ConnectToken,
-        (window, window_link): (PairingWindow, String),
+        pairing: Option<(PairingWindow, String)>,
         user_id: i64,
         control: mpsc::UnboundedReceiver<Control>,
         start: ActorStart,
@@ -1625,6 +1653,7 @@ impl Actor {
             link.shared.deps.tuning.outbox,
             Arc::clone(&link.shared.outbox_stats),
         );
+        let (window, window_link) = pairing.unzip();
         if let Some(d) = &start.daemon {
             // #6304: nothing above the durable ceiling is signed.
             let d = Arc::clone(d);
@@ -1643,8 +1672,8 @@ impl Actor {
             told_login: false,
             told_refresh: None,
             replay: start.replay,
-            window: Some(window),
-            window_link: Some(window_link),
+            window,
+            window_link,
             pending_pair: None,
             queue: VecDeque::new(),
             queued_ids: 0,
@@ -3583,10 +3612,11 @@ impl Actor {
     /// The local transcript's copy of a notice this actor also sends to the viewers as a coded
     /// `chat_event`. A daemon (`amp-harness serve`) has no transcript of its own: its shell puts
     /// every link notice in the manager feed, which reaches the viewers a second time, without
-    /// the code (#6346). So a daemon's viewers get only the coded one.
+    /// the code (#6346). So a daemon's viewers get only the coded one, and an interactive chat
+    /// shows its copy without putting it in the feed (`local_only`, #6347).
     fn local_copy(&self, level: NoticeLevel, text: &str) {
         if self.link.mode() != HarnessMode::Daemon {
-            self.link.notice(level, text.to_owned());
+            self.link.local_notice(level, text.to_owned());
         }
     }
 
@@ -3706,6 +3736,10 @@ impl Actor {
     }
 
     async fn new_window(&mut self) -> Result<(String, i64), String> {
+        if self.link.mode() == HarnessMode::Daemon {
+            // 7.6 step 13 (#6347): no pairing window without a keyboard to answer it.
+            return Err(DAEMON_PAIRING.to_owned());
+        }
         let now = now_ms();
         let window = PairingWindow::new(now);
         self.client

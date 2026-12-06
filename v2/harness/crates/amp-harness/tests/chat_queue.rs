@@ -480,7 +480,7 @@ impl Rig {
         })
         .await;
         let hid = harness_id(mock);
-        let (secret, _) = pairing::parse_link_fragment(&enabled.link).unwrap();
+        let (secret, _) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
         let device = KeyPair::generate();
         let msg = pairing::build_pair_request(
             &secret,

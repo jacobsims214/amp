@@ -267,6 +267,8 @@ impl Rig {
         assert!(
             enabled
                 .link
+                .as_deref()
+                .unwrap()
                 .starts_with("https://amp.example.test/sessions/rs_")
         );
         assert!(
@@ -274,7 +276,7 @@ impl Rig {
                 .await,
             "hello"
         );
-        let (secret, h) = pairing::parse_link_fragment(&enabled.link).unwrap();
+        let (secret, h) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
         assert_eq!(h, self.hid());
         assert_eq!(
             self.mock.pairing().unwrap().0,
@@ -856,7 +858,7 @@ async fn relay_end_pairing_no_and_refusals() {
         r.drive(WAIT, |m| m.events().iter().any(|e| e["op"] == "hello"))
             .await
     );
-    let (secret, _) = pairing::parse_link_fragment(&enabled.link).unwrap();
+    let (secret, _) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
     let device = KeyPair::generate();
     let msg = pairing::build_pair_request(&secret, &r.sid(), &r.hid(), &device, "Chrome", now_ms());
     assert!(
@@ -1201,7 +1203,7 @@ async fn pairing_without_a_local_answer_pins_nothing() {
         r.drive(WAIT, |m| m.events().iter().any(|e| e["op"] == "hello"))
             .await
     );
-    let (secret, _) = pairing::parse_link_fragment(&enabled.link).unwrap();
+    let (secret, _) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
     let device = KeyPair::generate();
     let msg = pairing::build_pair_request(&secret, &r.sid(), &r.hid(), &device, "Chrome", now_ms());
     assert!(r.mock.send_pair_request(msg, USER, "x@example.test"));

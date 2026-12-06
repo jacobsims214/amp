@@ -203,7 +203,7 @@ async fn a_remote_answer_resolves_a_ticket_question_and_a_local_confirm_is_refus
     assert_eq!(tq["options"][1]["label"], "Stripe");
 
     // Pair a device (answered y at the laptop).
-    let (secret, _) = pairing::parse_link_fragment(&enabled.link).unwrap();
+    let (secret, _) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
     let device = KeyPair::generate();
     let msg = pairing::build_pair_request(&secret, &sid, &hid, &device, "Phone", now_ms());
     assert!(mock.send_pair_request(msg, USER, "x@example.test"));

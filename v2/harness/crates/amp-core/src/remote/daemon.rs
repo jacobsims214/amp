@@ -561,7 +561,10 @@ mod tests {
         let pid = std::process::id().to_string();
         for t in [&a, &b] {
             let name = t.file_name().unwrap().to_string_lossy().into_owned();
-            assert!(name.starts_with(&format!(".remote-daemon.json.{pid}.")), "{name}");
+            assert!(
+                name.starts_with(&format!(".remote-daemon.json.{pid}.")),
+                "{name}"
+            );
             assert!(name.ends_with(".tmp"), "{name}");
         }
     }
@@ -632,7 +635,10 @@ mod tests {
                 let mut seen = 0;
                 while !done.load(Ordering::SeqCst) {
                     if let Some(c) = store.load().and_then(|r| r.seq_ceiling) {
-                        assert!(c >= seen, "the ceiling on disk went from {seen} down to {c}");
+                        assert!(
+                            c >= seen,
+                            "the ceiling on disk went from {seen} down to {c}"
+                        );
                         seen = c;
                     }
                 }

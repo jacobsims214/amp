@@ -79,6 +79,9 @@ pub(crate) struct RemoteUi {
 /// What the link's events mean for the chat (applied by the shell).
 pub(crate) enum UiEvent {
     Line(NoticeLevel, String),
+    /// A line for this terminal only: the viewers got it from the link as a coded notice
+    /// (#6347), so it stays out of the manager feed.
+    LocalLine(NoticeLevel, String),
     Pairing,
     Badge(Option<(String, BadgeTone)>),
 }
@@ -128,7 +131,15 @@ impl RemoteUi {
         if let Some(rx) = &mut self.local {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    LocalEvent::Notice { level, text } => out.push(UiEvent::Line(level, text)),
+                    LocalEvent::Notice {
+                        level,
+                        text,
+                        local_only,
+                    } => out.push(if local_only {
+                        UiEvent::LocalLine(level, text)
+                    } else {
+                        UiEvent::Line(level, text)
+                    }),
                     LocalEvent::Pairing(prompt) => {
                         if let Some(old) = self.pending.take() {
                             // A newer request replaces it; the older one is refused (a link
@@ -307,6 +318,11 @@ pub fn clock(ms: i64, now_ms: i64) -> String {
         at.format("%b %-d %H:%M").to_string()
     }
 }
+
+/// What a daemon (`amp-harness serve`) says instead of a pairing link (#6347): it has no
+/// keyboard to answer one, so its devices are approved in AMP (7.8.4).
+pub const AMP_APPROVAL_HINT: &str = "New devices are approved in AMP: open the session on the \
+                                     device, then approve it on My work or Sessions.";
 
 /// `5 min`, `12 h`, `30 days`, roughly.
 pub fn span(ms: i64) -> String {
@@ -629,7 +645,9 @@ mod tests {
                 .into_iter()
                 .map(|e| match e {
                     UiEvent::Badge(b) => b.map(|(text, _)| text),
-                    UiEvent::Line(_, line) => panic!("unexpected chat line: {line}"),
+                    UiEvent::Line(_, line) | UiEvent::LocalLine(_, line) => {
+                        panic!("unexpected chat line: {line}")
+                    }
                     UiEvent::Pairing => panic!("unexpected pairing"),
                 })
                 .collect()
