@@ -181,7 +181,7 @@ export function Session() {
 }
 
 function SessionView({ sessionId }: { sessionId: string }) {
-  const { phase, state, sendPrompt, sendSlash, showLocal, commands, stop, disconnect, paired, retryLoad, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
+  const { phase, state, sendPrompt, sendSlash, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   // Mirrors `stick` for the render: the jump-to-latest pill shows while the reader is away from the bottom.
@@ -366,7 +366,8 @@ function SessionView({ sessionId }: { sessionId: string }) {
           (audit F6 — the inset used to live only on the status line). */}
       <Composer disabled={composerDisabled} disabledReason={disabledReason} busy={busy} queued={state.queue.length}
         online={online && canSign} onSend={sendPrompt} onStop={stop} safeArea={keyboard !== null}
-        commands={commands} onSlash={sendSlash} onLocal={showLocal} host={host} historyLoading={waitingForHistory} />
+        commands={commands} onSlash={sendSlash} onLocal={showLocal} host={host} historyLoading={waitingForHistory}
+        attach={attach} />
       {!keyboard && (
         <div className="pb-[env(safe-area-inset-bottom)] bg-surface-2">
           <StatusLine status={status} totals={state.totals} startedAt={state.hello?.started_at_ms ?? detail.started_at_ms} workers={state.workers} now={now} />

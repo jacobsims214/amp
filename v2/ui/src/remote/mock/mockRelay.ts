@@ -12,7 +12,7 @@ import { pairingLinkFor } from '../pairingLink'
 import type { RemoteDeps } from '../remote-context'
 import { RelayError, type EventStreamHandlers, type RelayTransport } from '../transport'
 import type {
-  ChatEvent, CommandEnvelope, CommandsBody, HarnessPin, HelloBody, HistoryBody, PromptBody, QueueItem, RelayFrame, SessionDetail, SessionStatus,
+  AttachBody, ChatEvent, CommandEnvelope, CommandsBody, HarnessPin, HelloBody, HistoryBody, PromptBody, QueueItem, RelayFrame, SessionDetail, SessionStatus,
   SessionSummary, SlashBody,
 } from '../types'
 
@@ -69,6 +69,11 @@ export interface MockRelayOptions {
   history?: { entries: ChatEvent[][]; pageEntries?: number; answer?: 'page' | 'silent' | 'refuse' }
   /** Advertise `slash` and send this `commands` event after the hello (5.9.1); `true`: MOCK_COMMANDS. */
   slash?: CommandsBody | boolean
+  /**
+   * Advertise `attach` and take uploads as a harness would (5.9.5): `started` for a start, nothing for a
+   * middle chunk, `done` for the last one; `refuse_start`: refuse every start with this code instead.
+   */
+  attach?: boolean | { refuse_start?: string }
 }
 
 /** A harness's `commands` event (5.9.1, 5.9.3): the remote-safe commands and the local-only names. */
@@ -167,6 +172,10 @@ export class MockRelay {
   revoked = false
   /** The `history` the fake harness answers (6.6); null: not advertised. */
   history: MockRelayOptions['history'] | null
+  /** `attach` (5.9.5); null: not advertised. */
+  readonly attach: { refuse_start?: string } | null
+  /** Uploads by id: bytes received so far, and whether they are whole and unsent. */
+  readonly uploads = new Map<string, { name: string; mime: string; size: number; received: number; next: number; ready: boolean }>()
   /** Every chat_event the fake harness sent: the live part of its session file. */
   private liveChat: ChatEvent[] = []
 
@@ -177,9 +186,10 @@ export class MockRelay {
     if (opts.status) this.statusBody = { ...this.statusBody, ...opts.status }
     this.history = opts.history ?? null
     this.commands = opts.slash === true ? MOCK_COMMANDS : opts.slash || null
+    this.attach = opts.attach === true ? {} : opts.attach || null
     const hello: HelloBody = {
       harness: { harness_id: MOCK_HARNESS_ID, harness_pub: MOCK_HARNESS_PUB, host: 'jacobs-mbp', os: 'macos', version: '0.4.0' },
-      user_id: 1001, ops: ['prompt', 'stop', 'detach', ...(opts.history ? ['history'] : []), ...(this.commands ? ['slash'] : [])],
+      user_id: 1001, ops: ['prompt', 'stop', 'detach', ...(opts.history ? ['history'] : []), ...(this.commands ? ['slash'] : []), ...(this.attach ? ['attach'] : [])],
       started_at_ms: Date.now() - 3_600_000, expires_at_ms: null, idle_timeout_s: null,
       status: this.statusBody,
     }
@@ -285,7 +295,14 @@ export class MockRelay {
     // Answer asynchronously, as the real harness does over the relay.
     setTimeout(() => {
       if (env.op === 'prompt') {
-        const { text } = env.body as PromptBody
+        const { text, attachments } = env.body as PromptBody
+        if (attachments?.length) {
+          if (!this.attach || attachments.some(id => !this.uploads.get(id)?.ready)) {
+            this.emit('refused', { ref, op: 'prompt', code: 'unknown_upload', message: 'Not a ready upload.', last_seq: null }, env.device_id)
+            return
+          }
+          for (const id of attachments) this.uploads.delete(id)
+        }
         const prompt_id = `p_${++this.promptN}`
         if (this.running) {
           if (this.queue.length >= 5) {
@@ -310,6 +327,8 @@ export class MockRelay {
         this.setBusy(false)
       } else if (env.op === 'slash' && this.commands) {
         this.answerSlash(env, env.body as SlashBody)
+      } else if (env.op === 'attach' && this.attach) {
+        this.answerAttach(env, env.body as AttachBody)
       } else if (env.op === 'history' && this.history) {
         this.answerHistory(env, env.body as HistoryBody)
       } else if (env.op === 'detach') {
@@ -317,6 +336,26 @@ export class MockRelay {
         this.emit('bye', { reason: 'detached' })
       }
     }, 0)
+  }
+
+  /** 5.9.5, roughly as the harness does (the hash isn't checked: the mock keeps no bytes). */
+  private answerAttach(env: CommandEnvelope, body: AttachBody) {
+    const ref = { device_id: env.device_id, seq: env.seq }
+    const refuse = (code: string, message: string) => this.emit('refused', { ref, op: 'attach', code, message, last_seq: null }, env.device_id)
+    const ack = () => this.emit('ack', { ref, op: 'attach', result: body.phase === 'start' ? 'started' : 'done', prompt_id: null, queue_position: null }, env.device_id)
+    if (body.phase === 'start') {
+      if (this.attach!.refuse_start) return refuse(this.attach!.refuse_start, 'Refused by the mock.')
+      if (body.size > 10_485_760) return refuse('upload_too_large', 'Files are 10 MiB at most.')
+      this.uploads.set(body.upload_id, { name: body.name, mime: body.mime, size: body.size, received: 0, next: 0, ready: false })
+      return ack()
+    }
+    if (body.phase === 'cancel') { this.uploads.delete(body.upload_id); return ack() }
+    const u = this.uploads.get(body.upload_id)
+    if (!u || u.ready) return refuse('unknown_upload', 'No such upload.')
+    if (body.index !== u.next) { this.uploads.delete(body.upload_id); return refuse('bad_chunk', 'Out of order.') }
+    u.next++
+    u.received += Math.floor(body.data.length * 3 / 4)
+    if (u.received >= u.size) { u.ready = true; ack() }
   }
 
   /** 5.9.2, roughly as the harness does: refuses what isn't listed, `busy` for an idle-only command
@@ -543,7 +582,7 @@ export function devMockDeps(kind: string = '1', stream?: { at_ms: number; event:
   const relay = replay
     ? new MockRelay({ stream: replay, others, online: !opts.offline, status: { model: 'faux/faux-1', context_pct: 4, cost_usd_micros: 177_000,
         project: { id: 158, name: 'QA 2365 plan' }, ticket_id: 514, branch: 'remote-m1', workers_running: opts.scene === 'workers' ? 2 : 0 } })
-    : new MockRelay({ seed: true, others, history: { entries: historyEntries(12), pageEntries: 6 }, slash: true })
+    : new MockRelay({ seed: true, others, history: { entries: historyEntries(12), pageEntries: 6 }, slash: true, attach: true })
   // Stopped inside a run (a cut replay, the worker scene): the fake harness is busy.
   const open = replay?.reduce<string | null>((run, e) => e.event.type === 'run_start' ? e.event.run_id : e.event.type === 'run_end' ? null : run, null)
   if (open) relay.markRunning(open)

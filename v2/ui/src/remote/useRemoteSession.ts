@@ -3,16 +3,16 @@
  * open (reconnecting with from_seq, reopening after 60 s of silence), runs every
  * frame through the event check in order, and sends signed commands.
  */
-import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { useRemote } from './remote-context'
 import { buildCommand, checkEvent, CommandInputError, historyBody, isSecurityVerdict, newClientMsgId, nextSeq, opAdvertised, type EventCheck } from './envelope'
 import { NotPairedError } from './crypto'
 import { KeyGateError } from './keyGate'
-import { RelayError } from './transport'
+import { cancelAttachment, CommandSender, RelayError, uploadAttachment, UploadAbortedError, type AttachFile, type UploadProgress } from './transport'
 import { isSessionEnded } from '../lib/session'
 import { forgetPairingLink, pairingLinkFor, type PairingLink } from './pairingLink'
 import { initialSessionState, refusalText, sessionReducer, type SessionState } from './session'
-import type { CommandBody, CommandOp, CommandsBody, HarnessPin, RefusedBody, SessionDetail, SlashBody } from './types'
+import type { AckBody, CommandBody, CommandOp, CommandsBody, HarnessPin, PromptBody, RefusedBody, SessionDetail, SlashBody } from './types'
 
 /** Reopen the stream after this long without a byte (keepalives come every 20 s). */
 export const SILENCE_MS = 60_000
@@ -32,6 +32,40 @@ export function isTransientLoadError(e: unknown): boolean {
   if (e instanceof RelayError) return e.status >= 500 || e.status === 408 || e.status === 429 || e.status === 0
   return e instanceof TypeError
 }
+
+/** How long an upload waits for the harness's `done` on its last chunk (it hashes the file first, 5.9.5). */
+export const ATTACH_DONE_TIMEOUT_MS = 30_000
+
+/** Human words for the harness's attach refusals (5.9.5, protocol 9.2). */
+export function attachRefusalText(code: string, message?: string | null): string {
+  const known: Record<string, string> = {
+    upload_too_large: 'The laptop takes files of 10 MiB at most.',
+    upload_quota: 'The laptop is holding too many uploads. Send or remove some first.',
+    bad_chunk: 'Part of the file arrived out of order. Try again.',
+    unknown_upload: 'The laptop dropped this upload. Try again.',
+    upload_mismatch: 'The file arrived damaged. Try again.',
+  }
+  return known[code] ?? refusalText(code, message)
+}
+
+/** An upload failed for a reason to show on its chip. */
+export class UploadFailedError extends Error {
+  constructor(message: string) { super(message); this.name = 'UploadFailedError' }
+}
+
+/** A ready upload named by a prompt (5.9.5). */
+export interface AttachedFile { upload_id: string; name: string }
+
+/** What the composer needs to attach files, when the harness advertises `attach` and this device can sign. */
+export interface AttachApi {
+  /** Uploads one file; resolves once the harness has it whole (`done` on the last chunk), rejects with
+   *  `UploadAbortedError` after `signal` aborts (a `cancel` is sent) or `UploadFailedError` for a refusal. */
+  upload(file: AttachFile, opts: { upload_id: string; signal?: AbortSignal; onProgress?: (p: UploadProgress) => void }): Promise<void>
+  /** Drops a ready upload that no prompt has named yet (best effort). */
+  cancel(upload_id: string): void
+}
+
+type CommandReply = { op: 'ack'; body: AckBody } | { op: 'refused'; body: RefusedBody }
 
 export type Phase =
   | { kind: 'loading' }
@@ -58,6 +92,8 @@ export function useRemoteSession(sessionId: string) {
   const lastSent = useRef(0)
   const sent = useRef(new Map<number, Sent>())
   const ackTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>())
+  /** Uploads in flight watch this device's acks and refusals (5.9.5). */
+  const replyListeners = useRef(new Set<(r: CommandReply) => void>())
   /** Bumped after a pairing succeeds, to load the new pin. */
   const [loads, setLoads] = useState(0)
 
@@ -177,7 +213,14 @@ export function useRemoteSession(sessionId: string) {
     }
   }, [post])
 
-  const sendPrompt = useCallback((text: string) => sendCommand('prompt', { text, client_msg_id: newClientMsgId() }, text), [sendCommand])
+  const attachOn = opAdvertised(state.hello, 'attach')
+  /** A prompt; `attachments` (ready uploads) only reach a harness that advertises `attach` (5.9.5). */
+  const sendPrompt = useCallback((text: string, attachments?: AttachedFile[]) => {
+    const body: PromptBody = attachOn && attachments?.length
+      ? { text, client_msg_id: newClientMsgId(), attachments: attachments.map(a => a.upload_id) }
+      : { text, client_msg_id: newClientMsgId() }
+    return sendCommand('prompt', body, text || (attachments ?? []).map(a => a.name).join(', '))
+  }, [sendCommand, attachOn])
   const stop = useCallback(() => sendCommand('stop', {}), [sendCommand])
   /** A `slash` command (5.9.2), built by `slashIntent`; `text` is the line as typed, shown with its output. */
   const sendSlash = useCallback((body: SlashBody, text: string) => sendCommand('slash', body, text), [sendCommand])
@@ -268,6 +311,10 @@ export function useRemoteSession(sessionId: string) {
           const ref = (env.body as { ref?: { device_id: string; seq: number } | null }).ref
           if (ref && ref.device_id === deviceId) {
             clearTimeout(ackTimers.current.get(ref.seq))
+            if (env.op !== 'history_page') {
+              const reply = { op: env.op, body: env.body } as CommandReply
+              for (const l of replyListeners.current) l(reply)
+            }
             if (env.op === 'refused' && (env.body as RefusedBody).op !== 'history' && maybeResend(env.body as RefusedBody)) return dispatch({ type: 'skip', seq: env.seq })
           }
         }
@@ -355,9 +402,70 @@ export function useRemoteSession(sessionId: string) {
     }
   }, [transport, sessionId, deviceId, sendCommand])
 
+  // ── Attachments (5.9.5) ──────────────────────────────────────────────────
+  // One upload at a time per device (the composer queues them). Signed with the page's seq counter.
+  const attach = useMemo<AttachApi | null>(() => {
+    if (!attachOn || !deviceId || !harnessId) return null
+    const sender = () => new CommandSender({ transport, crypto, session_id: sessionId, harness_id: harnessId, device_id: deviceId, lastSent })
+    return {
+      async upload(file, { upload_id, signal, onProgress }) {
+        if (stateRef.current.online === false) throw new UploadFailedError(refusalText('harness_offline'))
+        // Every seq this upload signs is above the floor; a refusal of an `attach` above it is this
+        // upload's (only one is in flight per device; an older one's best-effort cancel is below it).
+        const floor = lastSent.current + 1
+        const acked = new Map<number, AckBody['result']>()
+        let refusal: RefusedBody | null = null
+        let wake = () => {}
+        const inner = new AbortController()
+        const onAbort = () => { inner.abort(); wake() }
+        const listener = (r: CommandReply) => {
+          if (r.body.op !== 'attach' || !r.body.ref || r.body.ref.seq < floor) return
+          if (r.op === 'ack') acked.set(r.body.ref.seq, r.body.result)
+          else if (!refusal) { refusal = r.body; inner.abort() }
+          wake()
+        }
+        const failed = () => new UploadFailedError(attachRefusalText(refusal!.code, refusal!.message))
+        if (signal?.aborted) throw new UploadAbortedError(upload_id)
+        signal?.addEventListener('abort', onAbort)
+        replyListeners.current.add(listener)
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          let last_seq: number
+          try {
+            ({ last_seq } = await uploadAttachment(sender(), file, { upload_id, signal: inner.signal, onProgress }))
+          } catch (e) {
+            if (refusal) throw failed()
+            if (e instanceof UploadAbortedError || e instanceof UploadFailedError) throw e
+            throw new UploadFailedError(e instanceof KeyGateError ? e.message
+              : e instanceof RelayError ? refusalText(e.code, e.message)
+              : e instanceof CommandInputError ? e.message
+              : 'Couldn\'t reach AMP. Check your connection.')
+          }
+          // Every chunk is through; the harness checks the hash and acks the last one `done`.
+          await new Promise<void>((resolve, reject) => {
+            wake = () => {
+              if (refusal) reject(failed())
+              else if (signal?.aborted) {
+                void cancelAttachment(sender(), upload_id).catch(() => {})
+                reject(new UploadAbortedError(upload_id))
+              } else if (acked.get(last_seq) === 'done') resolve()
+            }
+            timer = setTimeout(() => reject(new UploadFailedError('No answer from the laptop.')), ATTACH_DONE_TIMEOUT_MS)
+            wake()
+          })
+        } finally {
+          clearTimeout(timer)
+          replyListeners.current.delete(listener)
+          signal?.removeEventListener('abort', onAbort)
+        }
+      },
+      cancel(upload_id) { void cancelAttachment(sender(), upload_id).catch(() => {}) },
+    }
+  }, [attachOn, deviceId, harnessId, transport, crypto, sessionId])
+
   // What the composer may run (5.9.1): null when the harness doesn't advertise `slash` (a typed `/…` is
   // then prompt text, as with an older harness); an empty list until its `commands` event arrives.
   const commands: CommandsBody | null = opAdvertised(state.hello, 'slash') ? (state.commands ?? { commands: [], local_only: [] }) : null
 
-  return { phase, state, sendPrompt, sendSlash, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
+  return { phase, state, sendPrompt, sendSlash, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
 }
