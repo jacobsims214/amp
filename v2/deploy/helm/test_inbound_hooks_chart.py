@@ -48,16 +48,25 @@ def test(args, label, enabled=True):
         check(upload is not None and upload.get("match") == {"prefix": "/api/receipt-uploads/"}
               and upload.get("route", {}).get("cluster") == "amp_api_rest" and authz_disabled(upload),
               f"{label}/{listener}: receipt upload route is {upload}")
+        # Artifact file uploads (#4937, #6301) also carry a one-time token in
+        # the path, so they skip ext_authz the same way and reach amp-api.
+        art = first_match(routes, "/api/artifact-uploads/abc")
+        check(art is not None and art.get("match") == {"prefix": "/api/artifact-uploads/"}
+              and art.get("route", {}).get("cluster") == "amp_api_rest" and authz_disabled(art),
+              f"{label}/{listener}: artifact upload route is {art}")
+        artifact_read = first_match(routes, "/api/artifacts/12")
+        check(artifact_read is not None and not authz_disabled(artifact_read),
+              f"{label}/{listener}: artifact reads lost their session check: {artifact_read}")
         evidence = first_match(routes, "/api/receipts/3/5/attempts/1/abc/video.mp4")
         check(evidence is not None and not authz_disabled(evidence),
               f"{label}/{listener}: evidence reads lost their session check: {evidence}")
-        # Only the hook and receipt-upload prefixes are opened: nothing else
-        # under /api skips ext_authz.
+        # Only the hook, receipt-upload and artifact-upload prefixes are
+        # opened: nothing else under /api skips ext_authz.
         for r in routes:
             m = r.get("match", {})
             p = m.get("prefix", m.get("path", ""))
             if p.startswith("/api") and authz_disabled(r):
-                check(p in ("/api/hooks/", "/api/receipt-uploads/"), f"{label}/{listener}: {p} skips ext_authz")
+                check(p in ("/api/hooks/", "/api/receipt-uploads/", "/api/artifact-uploads/"), f"{label}/{listener}: {p} skips ext_authz")
     # Nothing in front of Envoy: no Ingress or Gateway objects for it.
     kinds = {d.get("kind") for d in docs}
     check(not kinds & {"Ingress", "HTTPRoute", "Gateway", "IngressRoute", "VirtualService"},

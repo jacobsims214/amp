@@ -147,7 +147,8 @@ runAsUser: 0
 {{- end }}
 {{- end -}}
 
-{{/* amp.receiptUploadRoutes: verification receipt evidence uploads (#126).
+{{/* amp.receiptUploadRoutes: verification receipt evidence uploads (#126),
+     and artifact file uploads (#4937) further down.
      The one-time token in the path is the credential, checked by amp-api,
      so ext_authz is off for this prefix only. Uploads are up to
      ampApi.receipts.maxBytes (200 MiB), so the route timeout is long and a
@@ -160,6 +161,20 @@ runAsUser: 0
     cluster: amp_api_rest
     timeout: {{ .Values.ampApi.receipts.uploadTimeout | default "3600s" }}
     idle_timeout: {{ .Values.ampApi.receipts.uploadIdleTimeout | default "120s" }}
+  typed_per_filter_config:
+    envoy.filters.http.ext_authz:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+      disabled: true
+# ---- Artifact file uploads (#4937, #6301): the one-time token in the path is
+# the credential, checked by amp-api (single-use, hashed, 15 min), so
+# ext_authz is off for this prefix only. Uploads are capped at 10 MB
+# (domain.MaxArtifactBytes). amp-api's session middleware already exempts
+# this prefix (authExceptHealth); without this route the PUT fell through to
+# the /api prefix and got a 302 to Dex. ----
+- match: { prefix: "/api/artifact-uploads/" }
+  route:
+    cluster: amp_api_rest
+    timeout: 120s
   typed_per_filter_config:
     envoy.filters.http.ext_authz:
       "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
