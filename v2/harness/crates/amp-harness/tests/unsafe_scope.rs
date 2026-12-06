@@ -33,7 +33,11 @@ fn unsafe_code_is_allowed_only_in_take_agent_token() {
         .to_path_buf();
     let mut files = Vec::new();
     rust_files(&crates, &mut files);
-    assert!(files.len() > 10, "found too few .rs files under {}", crates.display());
+    assert!(
+        files.len() > 10,
+        "found too few .rs files under {}",
+        crates.display()
+    );
 
     // Built from pieces so this file doesn't count itself.
     let lint = ["unsafe", "_code"].concat();
@@ -47,6 +51,14 @@ fn unsafe_code_is_allowed_only_in_take_agent_token() {
             }
         }
     }
-    assert_eq!(hits.len(), 1, "expected exactly one unsafe_code exception, found {hits:?}");
-    assert_eq!(hits[0].0, Path::new("amp-harness/src/main.rs"), "found {hits:?}");
+    assert_eq!(
+        hits.len(),
+        1,
+        "expected exactly one unsafe_code exception, found {hits:?}"
+    );
+    assert_eq!(
+        hits[0].0,
+        Path::new("amp-harness/src/main.rs"),
+        "found {hits:?}"
+    );
 }

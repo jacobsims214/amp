@@ -250,7 +250,28 @@ fn take_agent_token() {
     amp_mcp::install_agent_token(value);
 }
 
+/// Linux only: marks this process non-dumpable (`PR_SET_DUMPABLE` 0, #6333). `remove_var` in
+/// [`take_agent_token`] doesn't change `/proc/<pid>/environ`, which keeps showing the initial
+/// environment, so without this any same-uid child (a bash tool call running
+/// `cat /proc/$PPID/environ`) could read AMP_AGENT_TOKEN or AMP_TOKEN. A non-dumpable process's
+/// `environ`, `mem` and `fd` are readable only with CAP_SYS_PTRACE, which Docker drops by default.
+/// Children reset the flag on exec, so tools are unaffected.
+///
+/// Done always, not only when AMP_AGENT_TOKEN is set: AMP_TOKEN and other secrets can sit in the
+/// initial environment too, and the process holds login tokens in memory. The cost is no core
+/// dumps for amp-harness on Linux. A failure is reported and startup goes on.
+#[cfg(target_os = "linux")]
+fn harden_process() {
+    if let Err(e) = nix::sys::prctl::set_dumpable(false) {
+        eprintln!("amp-harness: warning: can't mark the process non-dumpable: {e}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn harden_process() {}
+
 fn main() -> ExitCode {
+    harden_process();
     take_agent_token();
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

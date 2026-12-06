@@ -32,6 +32,13 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 x509-parser.workspace = true
 
+# Linux: mark the process non-dumpable at startup (#6333), so same-uid children can't read its
+# initial environment (AMP_AGENT_TOKEN, AMP_TOKEN) from /proc/<pid>/environ. nix's safe
+# `sys::prctl::set_dumpable` keeps main.rs at its one unsafe exception. Same version as the
+# unix dev-dependency below.
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.29", default-features = false, features = ["process"] }
+
 [dev-dependencies]
 # tests/remote_rig.rs (#2376): #2373's in-process mock relay behind a stand-in AMP.
 amp-core = { workspace = true, features = ["mock-relay"] }
