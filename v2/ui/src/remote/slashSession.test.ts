@@ -43,10 +43,33 @@ describe('session state: commands and slash output (#6267, protocol 5.9)', () =>
     expect(s.outgoing).toEqual([])
   })
 
-  it('keeps a refused command with the refusal in words', () => {
+  it('keeps a refused command with the refusal in words, as a transcript row (#6340)', () => {
     const s = run([sentSlash(300, '/compact'),
       ev('refused', { ref: { device_id: 'me', seq: 300 }, op: 'slash', code: 'busy', message: 'A run is in progress.', last_seq: null }, 'me')])
-    expect(s.outgoing[0]).toMatchObject({ state: 'refused', problem: 'The agent is busy. Try that command again when the run ends.' })
+    expect(s.outgoing).toEqual([])
+    expect(s.items.at(-1)).toMatchObject({ kind: 'command', text: '/compact', problem: 'The agent is busy. Try that command again when the run ends.' })
+  })
+
+  it('keeps refused commands where they happened: a later prompt and reply go below them (#6340)', () => {
+    const chat = (body: unknown) => ev('chat_event', body)
+    const refuse = (s: number, code: string, message: string) =>
+      ev('refused', { ref: { device_id: 'me', seq: s }, op: 'slash', code, message, last_seq: null }, 'me')
+    const s = run([
+      sentSlash(400, '/model manager openrouter/x'), refuse(400, 'local_only', 'That command works only at the laptop.'),
+      sentSlash(401, '/ticket abc'), refuse(401, 'invalid_args', 'Bad argument.'),
+      { type: 'outgoing', out: { seq: 402, op: 'prompt', client_msg_id: 'm-1', text: 'next', state: 'forwarded', prompt_id: null, problem: null } },
+      ev('ack', { ref: { device_id: 'me', seq: 402 }, op: 'prompt', result: 'started', prompt_id: 'p1', queue_position: null }, 'me'),
+      chat({ type: 'user_message', prompt_id: 'p1', text: 'next', origin: 'remote', device_id: 'me', device_name: 'Chrome on macOS' }),
+      chat({ type: 'run_start', run_id: 'r1', prompt_id: 'p1' }),
+      chat({ type: 'message_start', message_id: 'm1', model: 'x', provider: 'y' }),
+      chat({ type: 'text_delta', message_id: 'm1', delta: 'Done.' }),
+    ])
+    expect(s.items.map(i => i.kind === 'command' ? `command:${i.text}` : i.kind))
+      .toEqual(['command:/model manager openrouter/x', 'command:/ticket abc', 'user', 'assistant'])
+    const refused = s.items.filter(i => i.kind === 'command').map(i => i.kind === 'command' && i.problem)
+    expect(refused.every(p => typeof p === 'string' && p.length > 0)).toBe(true)
+    // Nothing refused is left in the outbox, which renders after the whole transcript.
+    expect(s.outgoing.filter(o => o.state === 'refused')).toEqual([])
   })
 
   it('draws /help as a command row', () => {

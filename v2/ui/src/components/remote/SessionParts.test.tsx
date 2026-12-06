@@ -311,3 +311,15 @@ describe('Attachments on a sent message (#6315)', () => {
     expect(screen.getByTestId('user-message').querySelector('.bg-ink')).toBeNull()
   })
 })
+
+describe('TranscriptRow: a refused slash command (#6340)', () => {
+  it('shows the command and the refusal in words, not as output', () => {
+    const item: TranscriptItem = { kind: 'command', key: 'c1', text: '/ticket abc', output: '', at: NOW,
+      problem: 'The laptop doesn\'t take that argument for this command.' }
+    render(<TranscriptRow item={item} now={NOW} />)
+    const row = screen.getByTestId('command-refused')
+    expect(row).toHaveTextContent('/ticket abc')
+    expect(row).toHaveTextContent('The laptop doesn\'t take that argument for this command.')
+    expect(screen.queryByTestId('command-output')).toBeNull()
+  })
+})

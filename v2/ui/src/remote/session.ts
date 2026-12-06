@@ -30,8 +30,9 @@ export type TranscriptItem =
   | { kind: 'gap'; key: string }
   | { kind: 'security'; key: string; verdict: EventVerdict }
   /** A slash command this device ran and what it printed (`ack.output`, 5.9.2), or `/help` drawn here.
-   *  Only this device sees it: the harness's `remote_slash` notice is what every viewer gets. */
-  | { kind: 'command'; key: string; text: string; output: string; at: number }
+   *  Only this device sees it: the harness's `remote_slash` notice is what every viewer gets.
+   *  `problem`: the laptop refused it (#6340), in words; the row then shows the refusal, not output. */
+  | { kind: 'command'; key: string; text: string; output: string; at: number; problem?: string }
 
 /** All the text of one kind in an assistant message. */
 export const blockText = (a: { blocks: Block[] }, kind: Block['kind']) => a.blocks.filter(b => b.kind === kind).map(b => b.text).join('')
@@ -434,8 +435,14 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
         const kind = base.history.loading ?? 'latest'
         return { ...base, history: { ...base.history, loading: null, pendingSeq: null, error: { kind, text: refusalText(b.code, b.message) } } }
       }
+      const problem = refusalText(b.code, b.message)
+      // A refused slash command is over (#6340): it leaves the outbox, which renders after the
+      // transcript, and becomes a transcript row where it happened, so later turns go below it.
+      const cmd = base.outgoing.find(o => o.seq === b.ref!.seq && o.op === 'slash')
+      if (cmd) return { ...base, outgoing: base.outgoing.filter(o => o !== cmd),
+        items: [...base.items, { kind: 'command', key: nextKey('c'), text: cmd.text ?? '/', output: '', at: env.ts, problem }] }
       return { ...base, outgoing: base.outgoing.map(o => o.seq === b.ref!.seq
-        ? { ...o, state: 'refused', problem: refusalText(b.code, b.message) } : o) }
+        ? { ...o, state: 'refused', problem } : o) }
     }
     case 'bye':
       return { ...base, ended: { reason: (env.body as ByeBody).reason ?? 'harness_ended' } }

@@ -280,6 +280,13 @@ export function TranscriptRow({ item, now, myDeviceId = null }: { item: Transcri
         </div>
       )
     case 'command':
+      // A slash command the laptop refused (#6340): drawn like the outgoing row it was, with the refusal under it.
+      if (item.problem !== undefined) return (
+        <div className="flex flex-col items-end" data-testid="command-refused">
+          <div className="max-w-[min(85%,680px)] px-3 py-2 font-mono text-[13px] leading-6 whitespace-pre-wrap break-words border border-danger bg-surface text-ink">{item.text}</div>
+          <span className="text-[11px] mt-1 text-danger-ink">{item.problem}</span>
+        </div>
+      )
       // A slash command this device ran and what it printed (5.9.2): untrusted plain text, under the command.
       return (
         <div className="grid gap-1 min-w-0" data-testid="command-output">
