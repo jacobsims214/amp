@@ -445,7 +445,11 @@ pub async fn run(args: ChatArgs) -> Result<(), CliError> {
             &session.feed,
             project_id,
             &settings,
-            shell.remote_host(),
+            // #6258: history (protocol 6.6) reads the file the chat writes now.
+            Arc::new(crate::remote::WithSessionFile {
+                host: shell.remote_host(),
+                file: Arc::clone(&session_file),
+            }),
         )
         .await;
         // #2376: `/remote` turns it on, shows why it can't, and draws the badge and pairing.

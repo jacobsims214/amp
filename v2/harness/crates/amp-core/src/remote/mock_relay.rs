@@ -407,7 +407,7 @@ async fn events(
             );
             let op = env.get("op").and_then(Value::as_str).unwrap_or_default();
             let device_ok = env.get("device_id").is_some_and(Value::is_null)
-                || matches!(op, "ack" | "refused" | "pair_result");
+                || matches!(op, "ack" | "refused" | "pair_result" | "history_page");
             if verdict != "ok" || !device_ok {
                 let code = if verdict == "ok" {
                     "malformed"

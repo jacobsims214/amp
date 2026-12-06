@@ -35,21 +35,23 @@ use super::crypto::{KeyPair, KeyStore};
 use super::envelope::{
     self, Code, Command, CommandContext, EventSigner, Refusal, ReplayState, VerifiedCommand,
 };
+use super::history::{self, LiveState};
 use super::live::{self, LiveEntry, LiveRecord};
 use super::outbox::{Outbox, OutboxLimits, OutboxStats};
 use super::pairing::{
     self, PairCandidate, PairCheckInput, PairResult, PairingWindow, PinStore, StoredPin,
 };
 use super::pending::{self as pending_ends, PendingEnd, PendingStore};
-use super::redact::{self, DeltaGuard, Redactor};
+use super::redact::{DeltaGuard, Redactor};
 use super::relay::{ConnectToken, Frame, RelayClient, RelayError, now_ms};
 use crate::chat_event::{ChatEvent, NoticeLevel, PromptOrigin, QueueItem, RunOutcome};
 use crate::manager_feed::{FeedEntry, ManagerFeed};
 
 /// At most this many prompts wait in the follow-up queue (section 5.4).
 pub const QUEUE_MAX: usize = 5;
-/// The ops an M1 harness advertises in `hello.ops`.
-pub const OPS: [&str; 3] = ["prompt", "stop", "detach"];
+/// The ops this harness advertises in `hello.ops` and accepts (section 5.6 step 12): M1's, and
+/// `history` (6.6, #6258: the latest page; older pages are #6262's).
+pub const OPS: [&str; 4] = ["prompt", "stop", "detach", "history"];
 
 /// Where the session's chat comes from and where remote input goes: the chat's shell.
 pub trait RemoteHost: Send + Sync {
@@ -65,6 +67,12 @@ pub trait RemoteHost: Send + Sync {
     fn stop(&self) -> BoxFuture<'static, ()>;
     /// What `status` reports.
     fn status(&self) -> HostStatus;
+    /// The session file the chat writes now (it changes with a `/sessions` resume), the source
+    /// of history (6.6.1). `None`: the chat keeps no file (`--no-session`), so history is the
+    /// live tail only.
+    fn session_file(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Whether the chat is busy for remote devices: a manager reply is running, by the host's word
@@ -1004,6 +1012,10 @@ struct Actor {
     busy: bool,
     feed_seen: u64,
     guard: DeltaGuard,
+    /// The open run and the live state, as sent: the latest history page's tail (6.6.4).
+    tail: LiveState,
+    /// `history` commands per device (6.6.3: at most 20 a minute).
+    history_rate: std::collections::HashMap<String, Bucket>,
     viewers: u32,
     online: bool,
     started_at_ms: i64,
@@ -1072,6 +1084,8 @@ impl Actor {
             busy: false,
             feed_seen: link.shared.deps.feed.last_seq(),
             guard: DeltaGuard::default(),
+            tail: LiveState::default(),
+            history_rate: Default::default(),
             viewers: 0,
             online: false,
             started_at_ms: reg.started_at_ms,
@@ -1320,6 +1334,7 @@ impl Actor {
         self.start_tasks();
         self.publish_state();
         let feed = Arc::clone(&self.deps().feed);
+        self.seed_tail(&feed);
         let (catch_up, mut feed_rx) = feed.subscribe_from(self.feed_seen);
         if let Ok(entries) = catch_up {
             for e in entries {
@@ -1407,6 +1422,19 @@ impl Actor {
         };
         if let Some((reason, tell_relay)) = end {
             self.finish(&reason, tell_relay).await;
+        }
+    }
+
+    /// The chat before `/remote` (#6258): a run already going, the queue and worker chips, from
+    /// what the feed still holds up to where the link starts reading. The file has the rest.
+    fn seed_tail(&mut self, feed: &ManagerFeed) {
+        let Some(oldest) = feed.oldest_seq() else {
+            return;
+        };
+        for e in feed.since(oldest.saturating_sub(1)).unwrap_or_default() {
+            if e.seq <= self.feed_seen {
+                self.tail.observe(&history::tidy(e.event), e.at_ms);
+            }
         }
     }
 
@@ -1754,7 +1782,7 @@ impl Actor {
             harness_id: self.key.id(),
             pins: &pins,
         };
-        let cmd = match envelope::check_command(text, &ctx, &mut self.replay) {
+        let cmd = match envelope::check_command_with_ops(text, &ctx, &mut self.replay, &OPS) {
             Ok(c) => c,
             Err(r) => {
                 self.refuse(&r);
@@ -1763,10 +1791,10 @@ impl Actor {
         };
         // Step 14: rate limits.
         let now = now_ms();
-        let allowed = match cmd.command {
-            Command::Prompt { .. } => self.prompts.take(now),
-            // The v1 additions (#6249, #6245) never pass `check_command`'s M1 allowlist yet.
-            _ => self.ops.take(now),
+        let allowed = match cmd.command.rate_class() {
+            envelope::RateClass::Prompt => self.prompts.take(now),
+            // `history` is an "other op" (6.6.3); `attach` isn't advertised yet (#6249).
+            envelope::RateClass::Other | envelope::RateClass::Chunk => self.ops.take(now),
         };
         if !allowed {
             self.refuse(&Refusal {
@@ -1877,7 +1905,10 @@ impl Actor {
                 self.log_action("detach", Some(&device_id), "done");
                 return Some(("detached".into(), true));
             }
-            // Not advertised in `hello.ops` yet, so `check_command` refuses them first.
+            Command::History { before, limit } => {
+                self.history(device_id, seq, before, limit).await;
+            }
+            // Not advertised in `hello.ops` yet, so the command check refuses them first.
             other => {
                 self.refuse(&Refusal {
                     code: Code::UnknownOp,
@@ -1889,6 +1920,72 @@ impl Actor {
             }
         }
         None
+    }
+
+    /// `history` (6.6.3): the latest page for `before: null`, built here between two events so
+    /// the outbox can give it `through_seq` = its seq - 1 (6.6.4). Older pages (a cursor) are
+    /// #6262's: until then they are refused as `history_unavailable`.
+    async fn history(&mut self, device_id: String, seq: i64, before: Option<String>, limit: u32) {
+        let refuse = |code| Refusal {
+            code,
+            device_id: Some(device_id.clone()),
+            seq: Some(seq),
+            op: Some("history".into()),
+            last_seq: None,
+        };
+        let now = now_ms();
+        let allowed = self
+            .history_rate
+            .entry(device_id.clone())
+            .or_insert_with(|| {
+                Bucket::new(
+                    history::HISTORY_PER_DEVICE_PER_MIN,
+                    history::HISTORY_PER_DEVICE_PER_MIN,
+                )
+            })
+            .take(now);
+        if !allowed {
+            self.refuse(&refuse(Code::RateLimited));
+            return;
+        }
+        if before.is_some() {
+            self.refuse(&refuse(Code::HistoryUnavailable));
+            return;
+        }
+        let file = self.deps().host.session_file();
+        // The actor waits for the read: no event is sent meanwhile, so the page and the tail
+        // stay at one place in the stream.
+        let read = tokio::task::spawn_blocking(move || read_history(file.as_deref())).await;
+        let entries = match read {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "remote: the session file can't be read for history");
+                self.refuse(&refuse(Code::HistoryUnavailable));
+                return;
+            }
+            Err(_) => {
+                self.refuse(&refuse(Code::HistoryUnavailable));
+                return;
+            }
+        };
+        // Deltas held back by the redaction guard are not in the tail: they follow the page.
+        let parts = history::latest_page(&entries, &self.tail, limit, history::PAGE_BODY_BUDGET);
+        let page = envelope::HistoryPage {
+            reference: envelope::CommandRef {
+                device_id: device_id.clone(),
+                seq,
+            },
+            before: None,
+            // The outbox sets it to the page's own seq - 1 when it signs it.
+            through_seq: Some(0),
+            events: parts.events,
+            cursor: parts.cursor,
+            start_reached: false,
+            entries: parts.entries,
+            truncated: parts.truncated,
+        };
+        self.send(super::outbox::HISTORY_PAGE, Some(&device_id), page.body());
+        self.log_action("history", Some(&device_id), "sent");
     }
 
     /// The queue changed: a `queue` chat event through the feed, so the local chat and every
@@ -1945,6 +2042,7 @@ impl Actor {
                 delta,
             }
         };
+        self.tail.observe(&event, now_ms());
         if let Ok(body) = serde_json::to_value(&event) {
             self.send("chat_event", None, body);
         }
@@ -1973,47 +2071,8 @@ impl Actor {
             }
             _ => self.flush_guard(),
         }
-        let event = match event {
-            ChatEvent::ToolStart {
-                message_id,
-                tool_call_id,
-                name,
-                arguments_json,
-                truncated,
-            } => ChatEvent::ToolStart {
-                arguments_json: if truncated {
-                    redact::drop_partial_tail(&arguments_json).to_owned()
-                } else {
-                    arguments_json
-                },
-                message_id,
-                tool_call_id,
-                name,
-                truncated,
-            },
-            ChatEvent::ToolEnd {
-                tool_call_id,
-                name,
-                is_error,
-                text,
-                truncated,
-                full_bytes,
-                refused_line,
-            } => ChatEvent::ToolEnd {
-                text: if truncated {
-                    redact::drop_partial_tail(&text).to_owned()
-                } else {
-                    text
-                },
-                tool_call_id,
-                name,
-                is_error,
-                truncated,
-                full_bytes,
-                refused_line,
-            },
-            other => other,
-        };
+        let event = history::tidy(event);
+        self.tail.observe(&event, entry.at_ms);
         let run_end = match &event {
             ChatEvent::RunStart { .. } => {
                 self.busy = true;
@@ -2329,6 +2388,21 @@ fn human_duration(ms: i64) -> String {
         (s, "second")
     };
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The session file's history entries (6.6.1). No file (`--no-session`) or none yet (the chat has
+/// had no turn) is an empty history, not an error.
+fn read_history(
+    file: Option<&std::path::Path>,
+) -> Result<Vec<crate::chat_event::HistoryEntry>, String> {
+    let Some(path) = file else {
+        return Ok(Vec::new());
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(crate::chat_event::session_history_entries(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn cap(s: &str, n: usize) -> String {

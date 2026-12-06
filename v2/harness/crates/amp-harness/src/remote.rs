@@ -120,6 +120,37 @@ async fn login_kind(settings: &Settings) -> LoginKind {
     }
 }
 
+/// The shell's [`RemoteHost`] with the session file the chat writes now (#6258): the source of
+/// the history a paired browser reads (protocol 6.6.1). `file` is the handle a `/sessions`
+/// resume updates, so history follows the conversation being continued.
+pub struct WithSessionFile {
+    pub host: Arc<dyn RemoteHost>,
+    pub file: Arc<std::sync::Mutex<Option<PathBuf>>>,
+}
+
+impl RemoteHost for WithSessionFile {
+    fn start_prompt(
+        &self,
+        prompt_id: String,
+        text: String,
+        origin: amp_core::chat_event::PromptOrigin,
+    ) -> BoxFuture<'static, bool> {
+        self.host.start_prompt(prompt_id, text, origin)
+    }
+
+    fn stop(&self) -> BoxFuture<'static, ()> {
+        self.host.stop()
+    }
+
+    fn status(&self) -> amp_core::remote::HostStatus {
+        self.host.status()
+    }
+
+    fn session_file(&self) -> Option<PathBuf> {
+        self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 /// Keychain accounts of MCP servers' secrets (`mcp:[repo:<id>:]<server>:…`).
 const MCP_ACCOUNT_PREFIX: &str = "mcp:";
 

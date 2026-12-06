@@ -17,12 +17,15 @@ use std::{
 
 use serde_json::Value;
 
-use super::envelope::{EventSigner, MAX_EVENT_BYTES};
+use super::envelope::{EventSigner, MAX_EVENT_BYTES, MAX_HISTORY_PAGE_BYTES};
 use super::relay::now_ms;
 use crate::chat_event::{ChatEvent, NoticeLevel};
 
 /// The notice code that marks a gap in the events (section 6.4).
 pub const GAP_CODE: &str = "events_dropped";
+
+/// The event op whose `through_seq` the outbox fills in as it signs (6.6.4).
+pub const HISTORY_PAGE: &str = "history_page";
 
 /// What an unsigned event is counted as beyond its body: the other envelope members and the
 /// signature (about 400 bytes) with room to spare.
@@ -223,17 +226,26 @@ impl Outbox {
         Batch { envelopes }
     }
 
-    fn sign_into_inflight(&mut self, op: &str, device_id: Option<&str>, body: Value, now: i64) {
-        match self
-            .signer
-            .sign_at_most(op, device_id, body, now, MAX_EVENT_BYTES)
-        {
+    fn sign_into_inflight(&mut self, op: &str, device_id: Option<&str>, mut body: Value, now: i64) {
+        // A latest history page sits at its place in the stream (6.6.4): it reflects every
+        // event signed before it, so its `through_seq` is its own seq - 1, known only now. An
+        // older page's is null and stays so. A page has its own, lower cap (6.6.6).
+        let max = if op == HISTORY_PAGE {
+            if body.get("through_seq").is_some_and(Value::is_i64) {
+                body["through_seq"] = Value::from(self.signer.next_seq() - 1);
+            }
+            MAX_HISTORY_PAGE_BYTES
+        } else {
+            MAX_EVENT_BYTES
+        };
+        match self.signer.sign_at_most(op, device_id, body, now, max) {
             Ok(Some(env)) => {
                 self.inflight_bytes += env.len();
                 self.inflight.push_back((seq_of(&env), env));
             }
-            // Section 6.5: an event never exceeds 1 MiB (the feed's caps keep it far below).
-            Ok(None) => tracing::warn!(op, "remote: an event over 1 MiB was dropped"),
+            // Section 6.5: an event never exceeds 1 MiB (the feed's caps keep it far below); a
+            // history page that didn't fit 512 KiB is not sent (the browser asks again).
+            Ok(None) => tracing::warn!(op, max, "remote: an event over its cap was dropped"),
             Err(e) => tracing::warn!(op, error = %e, "remote: an event could not be signed"),
         }
     }
@@ -430,6 +442,34 @@ mod tests {
         );
         let s = *stats.lock().unwrap();
         assert!(s.peak_events <= 10 && s.dropped == 91, "{s:?}");
+    }
+
+    /// #6258: a latest history page gets `through_seq` = its own seq - 1 as it is signed; an
+    /// older page's null stays null.
+    #[test]
+    fn a_latest_page_is_placed_in_the_stream_when_signed() {
+        let (mut o, _) = outbox(10, 8 * 1024 * 1024);
+        o.push("chat_event", None, notice(0));
+        o.push("chat_event", None, notice(1));
+        o.push(
+            HISTORY_PAGE,
+            Some("dev"),
+            json!({"through_seq": 0, "events": []}),
+        );
+        o.push(
+            HISTORY_PAGE,
+            Some("dev"),
+            json!({"through_seq": null, "events": []}),
+        );
+        let envs: Vec<Value> = o
+            .next_batch(64, 4 * 1024 * 1024)
+            .envelopes
+            .iter()
+            .map(|e| parse(e))
+            .collect();
+        assert_eq!(envs[2]["seq"], 3);
+        assert_eq!(envs[2]["body"]["through_seq"], 2);
+        assert_eq!(envs[3]["body"]["through_seq"], Value::Null);
     }
 
     /// An event too big for the wire takes no seq, so the next one follows on.

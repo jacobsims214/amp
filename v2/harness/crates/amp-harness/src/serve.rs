@@ -329,7 +329,11 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
         &session.feed,
         project_id,
         &settings,
-        shell.remote_host(),
+        // #6258 (protocol 6.6.7): a 24/7 daemon answers history from its session file too.
+        Arc::new(crate::remote::WithSessionFile {
+            host: shell.remote_host(),
+            file: Arc::new(std::sync::Mutex::new(session.agent.session_file.clone())),
+        }),
     )
     .await;
     let (link, remote_log) = match &remote {

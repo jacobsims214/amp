@@ -11,12 +11,14 @@
 //! - [`token`]: the token refresh proof signed with the harness key (section 8.2).
 //! - [`pending`]: session ends the relay hasn't heard yet, sent when it's back (#2396).
 //! - [`live`]: running sessions' records, and the ones a killed chat left behind (#2424).
+//! - [`history`]: the latest history page, the snapshot a paired browser asks for on attach (6.6).
 //! - [`outbox`]: the events waiting for the relay, capped, with a gap notice and resync (#2438).
 //! - [`link`]: [`link::RemoteLink`], the outbound link the chat turns on with `/remote`.
 //! - `mock_relay` (feature `mock-relay`): an in-process relay for end-to-end tests.
 
 pub mod crypto;
 pub mod envelope;
+pub mod history;
 pub mod jcs;
 pub mod link;
 pub mod live;
