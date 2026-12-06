@@ -74,10 +74,14 @@ jobs:
         run: go build ./...
       - name: go vet
         run: go vet ./... && go vet -tags e2e ./test/e2e/
+      # Explicit -timeout (AMP #6224): cmd/server takes 360-540s per pass on a
+      # normal runner, and every package ran ~1.9x slower on the runner that
+      # tripped go test's default 10m (run 47583129289). 25m covers that with
+      # headroom and still fails a genuine hang long before the job limit.
       - name: go test (race)
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout 25m ./...
       - name: go test across replicas (every MCP test through a forwarding replica)
-        run: TEST_CLUSTER=1 go test -race -count=1 ./cmd/server
+        run: TEST_CLUSTER=1 go test -race -count=1 -timeout 25m ./cmd/server
 
   # The two service images built from this module: amp-api (cmd/server) and
   # amp-relay (cmd/relay, the remote control relay, its own service). Built,
