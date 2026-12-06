@@ -1121,7 +1121,8 @@ It is additive within v1 (section 13). Link pairing keeps working exactly as bef
 **What AMP approval trusts.** amp-api and the owner's AMP web sign-in: anyone signed in to AMP as the owner, in any
 browser, can approve a device for the owner's harnesses. **The relay alone still can't add a device or swap a
 key:** the request, the decision and the harness key a browser pins all live in amp-api's tables
-(`remote_harnesses`, `remote_device_requests`), which the relay's database role can neither read nor write, and
+(`remote_harnesses`, `remote_device_requests`), which the relay's database role can neither read nor write (it can
+only stamp a revoke on approved rows, 8.5.4), and
 the harness fetches them from amp-api, not from the relay. The relay only passes an unsigned hint (`event:
 device_request`, 8.2) that makes the harness look. A relay that forges, drops or replays hints can delay an
 approval, never cause one (T-R-1 still holds). **Approval has exactly two paths:** the owner in the AMP web UI
@@ -1643,7 +1644,8 @@ evidence, and then call this endpoint.
 
 - It ends every live session of the caller (reason `revoked`) and sends `device_revoked {"all": true}` to each
   harness first.
-- It deletes the caller's `remote_devices` rows.
+- It deletes the caller's `remote_devices` rows, and stamps `revoked_at` on the caller's `approved` and `pinned`
+  device requests (8.5.4, #6325).
 - Response `200 {"ended": n, "devices_revoked": m}`.
 - Audited as `remote.device.revoke` and `remote.disable`.
 
@@ -1654,6 +1656,8 @@ Revoke one device (#6308; pulled forward from M2 for the AMP UI's **Revoke** on 
 - It sends `device_revoked {"device_id"}` to every live harness of the caller (through `ctl/device-revoked` for
   sessions held by another replica, section 11) and deletes the caller's `remote_devices` rows for that device.
   Sessions stay up; the harness unpins (7.7), so the device's next command is refused `unknown_device`.
+- It stamps `revoked_at`/`revoked_by` on the caller's `approved` and `pinned` device requests for that device
+  (8.5.4, #6325), so `GET /api/remote/device-requests?state=all` shows the revoke in every browser. The state stays.
 - A harness with no live session gets no `device_revoked`. The deleted rows still make the relay refuse that
   device's commands early (5.8, `unknown_device`) when the harness is back, and the UI says "This laptop is
   offline: revoke again once it's back, or unpin with /remote devices there" so the harness's own pin goes too.
@@ -1910,7 +1914,9 @@ can see their harnesses. amp-api keeps one row per `harness_id` (8.5.4).
 - `device_fp_display`: the display fingerprint (section 2) of `device_pub`; the requesting page shows the same.
 
 `GET /api/remote/device-requests/:request_id`: the same object plus `decided_via` (`"ui"`, `"keyboard"` or
-null), `decided_at_ms`, and `result_code` (the harness's `failed` code, else null). The requesting page polls it.
+null), `decided_at_ms`, `result_code` (the harness's `failed` code, else null) and `revoked_at_ms` (when the
+device was revoked after approval, else null; #6325). `state=all` rows carry the same members. The requesting page
+polls it.
 
 `POST /api/remote/device-requests/:request_id/approve` and `…/deny` (empty body)
 
@@ -2031,7 +2037,12 @@ exactly one member, signed by the harness key (#6322):
   user_agent text, state text NOT NULL CHECK (state IN ('pending','approved','denied','expired','cancelled','pinned','failed')),
   decided_via text NULL, decided_by int NULL, decided_at timestamptz NULL, result_code text NULL,
   created_at timestamptz NOT NULL, expires_at timestamptz NOT NULL)`, with an index on `(harness_id, state)`. A
-  sweep moves overdue rows to `expired` and deletes final rows after 7 days.
+  sweep moves overdue rows to `expired` and deletes final rows after 7 days. Migration 071 (#6325) adds
+  `revoked_at timestamptz NULL` and `revoked_by int NULL`: a device revoke (8.3) stamps them on the owner's
+  `approved` and `pinned` rows. The revoke routes are the relay's, so it does that through
+  `relay_revoke_device_requests(user_id, device_id)` (`''` = all devices): `SECURITY DEFINER`, `EXECUTE` for the
+  relay's role only. It can't add a request or change a state, so the relay can still only reduce access (T-R-1);
+  the relay's role still has no grant on either table.
 - `remote_sessions` gains `agent_token_id int NULL`, `mode text NOT NULL DEFAULT 'interactive'` and `label text`
   (12.6), written by the relay at register and refresh, and `proven_at timestamptz NULL` (#6305), set by the relay
   when it accepts the session's first envelope (12.6). The migration sets `proven_at = started_at` on existing rows,

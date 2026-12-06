@@ -198,6 +198,10 @@ type DeviceRequest struct {
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
 	FinalAt    *time.Time
+	// RevokedAt/RevokedBy: the device was revoked after approval (#6325,
+	// migration 071). A label on an approved or pinned row; the state stays.
+	RevokedAt *time.Time
+	RevokedBy *int
 
 	// Read-only context, filled by the reads (empty on create).
 	UserEmail    string
@@ -209,7 +213,7 @@ type DeviceRequest struct {
 
 const deviceRequestCols = `d.request_id, d.user_id, d.harness_id, d.session_id, d.device_id, d.request, d.sig,
 	d.user_agent, d.state, d.decided_via, d.decided_by, d.decided_at, d.result_code, d.created_at, d.expires_at,
-	d.final_at, COALESCE(u.email, ''), h.host, h.label, p.id, p.name`
+	d.final_at, d.revoked_at, d.revoked_by, COALESCE(u.email, ''), h.host, h.label, p.id, p.name`
 
 const deviceRequestFrom = ` FROM remote_device_requests d
 	JOIN remote_harnesses h ON h.harness_id = d.harness_id
@@ -221,7 +225,7 @@ func scanDeviceRequest(row rowScanner, d *DeviceRequest) error {
 	var req []byte
 	if err := row.Scan(&d.RequestID, &d.UserID, &d.HarnessID, &d.SessionID, &d.DeviceID, &req, &d.Sig,
 		&d.UserAgent, &d.State, &d.DecidedVia, &d.DecidedBy, &d.DecidedAt, &d.ResultCode, &d.CreatedAt,
-		&d.ExpiresAt, &d.FinalAt, &d.UserEmail, &d.HarnessHost, &d.HarnessLabel, &d.ProjectID, &d.ProjectName); err != nil {
+		&d.ExpiresAt, &d.FinalAt, &d.RevokedAt, &d.RevokedBy, &d.UserEmail, &d.HarnessHost, &d.HarnessLabel, &d.ProjectID, &d.ProjectName); err != nil {
 		return err
 	}
 	d.Request = json.RawMessage(req)
@@ -428,6 +432,18 @@ func (r *Repo) RecordDeviceRequestResult(ctx context.Context, userID int, reques
 		return nil, &DeviceRequestStateError{State: DeviceRequestPending} // a pin of a pending request
 	}
 	return r.GetDeviceRequest(ctx, userID, requestID)
+}
+
+// RevokeDeviceRequests stamps the revoke of userID's device deviceID (all
+// of userID's devices when deviceID is "") on its approved or pinned
+// requests not yet revoked, and returns how many (#6325). It goes through
+// relay_revoke_device_requests (migration 071) because the relay, which
+// serves the revoke routes, has no grant on remote_device_requests; the
+// function can do nothing else, so a relay can still only reduce access.
+func (r *Repo) RevokeDeviceRequests(ctx context.Context, userID int, deviceID string) (int, error) {
+	var n int
+	err := r.db.QueryRow(ctx, `SELECT relay_revoke_device_requests($1, $2)`, userID, deviceID).Scan(&n)
+	return n, err
 }
 
 // SweepDeviceRequests moves pending and approved requests past their expiry

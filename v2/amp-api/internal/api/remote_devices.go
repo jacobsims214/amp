@@ -93,7 +93,9 @@ func members(d repository.DeviceRequest) requestMembers {
 }
 
 // deviceRequestOut is one request as the browser sees it (8.5.2); detail adds
-// decided_via, decided_at_ms and result_code (the single GET, and state=all).
+// decided_via, decided_at_ms, result_code and revoked_at_ms (the single GET,
+// and state=all). revoked_at_ms is set once the device was revoked after
+// approval (#6325); state stays approved or pinned.
 func deviceRequestOut(d repository.DeviceRequest, detail bool) map[string]any {
 	m := members(d)
 	var project any
@@ -115,6 +117,7 @@ func deviceRequestOut(d repository.DeviceRequest, detail bool) map[string]any {
 		out["decided_via"] = d.DecidedVia
 		out["decided_at_ms"] = msOf(d.DecidedAt)
 		out["result_code"] = d.ResultCode
+		out["revoked_at_ms"] = msOf(d.RevokedAt)
 	}
 	return out
 }

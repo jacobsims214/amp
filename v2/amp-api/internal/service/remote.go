@@ -503,7 +503,8 @@ func (s *Service) EndRemoteSession(ctx context.Context, p authz.Principal, id, r
 }
 
 // RevokeAllRemote is "Revoke all my remote sessions": ends every live session
-// of p (reason revoked) and revokes all of p's devices. Audited as
+// of p (reason revoked) and revokes all of p's devices, including the revoke
+// stamp on p's approved or pinned device requests (#6325). Audited as
 // remote.device.revoke and remote.disable.
 func (s *Service) RevokeAllRemote(ctx context.Context, p authz.Principal) (ended []domain.RemoteSession, devices int, err error) {
 	if err := s.requireRemotePerson(p); err != nil {
@@ -511,6 +512,11 @@ func (s *Service) RevokeAllRemote(ctx context.Context, p authz.Principal) (ended
 	}
 	if devices, err = s.Repo.RevokeRemoteDevices(ctx, p.UserID, ""); err != nil {
 		return nil, 0, err
+	}
+	// relay_record_audit's details are a closed set, so the request count
+	// isn't audited; the revoke itself is.
+	if _, err = s.Repo.RevokeDeviceRequests(ctx, p.UserID, ""); err != nil {
+		return nil, devices, err
 	}
 	if ended, err = s.Repo.EndOwnerRemoteSessions(ctx, p.UserID, domain.RemoteEndRevoked); err != nil {
 		return nil, devices, err
@@ -522,8 +528,11 @@ func (s *Service) RevokeAllRemote(ctx context.Context, p authz.Principal) (ended
 }
 
 // RevokeRemoteDevice revokes one of p's devices on every harness (#6308,
-// DELETE /api/sessions/devices/:device_id): p's remote_devices rows for it.
-// Audited as remote.device.revoke (device_id), best effort.
+// DELETE /api/sessions/devices/:device_id): p's remote_devices rows for it,
+// and the revoke stamped on p's approved or pinned device requests for it
+// (#6325), so the AMP UI's request list shows it revoked in every browser.
+// Returns the remote_devices count. Audited as remote.device.revoke
+// (device_id), best effort.
 func (s *Service) RevokeRemoteDevice(ctx context.Context, p authz.Principal, deviceID string) (int, error) {
 	if err := s.requireRemotePerson(p); err != nil {
 		return 0, err
@@ -531,6 +540,9 @@ func (s *Service) RevokeRemoteDevice(ctx context.Context, p authz.Principal, dev
 	n, err := s.Repo.RevokeRemoteDevices(ctx, p.UserID, deviceID)
 	if err != nil {
 		return 0, err
+	}
+	if _, err := s.Repo.RevokeDeviceRequests(ctx, p.UserID, deviceID); err != nil {
+		return n, err
 	}
 	s.RecordRemote(ctx, p, nil, RemoteAudit{Action: domain.AuditRemoteDeviceRevoke, Op: "revoke_device", DeviceID: deviceID,
 		Extra: map[string]any{"devices": n}})

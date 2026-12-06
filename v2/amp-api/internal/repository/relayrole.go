@@ -73,6 +73,10 @@ var relayFunctions = []string{
 	// 8.4.3): it still can't read api_tokens, remote_harnesses or
 	// remote_device_requests.
 	"relay_agent_token_principal(TEXT)",
+	// Stamps a revoke on the caller's approved or pinned device requests
+	// (migration 071, #6325): the per-device revoke and revoke-all. Nothing
+	// else; still no grant on remote_device_requests.
+	"relay_revoke_device_requests(INT, TEXT)",
 }
 
 // relayNodePolicies keep the relay's role to its own api_nodes rows (#2398,

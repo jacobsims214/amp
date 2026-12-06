@@ -769,6 +769,123 @@ func TestDeviceApproval_RevokeOneDevice(t *testing.T) {
 	}
 }
 
+// A revoke (per device, and revoke-all) is stamped on the owner's approved
+// and pinned device requests (#6325), so GET /api/remote/device-requests
+// ?state=all shows it in any browser. The relay records it through
+// relay_revoke_device_requests as its own least-privilege role; the state
+// stays, pending requests and other people's are untouched.
+func TestDeviceApproval_RevokeMarksRequests(t *testing.T) {
+	d := newDevEnv(t)
+	s := d.register(t, "alice")
+	_ = s.connect(t)
+	d.publish(t, "alice", s.harness)
+	signedInNow(d)
+
+	askFor := func(dev rcKey) string {
+		t.Helper()
+		id := rcNonce()
+		st, out, _ := d.do(t, "POST", "/api/remote/device-requests",
+			deviceRequest(t, s.id, s.harness.id, dev, id, time.Now().UnixMilli()), as("alice"))
+		wantStatus(t, "device request", st, out, 201, "")
+		return id
+	}
+	approve := func(id string) {
+		t.Helper()
+		st, out, _ := d.do(t, "POST", "/api/remote/device-requests/"+id+"/approve", nil, as("alice"))
+		if st != 200 || out["state"] != "approved" {
+			t.Fatalf("approve %s: %d %v", id, st, out)
+		}
+	}
+	dev, other := newRCKey(t), newRCKey(t)
+	pinned := askFor(dev) // approved, then pinned by the harness
+	approve(pinned)
+	if st, out := d.hv(t, "alice", "POST", "/harness/v1/device-requests/"+pinned+"/result", pinnedBy(t, s, pinned)); st != 200 || out["state"] != "pinned" {
+		t.Fatalf("pin: %d %v", st, out)
+	}
+	approved := askFor(dev) // approved, not pinned yet
+	approve(approved)
+	pending := askFor(dev) // never decided
+	otherReq := askFor(other)
+	approve(otherReq)
+
+	// listed is state=all as another browser sees it: request_id -> row.
+	listed := func() map[string]map[string]any {
+		t.Helper()
+		st, out, _ := d.do(t, "GET", "/api/remote/device-requests?state=all", nil, as("alice"),
+			header("User-Agent", "Mozilla/5.0 (Windows NT 10.0) Firefox/133.0"))
+		reqs, _ := out["requests"].([]any)
+		if st != 200 || len(reqs) != 4 {
+			t.Fatalf("state=all: %d %v", st, out)
+		}
+		m := map[string]map[string]any{}
+		for _, r := range reqs {
+			row := r.(map[string]any)
+			if _, ok := row["revoked_at_ms"]; !ok {
+				t.Fatalf("state=all row without revoked_at_ms: %v", row)
+			}
+			m[row["request_id"].(string)] = row
+		}
+		return m
+	}
+	for id, row := range listed() {
+		if row["revoked_at_ms"] != nil {
+			t.Fatalf("%s revoked before any revoke: %v", id, row)
+		}
+	}
+
+	// Bob revoking the same device id touches nothing of alice's.
+	if st, body, _ := d.do(t, "DELETE", "/api/sessions/devices/"+dev.id, nil, as("bob")); st != 200 {
+		t.Fatalf("bob's revoke: %d %v", st, body)
+	}
+	for id, row := range listed() {
+		if row["revoked_at_ms"] != nil {
+			t.Fatalf("bob's revoke stamped alice's %s: %v", id, row)
+		}
+	}
+
+	before := time.Now().Add(-time.Second).UnixMilli()
+	if st, body, _ := d.do(t, "DELETE", "/api/sessions/devices/"+dev.id, nil, as("alice")); st != 200 {
+		t.Fatalf("revoke device: %d %v", st, body)
+	}
+	rows := listed()
+	for _, c := range []struct{ id, state string }{{pinned, "pinned"}, {approved, "approved"}} {
+		row := rows[c.id]
+		at, _ := row["revoked_at_ms"].(float64)
+		if row["state"] != c.state || int64(at) < before {
+			t.Fatalf("%s after revoke: %v, want state %s with revoked_at_ms", c.state, row, c.state)
+		}
+		if got := d.state(t, "alice", c.id); got["revoked_at_ms"] != row["revoked_at_ms"] {
+			t.Fatalf("single GET of %s: %v", c.state, got)
+		}
+	}
+	if rows[pending]["revoked_at_ms"] != nil || rows[pending]["state"] != "pending" {
+		t.Fatalf("pending request stamped: %v", rows[pending])
+	}
+	if rows[otherReq]["revoked_at_ms"] != nil {
+		t.Fatalf("the other device's request stamped: %v", rows[otherReq])
+	}
+	if got, err := d.w.s.repo.GetDeviceRequest(context.Background(), d.w.alice.User.ID, pinned); err != nil ||
+		got.RevokedBy == nil || *got.RevokedBy != d.w.alice.User.ID {
+		t.Fatalf("revoked_by = %+v (%v), want alice", got, err)
+	}
+	// A second revoke keeps the first time.
+	if st, _, _ := d.do(t, "DELETE", "/api/sessions/devices/"+dev.id, nil, as("alice")); st != 200 {
+		t.Fatalf("revoke again: %d", st)
+	}
+	if again := listed(); again[pinned]["revoked_at_ms"] != rows[pinned]["revoked_at_ms"] {
+		t.Fatalf("second revoke moved revoked_at_ms: %v -> %v", rows[pinned], again[pinned])
+	}
+
+	// Revoke-all stamps the rest of alice's approved and pinned requests.
+	if st, body, _ := d.do(t, "POST", "/api/sessions/revoke-all", nil, as("alice")); st != 200 {
+		t.Fatalf("revoke-all: %d %v", st, body)
+	}
+	rows = listed()
+	if rows[otherReq]["revoked_at_ms"] == nil || rows[pending]["revoked_at_ms"] != nil {
+		t.Fatalf("after revoke-all: other %v, pending %v", rows[otherReq], rows[pending])
+	}
+}
+
 // /harness/v1 on the real MCP listener (newMCPHTTPHandler with the /mcp
 // verifier): an agent token is its owner there, an amp_ token is refused,
 // and no credential is 401 (#6268 mounts it; #6264 made aat_ valid there).

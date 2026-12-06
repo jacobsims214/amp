@@ -12,11 +12,12 @@ import (
 // label, proven_at, agent_token_id) and relay_agent_token_principal, 067 the
 // #6249 audit actions (AMP #6256), and 068 lets remote.enable record an agent
 // token (auth, token_id, auth_method agent_token; AMP #6264), 070 the
-// remote.upload action for a forwarded attach start (AMP #6314). It is the one
-// place to raise when the relay starts depending on a newer migration: the
+// remote.upload action for a forwarded attach start (AMP #6314), 071
+// relay_revoke_device_requests, which the device revokes call (AMP #6325).
+// It is the one place to raise when the relay starts depending on a newer migration: the
 // relay waits for it at startup and reports unready whenever the database is
 // below it (SchemaGate).
-const SchemaVersion = "070_relay_upload_audit"
+const SchemaVersion = "071_device_request_revoked"
 
 // SchemaGateTTL is how long SchemaGate reuses a result. Short enough that a
 // rollback of amp-api's schema takes the replica out of the Service within a
