@@ -94,7 +94,7 @@ file and give its path in a `*_FILE` variable:
 
 | Secret | File variable | How it is used |
 |--------|---------------|----------------|
-| Agent token | `AMP_AGENT_TOKEN_FILE` | The entrypoint reads it and hands it only to amp-harness, which reads it once and removes it from its environment. amp-harness marks itself non-dumpable, so its own `/proc/<pid>/environ` is unreadable to other processes. |
+| Agent token | `AMP_AGENT_TOKEN_FILE` | The entrypoint reads it into an unexported variable and exports it only for the final `exec`, so only amp-harness gets it (not git, jq or the clone), which reads it once and removes it from its environment. amp-harness marks itself non-dumpable, so its own `/proc/<pid>/environ` is unreadable to other processes. |
 | Model keys | `OPENROUTER_API_KEY_FILE`, `ANTHROPIC_API_KEY_FILE` | Same as the agent token. |
 | Git token | `GIT_TOKEN_FILE` or `GH_TOKEN_FILE` | Never read into any environment: git's credential helper reads the file at each git call. `gh` doesn't read `GH_TOKEN_FILE`; the agent runs `GH_TOKEN=$(<"$GH_TOKEN_FILE") gh ...`. |
 
@@ -102,7 +102,8 @@ The plain forms (`AMP_AGENT_TOKEN`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `
 `GH_TOKEN`) still work. When a secret comes from the environment, the entrypoint logs a note
 naming it (never its value): `note: AMP_AGENT_TOKEN came from the container environment, where
 processes in the container can read it (/proc/1/environ); mount it as a file ...`. Treat that note
-as a warning.
+as a warning. OpenShell placeholders (`openshell:resolve:env:...`, `aat_OPENSHELL-RESOLVE-ENV-...`)
+are not secrets and get no note.
 
 What a file does *not* do: the agent runs as the same user that can read the mounted file. The
 file form keeps the secret out of every process environment (where anything that dumps or logs an
@@ -168,7 +169,7 @@ handled by the entrypoint but read by amp-harness itself:
 | `AMP_HARNESS_PROFILE` | The model roster profile (e.g. `anthropic`). Set automatically when only `ANTHROPIC_API_KEY` is given. |
 | `AMP_HARNESS_REMOTE_INSECURE_LOOPBACK` | `1`: allow plain `http` to a loopback AMP. [Local-dev mode](#local-dev-mode) only. |
 | `AMP_HARNESS_HOST_NAME` | The host name the agent reports (else the container's hostname, i.e. its id). |
-| `AMP_HARNESS_DUMPABLE` | `1` or `true`: skip the non-dumpable hardening. [OpenShell mode](#openshell-mode) only; never with plain Docker. |
+| `AMP_HARNESS_DUMPABLE` | `1` or `true`: skip the non-dumpable hardening. [OpenShell mode](#openshell-mode) only. The entrypoint refuses it (exit 64, naming the variable) when `AMP_AGENT_TOKEN` or a model key holds a real secret or came from a `*_FILE`; only OpenShell placeholders pass. |
 
 Arguments: the image's `CMD` is `serve`; extra `serve` flags may follow it. Any other first
 argument goes straight to amp-harness without validation, e.g.
@@ -270,7 +271,9 @@ What changes compared with plain Docker:
   for a non-dumpable process: DNS and `connect()` are refused and amp-harness reaches neither AMP
   nor the models. In the sandbox the environment holds only placeholders, so the hardening protects
   nothing there, and `run.sh` sets `AMP_HARNESS_DUMPABLE=1` to skip it (amp-harness logs one line
-  saying so). **Never set it with plain Docker**, where the environment holds real secrets.
+  saying so). **Never set it with plain Docker**, where the environment holds real secrets: the
+  entrypoint enforces this and exits 64 unless `AMP_AGENT_TOKEN` is an `aat_OPENSHELL-RESOLVE-ENV-`
+  alias and the model keys are `openshell:resolve:env:` placeholders, none read from a `*_FILE`.
 - OpenShell replaces the image's entrypoint with its supervisor; `run.sh` starts tini and the
   entrypoint explicitly, with `--restart-policy on-failure` (exit 64, bad configuration, stays in
   Error with the reason in `run.sh logs`).

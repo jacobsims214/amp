@@ -41,6 +41,7 @@
 # | AMP_HARNESS_LABEL        | no   | Name shown in AMP's session list (amp-harness reads it directly). |
 # | AMP_HARNESS_STOP_TIMEOUT | no   | Stop bound in seconds (image default 7; amp-harness reads it directly). |
 # | AMP_HARNESS_DISABLE_REMOTE | no | `1`: no remote control (tests only; health then reports `disabled`). |
+# | AMP_HARNESS_DUMPABLE     | no   | `1`/`true`: amp-harness skips its non-dumpable hardening. OpenShell only (openshell/run.sh sets it). Refused here (exit 64) unless AMP_AGENT_TOKEN is an `aat_OPENSHELL-RESOLVE-ENV-` placeholder and the model keys are `openshell:resolve:env:` placeholders (none from a *_FILE): with real secrets it would leave them readable in amp-harness's /proc/<pid>/environ. |
 # | XDG_STATE_HOME           | no   | State dir (image: `/data/state`, a volume): sessions and the remote session record, so a restart resumes. |
 # | XDG_CONFIG_HOME          | no   | Config dir (image: `/data/config`). The entrypoint (re)writes `amp-harness/config.toml` there on each start unless a hand-made one is mounted, which it leaves alone. |
 #
@@ -51,8 +52,11 @@
 # /proc/1/environ is readable by every process of the agent user, the agent's bash calls included
 # (amp-harness's own environment is not: the process is not dumpable). So pass AMP_AGENT_TOKEN and
 # the model keys as files (`*_FILE`, e.g. a `docker run -v ./token:/run/secrets/amp:ro` mount or a
-# Kubernetes secret volume): the entrypoint reads them into amp-harness's environment only. When
-# they come from the environment it says so (by name) on stderr.
+# Kubernetes secret volume): the entrypoint keeps them in unexported shell variables and exports
+# them only for the final exec, so amp-harness is the only process that gets them (not git, jq, ...).
+# When they come from the environment it says so (by name) on stderr, except for OpenShell
+# placeholders. A file keeps the secret out of every process environment; it does not hide it from
+# the agent, which runs as the same user and can read the mounted file.
 #
 # Git credentials (#6338): the agent is *meant* to have git access (it clones, fetches and pushes
 # from its bash tool calls), so the goal is not to hide the token from the agent but to keep it out
@@ -100,17 +104,30 @@ toml_str() {
 	printf '"%s"' "${s//\"/\\\"}"
 }
 
+# An OpenShell provider placeholder (openshell/run.sh), not a secret: the model keys as
+# `openshell:resolve:env:...`, the agent token as run.sh's `aat_OPENSHELL-RESOLVE-ENV-...` alias.
+openshell_placeholder() { # NAME VALUE
+	case "$1" in
+	AMP_AGENT_TOKEN) [[ $2 == aat_OPENSHELL-RESOLVE-ENV-* ]] ;;
+	*) [[ $2 == openshell:resolve:env:* ]] ;;
+	esac
+}
+
 # --- Secrets from files (NAME_FILE) ------------------------------------------------------------
 # A secret passed with `docker run -e` is in PID 1's (tini's) environment for the container's
 # life, and /proc/1/environ is readable by every process of the agent user, bash tool calls
-# included. Read from a file here, it is only ever in this script's memory and then in
-# amp-harness's environment, which is not dumpable (its /proc/<pid>/environ is unreadable).
-from_env=()
+# included. Read from a file here, it stays in an unexported variable of this script and is
+# exported only for the final exec: then it is in amp-harness's environment alone, which is not
+# dumpable (its /proc/<pid>/environ is unreadable).
+from_env=()  # secrets that came from the environment (real ones, not OpenShell placeholders)
+from_file=() # secrets read from a *_FILE, exported just before the exec
 for name in AMP_AGENT_TOKEN OPENROUTER_API_KEY ANTHROPIC_API_KEY; do
 	file_var=${name}_FILE
 	f=${!file_var:-}
 	if [ -z "$f" ]; then
-		[ -z "${!name:-}" ] || from_env+=("$name")
+		if [ -n "${!name:-}" ] && ! openshell_placeholder "$name" "${!name}"; then
+			from_env+=("$name")
+		fi
 		continue
 	fi
 	if [ -n "${!name:-}" ]; then
@@ -120,7 +137,10 @@ for name in AMP_AGENT_TOKEN OPENROUTER_API_KEY ANTHROPIC_API_KEY; do
 	else
 		v=$(<"$f")
 		v=${v%$'\r'}
-		export "$name=$v"
+		printf -v "$name" '%s' "$v"
+		# shellcheck disable=SC2163 # un-exports the variable named by name, as intended
+		export -n "$name" # an empty NAME may have come in exported: keep the secret from git, jq, ...
+		from_file+=("$name")
 		unset v
 	fi
 	unset "$file_var"
@@ -193,6 +213,27 @@ if [ -n "${AMP_HARNESS_MODEL:-}" ] && ! [[ ${AMP_HARNESS_MODEL} =~ ^[A-Za-z0-9._
 	missing "AMP_HARNESS_MODEL must be provider/model, e.g. openrouter/anthropic/claude-sonnet-5-5"
 fi
 
+# --- AMP_HARNESS_DUMPABLE (OpenShell only) -------------------------------------------------------
+# Same rule as amp-harness (main.rs dumpable_opt_out): trimmed, case-insensitive `1` or `true`.
+# It turns off amp-harness's non-dumpable hardening, the only thing keeping real secrets in its
+# environment from the agent's tool calls. Under OpenShell the environment holds only placeholders,
+# so it's safe there; anywhere else (a copied run.sh environment, debugging) it is refused.
+dumpable=${AMP_HARNESS_DUMPABLE:-}
+dumpable=${dumpable#"${dumpable%%[![:space:]]*}"}
+dumpable=${dumpable%"${dumpable##*[![:space:]]}"}
+case "$dumpable" in
+1 | [Tt][Rr][Uu][Ee])
+	for name in AMP_AGENT_TOKEN OPENROUTER_API_KEY ANTHROPIC_API_KEY; do
+		if [[ " ${from_file[*]-} " == *" $name "* ]]; then
+			missing "AMP_HARNESS_DUMPABLE=1 is only for OpenShell sandboxes (secrets as provider placeholders); here $name was read from ${name}_FILE, a real secret: unset AMP_HARNESS_DUMPABLE"
+		elif [ -n "${!name:-}" ] && ! openshell_placeholder "$name" "${!name}"; then
+			missing "AMP_HARNESS_DUMPABLE=1 is only for OpenShell sandboxes (secrets as provider placeholders); here $name holds a real secret: unset AMP_HARNESS_DUMPABLE"
+		fi
+	done
+	;;
+esac
+unset dumpable
+
 if [ "${#errors[@]}" -gt 0 ]; then
 	for e in "${errors[@]}"; do printf 'amp-agent: error: %s\n' "$e" >&2; done
 	printf 'amp-agent: %d problem(s) in the container environment; see the variable table in /usr/local/bin/amp-agent-entrypoint\n' "${#errors[@]}" >&2
@@ -200,7 +241,7 @@ if [ "${#errors[@]}" -gt 0 ]; then
 fi
 
 if [ "${#from_env[@]}" -gt 0 ]; then
-	log "note: ${from_env[*]} came from the container environment, where processes in the container can read it (/proc/1/environ); mount it as a file and set ${from_env[0]}_FILE to keep it from the agent's tool calls"
+	log "note: ${from_env[*]} came from the container environment, where processes in the container can read it (/proc/1/environ); mount it as a file and set ${from_env[0]}_FILE to keep it out of every process environment (the agent can still read the mounted file)"
 fi
 
 if [ -z "${OPENROUTER_API_KEY:-}" ] && [ -n "${ANTHROPIC_API_KEY:-}" ] && [ -z "${AMP_HARNESS_PROFILE:-}" ] &&
@@ -325,5 +366,7 @@ args=(serve --cwd "$workspace")
 [ -n "${AMP_HARNESS_ROLE:-}" ] && args+=(--role "$AMP_HARNESS_ROLE")
 log "starting amp-harness serve (AMP $AMP_MCP_URL, workspace $workspace)"
 cd "$workspace"
-# The agent token stays in the environment only until amp-harness reads and removes it.
+# Secrets read from *_FILE are exported only now, for amp-harness alone. The agent token stays in
+# its environment only until amp-harness reads and removes it.
+[ "${#from_file[@]}" -eq 0 ] || export "${from_file[@]}"
 exec amp-harness "${args[@]}" "$@"
