@@ -1857,7 +1857,9 @@ can see their harnesses. amp-api keeps one row per `harness_id` (8.5.4).
   `last_seen_at`, and the agent token used (`agent_token_id`, null with OAuth). The key never changes for an id.
 - The harness calls it when a TUI enables `/remote` and when a daemon starts, before it registers or resumes its
   relay session (12.6), and again once a day while running. Best-effort for an interactive TUI (a failure only
-  means AMP approval isn't available, which the TUI says once); required for a daemon (it retries with backoff).
+  means AMP approval isn't available, which the TUI says once). A daemon needs it for AMP approval and retries it,
+  but it never holds up the relay session: against an AMP that doesn't serve `/harness/v1/` yet, or a token amp-api
+  refuses, it does what 13.1 says.
 
 `GET /api/remote/harnesses` (browser)
 
@@ -2481,7 +2483,8 @@ publishes its identity too (8.5.1), so AMP approval works for it.
   `accepted_through` members (a number, or `null` when the holder doesn't know it, #6304), the register members `mode`/`label` (a relay that predates them ignores them), the
   `device_request` stream frame (a harness ignores an unknown frame), new end reasons (12.2: unknown reasons are
   shown, never retried), new signing domains for new messages, and new amp-api routes. An older relay refuses an
-  `aat_` token (`401`), so a daemon needs a relay with #6251.
+  `aat_` token (`401`), so a daemon needs a relay with #6251. The deploy order, and what a new harness does against
+  an AMP or relay without #6251, are in 13.1.
 - **Breaking** (needs `v: 2`): any change to the signing input, canonicalization, the envelope members, the
   meaning of an existing field, or the strictness of command bodies.
 - **Harness leg URL versioning:** `/relay/v1/`. A future `/relay/v2/` may live alongside it. Register negotiates
@@ -2497,6 +2500,86 @@ publishes its identity too (8.5.1), so AMP approval works for it.
     update the harness together with amp-relay. A harness from after it reads the old numbers as before.
   - Instance off: `404`. Org off: `403 remote_disabled`.
   - `RunEvent` and `run --json` are unchanged. DB changes are new tables and a new org setting only.
+
+### 13.1 Rolling out #6249/#6251
+
+**How prod deploys (constraint).** ArgoCD renders the chart from `main` HEAD and syncs it as soon as a change is
+merged, but the amp-api, amp-relay and UI images run whatever `global.imageTag` (one Helm parameter for all of
+them) someone last set by hand (`argocd app set amp -p global.imageTag=sha-…`). So a chart change goes live at
+merge, while new images go live only at the next manual bump, possibly hours later. On 2026-12-06 that order
+caused an outage: the chart shipped before its image. The harness ships separately, from a `harness-v*` tag
+(`harness-release.yml`), and the agent container image is built on a released harness. The order below accounts for
+all of that.
+
+**Order:**
+
+1. **The amp-api image, with the migration** (the bump to the release's `sha-…` tag). amp-api migrates on start,
+   so the migration and the code that uses it arrive together. The migration adds the #6251 tables (8.4, 8.5.4),
+   `relay_agent_token_principal` (8.4.3), and the `relay_record_audit` changes: the #6249 actions `remote.slash`,
+   `remote.answer`, `remote.attach` with `name`/`size`, and the detail members `auth`/`token_id` (12.4). It MUST
+   be additive: the function keeps accepting everything it accepted before, and nothing an older amp-api or
+   amp-relay reads or calls is dropped or renamed. Rolling the tag back then needs no down-migration.
+2. **amp-relay, in the same bump.** `remote.enable` fails closed (12.4). A new relay that passes `auth`/`token_id`
+   (or a #6249 action) to a `relay_record_audit` that predates the migration would get `503 audit_unavailable`
+   on every registration, OAuth ones included. So amp-relay MUST NOT become ready until the schema includes
+   the newest migration it depends on: it has a compiled-in minimum migration version, and its readiness check
+   fails while the database is below it. One shared tag is therefore safe in either start order. If relay pods
+   start before amp-api has migrated, they stay unready, and the old relay pods keep serving (rolling update)
+   until amp-api finishes. No per-component tag is needed.
+3. **The UI, in the same bump.** Its new screens call only amp-api (`/api/agent-tokens`, `/api/remote/...`) and the
+   relay. While step 4 isn't live, a daemon can't publish its identity, so a device request for it gets `409
+   harness_unknown`, and the UI says AMP approval isn't available for that harness yet. Link pairing works.
+4. **The Helm/Envoy `/harness/` route (8.5.3, section 10 table), only after steps 1-3 are live.** It MUST NOT
+   reach `main` in a form ArgoCD applies before the images run. Either it lands in a follow-up PR merged after the
+   bump, or it sits behind a chart switch that is off in `values-production.yaml` and turned on after the bump (the
+   Helm ticket picks the switch's name). Until then `/harness/` falls through to the web app (ext_authz, the HTML
+   catch-all or a sign-in redirect). The harness treats that as "not available" (below), so nothing breaks; only
+   AMP device approval waits for this step. Any other chart change in #6249/#6251 that needs the new images
+   (new env, new ports, new routes) follows the same rule.
+5. **The harness release** (`harness-v*` tag), once steps 1-4 are live in prod. A released harness still has to
+   handle older servers (below), because people run it against any AMP.
+6. **The agent container image** (#6287/#6292), built on that harness release, last.
+
+For a rollback, reverse the order: turn off or revert the chart route (step 4), then roll the tag back. The
+migration stays.
+
+**A new harness against an AMP without #6251.** These rules hold for an interactive TUI and for a daemon. The
+daemon keeps running in every case: it never exits or crash-loops over a missing server feature.
+
+- **`/harness/v1/` isn't there.** Any of these on a `/harness/v1/` call means "this AMP doesn't serve agent
+  tokens / device approval yet": `404`; any `3xx` (the harness never follows a redirect on `/harness/` calls, the
+  same rule as `/relay/` (#2390), so its token is only sent to amp-api); or any answer whose body isn't a JSON
+  object, whatever the status (the web app's HTML catch-all, a sign-in page, an oauth2-proxy `401`/`403` text
+  body). Only an amp-api JSON error (`{"error", "code"}`, 8.1) is amp-api's own answer.
+  - The harness logs one clear line, once per process and again only when the state changes: "AMP at
+    `<origin>` is too old for agent tokens / device approval (no /harness/v1): AMP approval of new devices is
+    off; paired devices still work". The TUI shows it once. A daemon writes it to its log.
+  - AMP approval (7.8) is off, but nothing else is. The daemon still registers or resumes its relay session
+    (12.6), and its existing pins (`remote-devices.json`) keep working. Link pairing (7.1-7.5) and keyboard approval
+    still work wherever a keyboard exists.
+  - It retries the identity publish slowly: every 10 minutes with ±20% jitter (inside the 10/min limit), instead of
+    the daily cadence, until it gets a `200`. After that it goes back to daily and AMP approval turns on. No
+    restart is needed.
+- **The relay refuses the agent token.** An older relay doesn't know `aat_`. It tries the token as an OAuth JWT
+  and answers `401 unauthenticated`, the same code a current relay gives a revoked, expired or unknown token
+  (8.4.3). The harness tells the two apart by what amp-api said to the same token on the identity publish
+  (8.5.1), which a daemon makes before it registers anyway (a TUI makes it when `/remote` is enabled):
+  - **amp-api accepts the token (`200`), the relay `401`s it:** "the relay at `<origin>` is too old for agent
+    tokens (needs #6251)". The harness keeps retrying registration slowly (every 10 minutes, ±20% jitter),
+    because this is the transient state inside step 2 or a relay rollback. Nothing else changes.
+  - **amp-api also refuses it (an amp-api JSON `401`):** "AMP refused the agent token (revoked, expired or
+    mistyped): set a new AMP_AGENT_TOKEN". Remote control stays off, and a daemon doesn't retry with that token
+    (8.4.4). It keeps running its local work, logs the line once an hour, and recovers on a restart with a new
+    token.
+  - **`/harness/v1/` isn't there** (the first bullet): this AMP predates #6251, so its relay doesn't know `aat_`
+    either (or step 4 isn't live and the token really was refused; the harness can't tell, and doesn't ask `/mcp`,
+    whose older verifier refuses `aat_` too). It logs "AMP at `<origin>` is too old for agent tokens, or the
+    token was revoked: check it under Agent tokens in AMP" and retries both calls with the slow backoff.
+  - **amp-api's `5xx`, or no answer:** the harness can't tell yet. It logs "can't reach AMP to check the agent
+    token" and retries both calls with the slow backoff.
+  - The harness logs the token only by its prefix (`aat_` + 6 chars, 8.4.3), in every line above.
+- **The relay itself isn't there** (`404`, `3xx`, non-JSON on `/relay/`): unchanged, "Remote control isn't
+  available on this AMP server" (8.2). A daemon logs it once and retries registration on the same slow backoff.
 
 ## 14. Sequence diagrams
 
