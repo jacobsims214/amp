@@ -39,10 +39,18 @@
 //!   or can't be reopened) and resumes the same remote session with a token refresh, so viewers
 //!   find it again with its history. Only when the relay says the session is gone does it register
 //!   a new one (`mode: "daemon"`; the relay then supersedes the old one).
-//! - **Stopping:** SIGTERM, SIGHUP or Ctrl-C winds down as quitting the chat does (workers
-//!   cancelled and reported, bounded), then suspends remote control: the events held go out, and
-//!   the session stays live on the relay ("Agent offline") for the next start, with no bye and no
-//!   DELETE. It shuts the MCP hub down and exits 0. A second signal skips the wait.
+//! - **Stopping (#6284):** SIGTERM, SIGHUP or Ctrl-C winds down within one bound,
+//!   `AMP_HARNESS_STOP_TIMEOUT` seconds ([`STOP_TIMEOUT_DEFAULT`]): the turn in progress is
+//!   checkpointed (stopped, and its session file completed, as quitting the chat does), workers
+//!   are cancelled and reported, and when that takes too long their tickets are handed back to
+//!   ready. Then remote control is suspended: the events held go out, and the session stays live
+//!   on the relay ("Agent offline") for the next start, with no bye and no DELETE. It shuts the
+//!   MCP hub down and exits 0, also when the bound passed (`stopped` then says `timed_out`). A
+//!   second signal skips the wait for workers.
+//! - **Health (#6284):** the daemon keeps `<state>/serve-status.json` up to date (its phase, and
+//!   remote control `linked`, `unlinked`, `refused` or `disabled`, rewritten every
+//!   [`STATUS_EVERY`]). `amp-harness serve --health` reads it, prints one JSON line and exits 0
+//!   only while the daemon is ready, linked, and the file is fresh: a container `HEALTHCHECK`.
 //!
 //! Pairing a new device needs an approval this daemon can't give from a keyboard: a pairing
 //! request expires refused (logged as a `chat_event` notice); devices paired before keep working.
@@ -51,9 +59,12 @@
 
 use std::{
     io::Write,
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use amp_core::{
@@ -63,6 +74,7 @@ use amp_core::{
 };
 use amp_tui::{Shell, shell::QuitOutcome};
 use clap::Args;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc::UnboundedReceiver, watch};
 
@@ -83,6 +95,21 @@ const REMOTE_RETRY_MAX: Duration = Duration::from_secs(300);
 const REFUSED_RETRY: Duration = amp_core::remote::device_approval::RETRY_EVERY;
 /// At most one `remote_refused` log line this often while the token stays refused.
 const REFUSED_LOG_EVERY: Duration = Duration::from_secs(3600);
+/// The whole wind-down after a stop signal, unless `AMP_HARNESS_STOP_TIMEOUT` (seconds) says
+/// otherwise. A container's stop grace (`docker stop -t`, compose `stop_grace_period`) should be
+/// a few seconds longer.
+pub const STOP_TIMEOUT_DEFAULT: Duration = Duration::from_secs(25);
+const STOP_TIMEOUT_ENV: &str = "AMP_HARNESS_STOP_TIMEOUT";
+/// What the wind-down keeps, out of its bound, for after the wait for the turn and the workers:
+/// handing unfinished tickets back (`amp_tui::shell::RELEASE_BOUND`), suspending remote control
+/// (its flush is bounded by the link's `bye_wait`) and closing the MCP servers.
+const DETACH_RESERVE: Duration = Duration::from_secs(8);
+/// The status file, in the state dir.
+pub const STATUS_FILE: &str = "serve-status.json";
+/// How often the daemon rewrites the status file while nothing changes.
+pub const STATUS_EVERY: Duration = Duration::from_secs(10);
+/// A status file not rewritten for this long belongs to a daemon that is hung or gone.
+pub const STATUS_STALE: Duration = Duration::from_secs(45);
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
@@ -98,6 +125,11 @@ pub struct ServeArgs {
     /// $XDG_STATE_HOME/amp-harness/sessions/<role>/.
     #[arg(long)]
     no_session: bool,
+    /// Don't serve: report the running daemon's health from its status file in the state dir
+    /// (one JSON line) and exit 0 only while it is ready and linked to remote control. For a
+    /// container HEALTHCHECK.
+    #[arg(long)]
+    health: bool,
 }
 
 /// One log line on stdout.
@@ -208,6 +240,9 @@ fn config_text() -> Option<String> {
 }
 
 pub async fn run(args: ServeArgs) -> Result<(), CliError> {
+    if args.health {
+        return health();
+    }
     let mut signals =
         StopSignals::install().map_err(|e| CliError::new(format!("signal handlers: {e}")))?;
     log(&lifecycle(
@@ -216,7 +251,10 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
     ));
 
     // 12.6: the daemon's state (on its volume) and the chat session its remote session records.
-    let store = amp_core::agent::state_dir(&|k| std::env::var(k).ok()).map(DaemonStore::new);
+    let state_dir = amp_core::agent::state_dir(&|k| std::env::var(k).ok());
+    let mut status = StatusFile::new(state_dir.as_deref());
+    status.write();
+    let store = state_dir.clone().map(DaemonStore::new);
     let (mut resume, mut chat_notice) = recorded_chat(store.as_ref(), args.no_session);
     let request = |resume: Option<PathBuf>| session::SessionRequest {
         conn: &args.conn,
@@ -263,6 +301,7 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
     };
     let settings = args.conn.settings()?;
     let redactor = redactor(&session.rt);
+    status.redactor = redactor.clone();
 
     let marker_warning = chat::marker_warning(&session).await;
     let info = chat::shell_info(&session, marker_warning.as_deref());
@@ -341,6 +380,7 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
     );
     shell.set_server_control(Arc::clone(&switcher) as Arc<dyn amp_tui::ServerControl>);
     let connected = Arc::new(AtomicBool::new(session.offline.is_none()));
+    status.connected = Some(Arc::clone(&connected));
     if let Some(e) = &session.offline {
         shell.view().add_error(&format!(
             "{} The daemon keeps retrying (the manager gets its AMP tools once connected).",
@@ -404,6 +444,7 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
         }
         Err(why) => {
             shell.set_remote(Err(why.clone()), None);
+            status.set_remote(remote_status(None, Some(why)));
             (None, None)
         }
     };
@@ -425,6 +466,8 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
             },
         }),
     ));
+    status.phase = Phase::Ready;
+    status.write();
 
     let hub = Arc::clone(&session.rt.mcp_hub);
     let mut events = session.events;
@@ -434,43 +477,360 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
         &mut done,
         link.as_ref(),
         &mut signals,
+        &mut status,
     )
     .await;
-    log(&lifecycle("stopping", json!({"signal": signal})));
+    let bound = stop_timeout(&|k| std::env::var(k).ok());
+    log(&lifecycle(
+        "stopping",
+        json!({"signal": signal, "timeout_s": bound.as_secs_f64()}),
+    ));
+    status.phase = Phase::Stopping;
+    status.write();
 
-    // As quitting the chat: workers cancelled, the reply aborted, their reports waited for
-    // (bounded); a second signal skips the wait.
-    let quit = shell
-        .quit(
-            &mut events,
-            &mut done,
-            async {
-                signals.recv().await;
-            },
-            |_| {},
-        )
-        .await;
-    let unreported = match quit {
-        QuitOutcome::Skipped | QuitOutcome::TimedOut => shell.live_tickets(),
-        QuitOutcome::Idle | QuitOutcome::Settled => Vec::new(),
-    };
-    // 12.6: a stop is a restart to come: the session stays live, no bye, no DELETE.
-    if let Some(link) = &link {
-        link.suspend().await;
-    }
+    let started = tokio::time::Instant::now();
+    let shell_ref = &mut shell;
+    let wound = wind_down(
+        bound,
+        // As quitting the chat: the turn in progress stopped and its session file completed
+        // (the checkpoint the next start resumes from), workers cancelled and their reports
+        // waited for. A second signal, or the bound minus the reserve, skips that wait (the
+        // workers' tickets are then handed back to ready).
+        |quit_by| async move {
+            let quit = shell_ref
+                .quit(
+                    &mut events,
+                    &mut done,
+                    async {
+                        tokio::select! {
+                            _ = signals.recv() => {}
+                            () = tokio::time::sleep_until(quit_by) => {}
+                        }
+                    },
+                    |_| {},
+                )
+                .await;
+            match quit {
+                QuitOutcome::Skipped | QuitOutcome::TimedOut => shell_ref.live_tickets(),
+                QuitOutcome::Idle | QuitOutcome::Settled => Vec::new(),
+            }
+        },
+        // 12.6: a stop is a restart to come: what the outbox holds goes out, the session stays
+        // live, no bye, no DELETE.
+        async {
+            if let Some(link) = &link {
+                link.suspend().await;
+            }
+        },
+        async { hub.shutdown().await },
+    )
+    .await;
     if let Some(task) = remote_log {
         task.abort();
     }
-    hub.shutdown().await;
     // Let the feed's last events reach the log, then stop it.
     shell.poll();
     tokio::time::sleep(Duration::from_millis(50)).await;
     feed_log.abort();
+    status.phase = Phase::Stopped;
+    if let Some(link) = &link {
+        status.set_remote(remote_status(Some(&link.current()), None));
+    }
+    status.write();
     log(&lifecycle(
         "stopped",
-        json!({"signal": signal, "unreported_tickets": unreported}),
+        json!({
+            "signal": signal,
+            "unreported_tickets": wound.unreported.unwrap_or_default(),
+            "timed_out": wound.timed_out,
+            "took_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }),
     ));
+    if wound.timed_out {
+        // Something did not stop within the bound: don't let the runtime's own shutdown wait on
+        // it past the container's grace. Exit 0 all the same (the stop was asked for).
+        std::process::exit(0);
+    }
     Ok(())
+}
+
+/// The stop bound: `AMP_HARNESS_STOP_TIMEOUT` (whole or fractional seconds, at least 1), else
+/// [`STOP_TIMEOUT_DEFAULT`].
+fn stop_timeout(env: &dyn Fn(&str) -> Option<String>) -> Duration {
+    env(STOP_TIMEOUT_ENV)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 1.0 && *s <= 86_400.0)
+        .map_or(STOP_TIMEOUT_DEFAULT, Duration::from_secs_f64)
+}
+
+/// What [`wind_down`] did.
+#[derive(Debug)]
+struct WoundDown<T> {
+    /// `quit`'s result, `None` when the bound cut it off.
+    unreported: Option<T>,
+    /// A step was cut off by the bound.
+    timed_out: bool,
+}
+
+/// Runs the stop's three steps within `bound` from now. `quit` is told when to stop waiting
+/// (the bound minus [`DETACH_RESERVE`], so detaching keeps its time) and is cut off at the
+/// bound; `suspend` and then `shutdown` run even after a cut-off, each with what is left (at
+/// least a second, so the outbox gets its flush), and the whole never takes more than the bound
+/// plus two seconds.
+async fn wind_down<T, Q, QF, S, H>(
+    bound: Duration,
+    quit: Q,
+    suspend: S,
+    shutdown: H,
+) -> WoundDown<T>
+where
+    Q: FnOnce(tokio::time::Instant) -> QF,
+    QF: std::future::Future<Output = T>,
+    S: std::future::Future<Output = ()>,
+    H: std::future::Future<Output = ()>,
+{
+    let start = tokio::time::Instant::now();
+    let deadline = start + bound;
+    let quit_by = start + bound.saturating_sub(DETACH_RESERVE);
+    let unreported = tokio::time::timeout_at(deadline, quit(quit_by)).await.ok();
+    let mut timed_out = unreported.is_none();
+    let left = |floor: Duration| {
+        tokio::time::Instant::now()
+            + deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(floor)
+    };
+    timed_out |= tokio::time::timeout_at(left(Duration::from_secs(1)), suspend)
+        .await
+        .is_err();
+    timed_out |= tokio::time::timeout_at(left(Duration::from_secs(1)), shutdown)
+        .await
+        .is_err();
+    WoundDown {
+        unreported,
+        timed_out,
+    }
+}
+
+/// The daemon's phase in the status file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Starting,
+    Ready,
+    Stopping,
+    Stopped,
+}
+
+/// `<state>/serve-status.json`: what `serve --health` reads. No secret goes in it (the off
+/// reason is redacted as the log is).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Status {
+    pid: u32,
+    version: String,
+    phase: Phase,
+    /// `linked`, `unlinked`, `refused` (AMP refused the agent token: an operator must act) or
+    /// `disabled` (remote control can't be used here at all).
+    remote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    /// `connected` or `offline` (AMP unreachable, retried in the background).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    amp: Option<String>,
+    started_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The remote fields of the status: (`remote`, `reason`, `session_id`). `state` is the link's,
+/// `None` when there is no link (`unavailable` says why).
+fn remote_status(
+    state: Option<&RemoteState>,
+    unavailable: Option<&str>,
+) -> (&'static str, Option<String>, Option<String>) {
+    match state {
+        None => ("disabled", unavailable.map(str::to_owned), None),
+        Some(RemoteState::On(on)) => ("linked", None, Some(on.session_id.clone())),
+        Some(RemoteState::Starting) => ("unlinked", Some("starting".to_owned()), None),
+        Some(RemoteState::Off { reason }) => match off_kind(reason.as_deref()) {
+            Off::Refused(r) => ("refused", Some(r), None),
+            Off::Other => ("unlinked", reason.clone(), None),
+        },
+    }
+}
+
+/// Keeps the status file: written at each change, and every [`STATUS_EVERY`] so its age tells a
+/// live daemon from a hung or dead one. Without a state dir it writes nothing.
+struct StatusFile {
+    path: Option<PathBuf>,
+    status: Status,
+    phase: Phase,
+    redactor: Redactor,
+    connected: Option<Arc<AtomicBool>>,
+    written: Option<tokio::time::Instant>,
+    /// The last write failed (and was logged).
+    failing: bool,
+}
+
+impl StatusFile {
+    fn new(state_dir: Option<&Path>) -> Self {
+        let now = unix_ms();
+        Self {
+            path: state_dir.map(|d| d.join(STATUS_FILE)),
+            status: Status {
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                phase: Phase::Starting,
+                remote: "unlinked".to_owned(),
+                reason: Some("starting".to_owned()),
+                session_id: None,
+                amp: None,
+                started_at_ms: now,
+                updated_at_ms: now,
+            },
+            phase: Phase::Starting,
+            redactor: Redactor::new(),
+            connected: None,
+            written: None,
+            failing: false,
+        }
+    }
+
+    fn set_remote(
+        &mut self,
+        (remote, reason, session_id): (&'static str, Option<String>, Option<String>),
+    ) {
+        self.status.remote = remote.to_owned();
+        self.status.reason = reason.map(|r| self.redactor.redact(&r));
+        self.status.session_id = session_id;
+    }
+
+    /// Rewrites the file when something changed or [`STATUS_EVERY`] passed.
+    fn tick(&mut self, link: Option<&RemoteLink>, now: tokio::time::Instant) {
+        let before = self.status.clone();
+        if let Some(link) = link {
+            self.set_remote(remote_status(Some(&link.current()), None));
+        }
+        let changed = before != self.current();
+        if changed || self.written.is_none_or(|at| now >= at + STATUS_EVERY) {
+            self.write();
+        }
+    }
+
+    /// The status as it would be written now (but for the time).
+    fn current(&self) -> Status {
+        let mut s = self.status.clone();
+        s.phase = self.phase;
+        s.amp = self.connected.as_ref().map(|c| {
+            if c.load(Ordering::Relaxed) {
+                "connected"
+            } else {
+                "offline"
+            }
+            .to_owned()
+        });
+        s.updated_at_ms = self.status.updated_at_ms;
+        s
+    }
+
+    /// Writes the file (temp file, then rename, so a reader never sees half of it).
+    fn write(&mut self) {
+        self.status = self.current();
+        self.status.updated_at_ms = unix_ms();
+        self.written = Some(tokio::time::Instant::now());
+        let Some(path) = &self.path else { return };
+        match write_status(path, &self.status) {
+            Ok(()) => self.failing = false,
+            // Said once per failing spell, not every few seconds.
+            Err(e) if !self.failing => {
+                self.failing = true;
+                log(&lifecycle(
+                    "status_not_written",
+                    json!({"path": path, "error": e.to_string()}),
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn write_status(path: &Path, status: &Status) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let body = serde_json::to_vec(status).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// What `serve --health` reports for `status` (`None`: no file, or not readable) at `now_ms`,
+/// and whether that is healthy: ready, linked and fresh.
+fn health_report(status: Option<&Status>, now_ms: u64) -> (Value, bool) {
+    let Some(s) = status else {
+        return (
+            json!({"type": "health", "healthy": false, "status": "missing"}),
+            false,
+        );
+    };
+    let age_ms = now_ms.saturating_sub(s.updated_at_ms);
+    let stale = u128::from(age_ms) > STATUS_STALE.as_millis();
+    let word = match s.phase {
+        Phase::Stopped => "stopped",
+        _ if stale => "stale",
+        Phase::Starting => "starting",
+        Phase::Stopping => "stopping",
+        Phase::Ready => s.remote.as_str(),
+    };
+    let healthy = word == "linked";
+    let mut v = json!({
+        "type": "health",
+        "healthy": healthy,
+        "status": word,
+        "phase": s.phase,
+        "remote": s.remote,
+        "pid": s.pid,
+        "version": s.version,
+        "age_ms": age_ms,
+    });
+    if let Some(obj) = v.as_object_mut() {
+        for (k, val) in [
+            ("reason", s.reason.clone()),
+            ("session_id", s.session_id.clone()),
+            ("amp", s.amp.clone()),
+        ] {
+            if let Some(val) = val {
+                obj.insert(k.to_owned(), Value::String(val));
+            }
+        }
+    }
+    (v, healthy)
+}
+
+/// `serve --health`: one JSON line from the status file; exit 0 only when healthy.
+fn health() -> Result<(), CliError> {
+    let path = amp_core::agent::state_dir(&|k| std::env::var(k).ok()).map(|d| d.join(STATUS_FILE));
+    let status = path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<Status>(&b).ok());
+    let (mut report, healthy) = health_report(status.as_ref(), unix_ms());
+    if let (Some(obj), Some(p)) = (report.as_object_mut(), &path) {
+        obj.insert("file".to_owned(), json!(p));
+    }
+    log(&report);
+    if healthy {
+        Ok(())
+    } else {
+        Err(CliError::silent(1))
+    }
 }
 
 /// The chat session file the recorded remote session names (12.6), to reopen, and the notice
@@ -509,6 +869,7 @@ async fn drive(
     done: &mut UnboundedReceiver<amp_tui::shell::RunDone>,
     link: Option<&RemoteLink>,
     signals: &mut StopSignals,
+    status: &mut StatusFile,
 ) -> &'static str {
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -529,6 +890,7 @@ async fn drive(
                 shell.poll();
                 // Remote `slash` commands the poll handed over (#6266).
                 shell.run_remote_commands().await;
+                status.tick(link, tokio::time::Instant::now());
                 if let Some(link) = link {
                     let now = tokio::time::Instant::now();
                     let off = off(link);
@@ -729,6 +1091,208 @@ mod tests {
             })["reason"],
             "detached"
         );
+    }
+
+    #[test]
+    fn the_stop_timeout_comes_from_the_environment_within_sane_limits() {
+        let env = |v: Option<&'static str>| {
+            move |k: &str| {
+                (k == STOP_TIMEOUT_ENV)
+                    .then_some(v)
+                    .flatten()
+                    .map(str::to_owned)
+            }
+        };
+        assert_eq!(stop_timeout(&env(None)), STOP_TIMEOUT_DEFAULT);
+        assert_eq!(stop_timeout(&env(Some("40"))), Duration::from_secs(40));
+        assert_eq!(
+            stop_timeout(&env(Some(" 2.5 "))),
+            Duration::from_millis(2500)
+        );
+        for bad in ["0", "0.5", "-3", "soon", "NaN", "inf", "1e9"] {
+            assert_eq!(stop_timeout(&env(Some(bad))), STOP_TIMEOUT_DEFAULT, "{bad}");
+        }
+    }
+
+    /// #6284: whatever hangs, the wind-down ends within the bound plus the two detach floors,
+    /// and still runs the suspend (the outbox flush) and the shutdown after a cut-off.
+    #[tokio::test]
+    async fn the_wind_down_is_bounded_even_when_every_step_hangs() {
+        let start = tokio::time::Instant::now();
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (r1, r2) = (Arc::clone(&ran), Arc::clone(&ran));
+        let wound = wind_down(
+            Duration::from_secs(2),
+            |_quit_by| std::future::pending::<Vec<u64>>(),
+            async move {
+                r1.lock().unwrap().push("suspend");
+                std::future::pending::<()>().await;
+            },
+            async move {
+                r2.lock().unwrap().push("shutdown");
+                std::future::pending::<()>().await;
+            },
+        )
+        .await;
+        let took = start.elapsed();
+        assert!(wound.timed_out);
+        assert!(wound.unreported.is_none());
+        assert_eq!(*ran.lock().unwrap(), ["suspend", "shutdown"]);
+        assert!(took >= Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_millis(4500), "{took:?}");
+    }
+
+    /// The quit step is told to stop waiting at the bound minus the reserve, and a wind-down
+    /// that keeps to it is not a time-out.
+    #[tokio::test]
+    async fn the_quit_step_stops_waiting_before_the_reserve() {
+        let start = tokio::time::Instant::now();
+        let bound = DETACH_RESERVE + Duration::from_secs(1);
+        let wound = wind_down(
+            bound,
+            |quit_by| async move {
+                tokio::time::sleep_until(quit_by).await;
+                vec![7_u64]
+            },
+            async {},
+            async {},
+        )
+        .await;
+        let took = start.elapsed();
+        assert!(!wound.timed_out);
+        assert_eq!(wound.unreported, Some(vec![7]));
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn remote_status_says_linked_unlinked_refused_or_disabled() {
+        let on = RemoteState::On(amp_core::remote::RemoteOn {
+            session_id: "s1".into(),
+            link: None,
+            link_expires_at_ms: None,
+            viewers: 0,
+            devices: 0,
+            online: true,
+            expires_at_ms: None,
+            idle_deadline_ms: None,
+            queue_len: 0,
+            fingerprint: "fp".into(),
+        });
+        assert_eq!(
+            remote_status(Some(&on), None),
+            ("linked", None, Some("s1".into()))
+        );
+        assert_eq!(
+            remote_status(Some(&RemoteState::Starting), None).0,
+            "unlinked"
+        );
+        let off = |r: &str| RemoteState::Off {
+            reason: Some(r.into()),
+        };
+        assert_eq!(
+            remote_status(Some(&off("AMP unreachable")), None),
+            ("unlinked", Some("AMP unreachable".into()), None)
+        );
+        assert_eq!(remote_status(Some(&off("suspended")), None).0, "unlinked");
+        let refused = amp_core::remote::device_approval::agent_token_refresh_refused_text(
+            "aat_abcdef0123456789xxxxxxxxxxxxxxxxxxxx",
+        );
+        assert_eq!(remote_status(Some(&off(&refused)), None).0, "refused");
+        assert_eq!(
+            remote_status(None, Some("AMP_HARNESS_DISABLE_REMOTE=1")),
+            (
+                "disabled",
+                Some("AMP_HARNESS_DISABLE_REMOTE=1".into()),
+                None
+            )
+        );
+    }
+
+    fn status(phase: Phase, remote: &str, updated_at_ms: u64) -> Status {
+        Status {
+            pid: 42,
+            version: "0".into(),
+            phase,
+            remote: remote.into(),
+            reason: None,
+            session_id: None,
+            amp: Some("connected".into()),
+            started_at_ms: 0,
+            updated_at_ms,
+        }
+    }
+
+    #[test]
+    fn health_is_ok_only_while_ready_linked_and_fresh() {
+        let now = 1_000_000;
+        let fresh = now - 5_000;
+        let stale = now - u64::try_from(STATUS_STALE.as_millis()).unwrap() - 1;
+        for (s, word, ok) in [
+            (Some(status(Phase::Ready, "linked", fresh)), "linked", true),
+            (
+                Some(status(Phase::Ready, "unlinked", fresh)),
+                "unlinked",
+                false,
+            ),
+            (
+                Some(status(Phase::Ready, "refused", fresh)),
+                "refused",
+                false,
+            ),
+            (
+                Some(status(Phase::Ready, "disabled", fresh)),
+                "disabled",
+                false,
+            ),
+            (Some(status(Phase::Ready, "linked", stale)), "stale", false),
+            (
+                Some(status(Phase::Starting, "unlinked", fresh)),
+                "starting",
+                false,
+            ),
+            (
+                Some(status(Phase::Stopping, "linked", fresh)),
+                "stopping",
+                false,
+            ),
+            (
+                Some(status(Phase::Stopped, "unlinked", stale)),
+                "stopped",
+                false,
+            ),
+            (None, "missing", false),
+        ] {
+            let (v, healthy) = health_report(s.as_ref(), now);
+            assert_eq!((v["status"].as_str().unwrap(), healthy), (word, ok), "{v}");
+            assert_eq!(v["healthy"], ok);
+        }
+    }
+
+    /// The file the daemon writes is what `--health` reads, and the off reason is redacted.
+    #[test]
+    fn the_status_file_round_trips_and_is_redacted() {
+        let dir = std::env::temp_dir().join(format!("amp-serve-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut file = StatusFile::new(Some(&dir));
+        file.redactor.add_values(["sekrit-value-0001"]);
+        file.set_remote(("unlinked", Some("AMP said sekrit-value-0001".into()), None));
+        file.phase = Phase::Ready;
+        file.write();
+        let read: Status =
+            serde_json::from_slice(&std::fs::read(dir.join(STATUS_FILE)).unwrap()).unwrap();
+        assert_eq!(read.phase, Phase::Ready);
+        assert_eq!(read.remote, "unlinked");
+        assert!(
+            !read.reason.as_deref().unwrap().contains("sekrit"),
+            "{read:?}"
+        );
+        let (v, healthy) = health_report(Some(&read), unix_ms());
+        assert_eq!(v["status"], "unlinked");
+        assert!(!healthy);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// [`REFUSED_RETRY`] scaled by `f`.

@@ -53,6 +53,45 @@ async fn read_until(
     }
 }
 
+/// #6284: `amp-harness serve --health` run as a container HEALTHCHECK would, with the daemon's
+/// environment (its state dir). Returns its one JSON line and whether it exited 0.
+fn health(home: &std::path::Path) -> (Value, bool) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_amp-harness"))
+        .args(["serve", "--health"])
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .envs(xdg_env(home))
+        .env("AMP_CREDENTIAL_STORE", "file")
+        .env("AMP_HARNESS_KEYCHAIN_SERVICE", "amp-harness-test")
+        .env_remove("AMP_TOKEN")
+        .env_remove("AMP_AGENT_TOKEN")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run serve --health");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.lines().last().unwrap_or_else(|| {
+        panic!(
+            "serve --health printed nothing; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    let v: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+    assert_eq!(v["type"], "health", "{v}");
+    assert_eq!(v["healthy"], out.status.success(), "{v}");
+    (v, out.status.success())
+}
+
+/// Sends SIGTERM to `pid` and returns when it was sent.
+fn sigterm(pid: u32) -> Instant {
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    Instant::now()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_starts_without_a_tty_stays_running_and_stops_on_sigterm() {
     let amp = spawn(MockAmp::new(), None).await;
@@ -60,10 +99,15 @@ async fn serve_starts_without_a_tty_stays_running_and_stops_on_sigterm() {
     let config = dir.join("home/.config/amp-harness");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("config.toml"), FAUX_CONFIG).unwrap();
+    // #6284: no daemon has run here yet.
+    let (before, ok) = health(&dir.join("home"));
+    assert_eq!(before["status"], "missing", "{before}");
+    assert!(!ok);
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_amp-harness"))
         .arg("serve")
         .current_dir(dir.join("project"))
+        .env("AMP_HARNESS_STOP_TIMEOUT", "6")
         .env("HOME", dir.join("home"))
         .env("XDG_CONFIG_HOME", dir.join("home/.config"))
         .envs(xdg_env(&dir.join("home")))
@@ -129,27 +173,37 @@ async fn serve_starts_without_a_tty_stays_running_and_stops_on_sigterm() {
         "serve exited on its own; stdout: {seen:#?}"
     );
 
-    // SIGTERM stops it cleanly.
-    let killed = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
+    // #6284: remote control is switched off here, so the health check says so (and fails:
+    // nothing can reach this daemon).
+    let (h, ok) = health(&dir.join("home"));
+    assert_eq!(h["status"], "disabled", "{h}");
+    assert_eq!(h["phase"], "ready", "{h}");
+    assert_eq!(h["pid"], pid, "{h}");
+    assert!(!ok);
+
+    // SIGTERM stops it cleanly, exit 0, within the bound it was given (6 s).
+    let sent = sigterm(pid);
     let stopped = read_until(&mut lines, &mut seen, Duration::from_secs(30), |v| {
         v["type"] == "serve" && v["event"] == "stopped"
     })
     .await;
     assert!(stopped, "no stopped line: {seen:#?}");
-    assert!(
-        seen.iter()
-            .any(|v| v["event"] == "stopping" && v["signal"] == "SIGTERM"),
-        "{seen:#?}"
-    );
+    let stopping = seen
+        .iter()
+        .find(|v| v["event"] == "stopping" && v["signal"] == "SIGTERM")
+        .unwrap_or_else(|| panic!("{seen:#?}"));
+    assert_eq!(stopping["timeout_s"], 6.0, "{stopping}");
     let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
         .expect("serve exited within 30 s of SIGTERM")
         .unwrap();
+    let took = sent.elapsed();
     assert!(status.success(), "exit {status:?}");
+    assert!(took < Duration::from_secs(6), "took {took:?}: {seen:#?}");
+    assert_eq!(seen.last().unwrap()["timed_out"], false, "{seen:#?}");
+    let (after, ok) = health(&dir.join("home"));
+    assert_eq!(after["status"], "stopped", "{after}");
+    assert!(!ok);
 }
 
 /// #6280 (protocol 8.4.3, 12.6): a daemon with only `AMP_AGENT_TOKEN` (no stored login, no
@@ -243,11 +297,26 @@ async fn serve_links_remote_at_start_with_only_an_agent_token() {
     let log = serde_json::to_string(&seen).unwrap();
     assert!(!log.contains(AGENT), "{log}");
 
-    let killed = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
+    // #6284: linked, so healthy (the status file follows within a tick of the link going on).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (h, ok) = loop {
+        let (h, ok) = health(&dir.join("home"));
+        if ok || Instant::now() > deadline {
+            break (h, ok);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(ok, "{h}");
+    assert_eq!(h["status"], "linked", "{h}");
+    assert!(
+        h["session_id"].as_str().is_some_and(|s| !s.is_empty()),
+        "{h}"
+    );
+    assert!(!h.to_string().contains(AGENT), "{h}");
+    let file = std::fs::read_to_string(h["file"].as_str().unwrap()).unwrap();
+    assert!(!file.contains(AGENT), "{file}");
+
+    let sent = sigterm(pid);
     let stopped = read_until(&mut lines, &mut seen, Duration::from_secs(30), |v| {
         v["type"] == "serve" && v["event"] == "stopped"
     })
@@ -258,6 +327,12 @@ async fn serve_links_remote_at_start_with_only_an_agent_token() {
         .expect("serve exited within 30 s of SIGTERM")
         .unwrap();
     assert!(status.success(), "exit {status:?}");
+    // Within the default bound, which a container's stop grace is sized to.
+    let took = sent.elapsed();
+    assert!(took < Duration::from_secs(25), "took {took:?}");
+    let (after, ok) = health(&dir.join("home"));
+    assert_eq!(after["status"], "stopped", "{after}");
+    assert!(!ok);
 }
 
 /// Starts `amp-harness serve` in `dir` with only the agent token, against the loopback origin

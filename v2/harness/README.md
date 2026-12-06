@@ -1142,6 +1142,81 @@ Each step is one model response: `text`, `tool_calls` (`[{name, arguments, id?}]
 `{{last_tool_result}}` and `{{system_prompt}}` in `text` are filled from what the model was sent.
 The file can also map provider ids to steps. A script that runs out fails the run instead of hanging.
 
+## Daemon: `amp-harness serve` (#6259, #6280, #6282, #6284)
+
+```sh
+amp-harness serve [--role ROLE] [--cwd DIR] [--no-session] [connection flags]
+amp-harness serve --health      # for a container HEALTHCHECK: one JSON line, exit 0 when healthy
+```
+
+`serve` runs the manager chat (or `--role`) with no terminal: the same engine, session, background
+workers and offline retry as the chat, but nothing is drawn and stdin is never read (`/dev/null` is
+fine). Its only input is remote control, which it turns on by itself at start and again, with a
+backoff (5 s doubling to 5 min), whenever it is off. stdout is a JSON-lines log (`serve` lifecycle
+events `starting`, `ready`, `stopping`, `stopped`; `remote` state changes; every `chat_event` but
+the per-token deltas). Fields are added, never renamed or removed; known secrets are redacted and
+the pairing link is never logged.
+
+**Environment.** Everything the other commands read applies (`AMP_MCP_URL`, `AMP_CA_FILE`, ...).
+For a daemon these matter most:
+
+| Variable | What it does |
+|----------|--------------|
+| `AMP_AGENT_TOKEN` | The agent token (`aat_...`) made in AMP for this agent. It logs in to AMP and to the remote-control relay with no browser login. It is read once at start and then removed from the environment, so neither bash nor MCP servers see it, and it is redacted from the log. When AMP refuses it (revoked, expired, mistyped), the daemon keeps running, retries every 10 min (+-20%) and logs a `serve` `remote_refused` line at most once an hour. |
+| `AMP_HARNESS_LABEL` | The name the agent shows in AMP's session list and device approvals (cut to 64 characters). |
+| `AMP_HARNESS_HOST_NAME` | The host name it reports (else `hostname -s`, which in a container is its id). |
+| `XDG_STATE_HOME` | Its state: `$XDG_STATE_HOME/amp-harness` (else `~/.local/state/amp-harness`): chat sessions, the remote session record, the status file. Point it at a persistent volume. |
+| `XDG_CONFIG_HOME` | `config.toml` and, with `AMP_CREDENTIAL_STORE=file`, the stored credentials (no keychain in a container). |
+| `AMP_HARNESS_STOP_TIMEOUT` | The bound on stopping, in seconds (default 25, at least 1). |
+| `AMP_HARNESS_DISABLE_REMOTE=1` | No remote control at all (tests). The daemon runs, says why in `ready`, and its health is `disabled`. |
+
+**Restarts keep the session.** The remote session is recorded in `<state>/remote-daemon.json` (with
+its seq ceiling, never a token) and each device's last command seq in `<state>/remote-daemon-seq.json`.
+The next start reopens the same chat session file and resumes the same remote session, so viewers
+find it at the same address with its history ("The agent restarted."). Only when the relay says the
+session is gone does it register a new one. `--no-session` keeps the transcript in memory and
+resumes nothing.
+
+**Signals.** SIGTERM, SIGHUP or Ctrl-C stop it within `AMP_HARNESS_STOP_TIMEOUT`:
+1. The turn in progress is checkpointed: stopped, as quitting the chat stops it, with its session
+   file completed, so the next start carries on from there. Queued prompts are not started.
+2. Running workers are cancelled and their runs reported. If that has not finished 8 s before the
+   bound, the wait stops and their tickets are handed back to ready.
+3. Remote control is suspended: what the outbox holds is sent, and the session stays live on the
+   relay ("Agent offline") for the next start. No `bye`, no DELETE.
+4. MCP servers are closed, `stopped` is logged (`timed_out`, `took_ms`, `unreported_tickets`), and
+   it exits 0, also when the bound cut a step short.
+
+A second signal skips the wait for workers. Give the container a stop grace a few seconds longer
+than the bound: `docker stop -t 30`, `--stop-timeout 30`, or compose `stop_grace_period: 30s`.
+Docker's own default is 10 s, after which it sends SIGKILL; with that default, set
+`AMP_HARNESS_STOP_TIMEOUT=8`. A detach from the remote page still ends the session (bye, DELETE),
+and the daemon then registers a new one.
+
+**Health.** The daemon keeps `<state>/serve-status.json` current: its phase (`starting`, `ready`,
+`stopping`, `stopped`), remote control (`linked`, `unlinked`, `refused`, `disabled`, with the
+reason, redacted), the session id and whether AMP is connected. It is rewritten at each change and
+every 10 s. `amp-harness serve --health` reads it (with the daemon's environment, so the same state
+dir), prints one line such as
+
+```json
+{"type":"health","healthy":true,"status":"linked","phase":"ready","remote":"linked","session_id":"...","amp":"connected","pid":7,"age_ms":3120,"file":"/data/state/amp-harness/serve-status.json"}
+```
+
+and exits 0 only when `status` is `linked`: ready, linked to the relay, and the file younger than
+45 s. Otherwise it exits 1 with `status` saying why: `unlinked` (registering, AMP or the relay
+unreachable, detached), `refused` (AMP refused the agent token: replace it), `disabled` (remote
+control can't be used here), `starting`, `stopping`, `stopped`, `stale` (the daemon is hung or was
+killed) or `missing` (no daemon has run with this state dir).
+
+```dockerfile
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["amp-harness", "serve", "--health"]
+STOPSIGNAL SIGTERM
+```
+
+`--start-period` covers the first registration; `--retries` rides out a short AMP restart.
+
 ## Chat (M2-7)
 
 ```sh
