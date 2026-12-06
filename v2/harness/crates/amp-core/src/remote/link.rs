@@ -3114,26 +3114,19 @@ impl Actor {
         self.amp.prompted.remove(request_id);
     }
 
-    /// Reports `result` to amp-api in the background (`…/result`, best effort: logged).
-    fn amp_report(
-        &mut self,
-        request_id: &str,
-        result: &'static str,
-        code: Option<Code>,
-        until: Option<i64>,
-    ) {
+    /// Reports what this harness did with a request to amp-api in the background (`…/result`,
+    /// signed with the harness key, #6322; best effort: logged).
+    fn amp_report(&mut self, request_id: &str, result: approval::DeviceResult) {
         let (client, tokens) = (self.client.clone(), self.bearer_source());
         let rid = request_id.to_owned();
+        let body = approval::device_result_body(&self.key, request_id, result, now_ms());
         self.spawn_amp(async move {
             let r = match tokens.oauth_token().await {
-                Ok(t) => {
-                    approval::report(&client, &t, &rid, result, code.map(Code::as_str), until)
-                        .await
-                }
+                Ok(t) => approval::report(&client, &t, &rid, body).await,
                 Err(e) => Err(no_login(e)),
             };
             if let Err(e) = r {
-                tracing::warn!(error = %e, result, "remote: a device request's result wasn't recorded in AMP");
+                tracing::warn!(error = %e, ?result, "remote: a device request's result wasn't recorded in AMP");
             }
         });
     }
@@ -3142,7 +3135,7 @@ impl Actor {
     fn amp_failed(&mut self, row: &DeviceRequestRow, code: Code) {
         let device = row.member("device_id").map(str::to_owned);
         self.amp_handled(&row.request_id);
-        self.amp_report(&row.request_id, "failed", Some(code), None);
+        self.amp_report(&row.request_id, approval::DeviceResult::Failed(code));
         self.send_pair_result_via(
             PairResult {
                 pairing_id: row.request_id.clone(),
@@ -3196,7 +3189,12 @@ impl Actor {
         let by_keyboard = self.amp.keyboard_approved.remove(&row.request_id);
         self.amp_handled(&row.request_id);
         let until = self.pin_device(&req.device_id, &device_pub, &name, PairVia::Amp, now);
-        self.amp_report(&row.request_id, "pinned", None, Some(until));
+        self.amp_report(
+            &row.request_id,
+            approval::DeviceResult::Pinned {
+                pinned_until_ms: until,
+            },
+        );
         self.send_pair_result_via(
             PairResult {
                 pairing_id: row.request_id.clone(),

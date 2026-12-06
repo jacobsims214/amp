@@ -944,10 +944,41 @@ async fn harness_result(
     if let Some(r) = harness_gone(&app, "result").or_else(|| harness_auth(&app, &headers)) {
         return r;
     }
-    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let state = {
         let mut inner = app.lock();
         inner.requests.push("result".into());
+        // The harness-key proof (#6322), in the decision's order.
+        let Some(req) = inner
+            .device_requests
+            .iter()
+            .find(|r| r.request_id == rid)
+            .cloned()
+        else {
+            return err(404, "not_found", json!({}));
+        };
+        let Some((harness_pub, _)) = inner.harnesses.get(&req.harness_id).cloned() else {
+            return err(404, "not_found", json!({}));
+        };
+        let nonces = &mut inner.decision_nonces;
+        let code = super::device_approval::check_device_result(
+            &body,
+            envelope::DecisionReceiver {
+                now_ms: now_ms(),
+                path_request_id: &rid,
+                request_harness_id: &req.harness_id,
+                harness_pub: &harness_pub,
+                seen: &mut |n: &str| {
+                    let hit = nonces.iter().any(|x| x == n);
+                    nonces.push(n.to_owned());
+                    hit
+                },
+            },
+        );
+        if code != "ok" {
+            let status = if code == "bad_signature" { 403 } else { 400 };
+            return err(status, code, json!({}));
+        }
+        let v = serde_json::from_slice::<Value>(&body).unwrap_or_default()["proof"].clone();
         let Some(r) = inner
             .device_requests
             .iter_mut()

@@ -14,7 +14,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::envelope::{self, Decision, HarnessMode};
+use super::crypto::{self, KeyPair};
+use super::envelope::{self, Code, Decision, HarnessMode};
+use super::jcs;
 use super::relay::{RelayClient, RelayError, harness_v1_missing};
 
 /// The identity publish's cadence once it worked (8.5.1: "again once a day").
@@ -28,7 +30,7 @@ pub const HANDLED_FOR_MS: i64 = 24 * 3600 * 1000;
 
 /// `d` with ±20% jitter (13.1).
 pub fn jittered(d: Duration) -> Duration {
-    let r = super::crypto::random_bytes(1)[0] as f64 / 255.0;
+    let r = crypto::random_bytes(1)[0] as f64 / 255.0;
     d.mul_f64(0.8 + 0.4 * r)
 }
 
@@ -187,25 +189,169 @@ pub async fn decide(
     }
 }
 
-/// `POST /harness/v1/device-requests/:request_id/result` (8.5.3): `pinned` with its
-/// `pinned_until_ms`, or `failed` with a 9.3 code. Best effort: the outcome is only logged.
+/// `POST /harness/v1/device-requests/:request_id/result` (8.5.3) with a body from
+/// [`device_result_body`]: `pinned` with its `pinned_until_ms`, or `failed` with a 9.3 code.
+/// Best effort: the outcome is only logged.
 pub async fn report(
     client: &RelayClient,
     bearer: &str,
     request_id: &str,
-    result: &str,
-    code: Option<&str>,
-    pinned_until_ms: Option<i64>,
+    body: Value,
 ) -> Result<(), RelayError> {
     client
         .harness_call(
             reqwest::Method::POST,
             &format!("device-requests/{request_id}/result"),
             bearer,
-            Some(json!({"result": result, "code": code, "pinned_until_ms": pinned_until_ms})),
+            Some(body),
         )
         .await
         .map(|_| ())
+}
+
+/// The signing-input prefix of the device-result proof (3.2, #6322).
+pub const DEVICE_RESULT_PREFIX: &[u8] = b"amp-rc/1 device-result\n";
+
+/// What the harness did with a device request (7.8.5), for `…/result`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceResult {
+    Pinned { pinned_until_ms: i64 },
+    Failed(Code),
+}
+
+/// The body of `POST …/result` (#6322): `{"proof": {...}}`, the 10 members signed with the
+/// harness key over `"amp-rc/1 device-result\n"`, with a fresh nonce. A daemon signs these too:
+/// it is the harness reporting its own check, not a person's decision.
+pub fn device_result_body(
+    key: &KeyPair,
+    request_id: &str,
+    result: DeviceResult,
+    now_ms: i64,
+) -> Value {
+    device_result_body_with(key, request_id, result, now_ms, &crypto::new_nonce())
+}
+
+/// [`device_result_body`] with a given nonce (the vectors' signer test).
+pub fn device_result_body_with(
+    key: &KeyPair,
+    request_id: &str,
+    result: DeviceResult,
+    now_ms: i64,
+    nonce: &str,
+) -> Value {
+    let (result, code, until) = match result {
+        DeviceResult::Pinned { pinned_until_ms } => ("pinned", None, Some(pinned_until_ms)),
+        DeviceResult::Failed(code) => ("failed", Some(code.as_str()), None),
+    };
+    let mut proof = json!({
+        "v": 1, "alg": envelope::ALG, "request_id": request_id, "harness_id": key.id(),
+        "result": result, "code": code, "pinned_until_ms": until,
+        "ts": now_ms, "nonce": nonce,
+    });
+    let input = envelope::prefixed_signing_input(DEVICE_RESULT_PREFIX, &proof)
+        .expect("a result proof in the profile");
+    proof["sig"] = Value::String(key.sign(&input));
+    json!({ "proof": proof })
+}
+
+const RESULT_FIELDS: [&str; 10] = [
+    "v",
+    "alg",
+    "request_id",
+    "harness_id",
+    "result",
+    "code",
+    "pinned_until_ms",
+    "ts",
+    "nonce",
+    "sig",
+];
+
+/// amp-api's check of a device-result proof (8.5.3, #6322), in its order up to the state checks:
+/// `"ok"` or the first failing code. For the mock and the vectors; amp-api is the real checker.
+pub fn check_device_result(body: &[u8], rx: envelope::DecisionReceiver<'_>) -> &'static str {
+    let Ok(v) = jcs::parse_strict(body) else {
+        return "malformed";
+    };
+    let Some(outer) = v.as_object() else {
+        return "malformed";
+    };
+    let Some(p) = outer.get("proof").and_then(Value::as_object) else {
+        return "malformed";
+    };
+    if outer.len() != 1
+        || p.len() != RESULT_FIELDS.len()
+        || !RESULT_FIELDS.iter().all(|f| p.contains_key(*f))
+    {
+        return "malformed";
+    }
+    let int = |k: &str| p.get(k).and_then(Value::as_i64);
+    let string = |k: &str| p.get(k).and_then(Value::as_str);
+    let (
+        Some(ver),
+        Some(alg),
+        Some(rid),
+        Some(hid),
+        Some(result),
+        Some(ts),
+        Some(nonce),
+        Some(sig),
+    ) = (
+        int("v"),
+        string("alg"),
+        string("request_id"),
+        string("harness_id"),
+        string("result"),
+        int("ts"),
+        string("nonce"),
+        string("sig"),
+    )
+    else {
+        return "malformed";
+    };
+    let code_ok = |c: &str| {
+        (1..=64).contains(&c.len())
+            && c.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let combo = match (result, &p["code"], &p["pinned_until_ms"]) {
+        ("pinned", Value::Null, until) => until.as_i64().is_some_and(|u| u > 0) && until.is_i64(),
+        ("failed", Value::String(c), Value::Null) => code_ok(c),
+        _ => false,
+    };
+    let nonce_ok = nonce.len() == 22
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !combo || !nonce_ok {
+        return "malformed";
+    }
+    if ver != 1 {
+        return "unsupported_version";
+    }
+    if alg != envelope::ALG {
+        return "unsupported_alg";
+    }
+    if rid != rx.path_request_id {
+        return "malformed";
+    }
+    if hid != rx.request_harness_id {
+        return "wrong_harness";
+    }
+    let proof = Value::Object(p.clone());
+    let Ok(input) = envelope::prefixed_signing_input(DEVICE_RESULT_PREFIX, &proof) else {
+        return "malformed";
+    };
+    if !crypto::verify(rx.harness_pub, &input, sig) {
+        return "bad_signature";
+    }
+    if (ts - rx.now_ms).abs() > envelope::TS_WINDOW_MS {
+        return "stale_ts";
+    }
+    if (rx.seen)(nonce) {
+        return "replayed_nonce";
+    }
+    "ok"
 }
 
 /// The person's name for this harness (8.5.1 `label`): `AMP_HARNESS_LABEL`, else `""`.
@@ -216,13 +362,7 @@ pub fn label_from_env() -> String {
 }
 
 /// The identity proof for `PUT /harness/v1/harnesses/:id`.
-pub fn identity_body(
-    key: &super::crypto::KeyPair,
-    host: &str,
-    os: &str,
-    mode: HarnessMode,
-    now_ms: i64,
-) -> Value {
+pub fn identity_body(key: &KeyPair, host: &str, os: &str, mode: HarnessMode, now_ms: i64) -> Value {
     envelope::harness_identity_body(key, host, os, &label_from_env(), mode, now_ms)
 }
 
