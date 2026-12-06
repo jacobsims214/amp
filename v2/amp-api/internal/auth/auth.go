@@ -73,6 +73,14 @@ type Identity struct {
 	// across refreshes when the token has auth_time or a nonce
 	// (DexSessionID). Never the token.
 	SessionID string
+	// AuthTime is the Dex token's auth_time claim (Unix seconds), when Dex
+	// sets it: when the person signed in. 0 when absent.
+	AuthTime int64
+	// SessionStable is true when SessionID names the sign-in itself (from
+	// auth_time or a nonce), false when it was derived only from iat and so
+	// changes on every refresh. Remote control's recent-sign-in check
+	// (protocol 8.5.2, #6308) needs it to trust the auth.login row.
+	SessionStable bool
 	// ProvisionRefusal is why JIT provisioning left User nil on a valid
 	// Dex token (empty when it didn't refuse), so a refusal can say why.
 	ProvisionRefusal ProvisionRefusal
@@ -495,7 +503,8 @@ func (v *Verifier) identityFromJWT(w http.ResponseWriter, r *http.Request, rawTo
 
 	ident := &Identity{Subject: claims.Subject, Email: claims.Email, Name: claims.Name,
 		Audience: append([]string(nil), idToken.Audience...), AZP: claims.AZP,
-		SessionID: DexSessionID(claims.Subject, claims.AuthTime, claims.Nonce, idToken.IssuedAt)}
+		SessionID: DexSessionID(claims.Subject, claims.AuthTime, claims.Nonce, idToken.IssuedAt),
+		AuthTime:  claims.AuthTime, SessionStable: claims.Subject != "" && (claims.AuthTime > 0 || claims.Nonce != "")}
 	if v.repo == nil {
 		return ident
 	}

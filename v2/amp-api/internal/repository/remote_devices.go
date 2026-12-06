@@ -447,3 +447,71 @@ func (r *Repo) SweepDeviceRequests(ctx context.Context, now time.Time) (expired,
 	}
 	return expired, tag.RowsAffected(), nil
 }
+
+// HarnessLiveSession is the newest live remote session of a harness, for GET
+// /api/remote/harnesses (8.5.1 live_session).
+type HarnessLiveSession struct {
+	HarnessID   string
+	SessionID   string
+	ProjectID   int
+	ProjectName string
+	// Online: the session's harness heartbeat is under 60 s old (best
+	// effort; the relay's holder knows better).
+	Online bool
+}
+
+// HarnessLiveSessions returns, for each of userID's harnesses with a live
+// remote session, the newest one.
+func (r *Repo) HarnessLiveSessions(ctx context.Context, userID int) (map[string]HarnessLiveSession, error) {
+	rows, err := r.db.Query(ctx, `SELECT DISTINCT ON (s.harness_id) s.harness_id, s.id, s.project_id, p.name,
+			s.heartbeat_at > NOW() - interval '60 seconds'
+		FROM remote_sessions s JOIN projects p ON p.id = s.project_id
+		WHERE s.owner_user_id = $1 AND s.state = 'active'
+		ORDER BY s.harness_id, s.started_at DESC, s.id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	list, err := collect(rows, func(row rowScanner, l *HarnessLiveSession) error {
+		var online *bool
+		if err := row.Scan(&l.HarnessID, &l.SessionID, &l.ProjectID, &l.ProjectName, &online); err != nil {
+			return err
+		}
+		l.Online = online != nil && *online
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]HarnessLiveSession, len(list))
+	for _, l := range list {
+		out[l.HarnessID] = l
+	}
+	return out, nil
+}
+
+// AuditLoginTime is when userID's Dex sign-in sessionID happened: the
+// created time of its auth.login audit row (written once per sign-in,
+// #2440), nil when there is none. Remote control's recent-sign-in check
+// (protocol 8.5.2, #6308) falls back to it when the token has no auth_time.
+func (r *Repo) AuditLoginTime(ctx context.Context, userID int, sessionID string) (*time.Time, error) {
+	var at *time.Time
+	err := r.db.QueryRow(ctx, `SELECT min(at) FROM audit_log
+		WHERE action = 'auth.login' AND session_id = $1 AND actor_user_id = $2`, sessionID, userID).Scan(&at)
+	return at, err
+}
+
+// DeviceRequestExists reports whether requestID is used, by anyone (8.5.2:
+// 409 duplicate_request comes before the org policy and rate checks).
+func (r *Repo) DeviceRequestExists(ctx context.Context, requestID string) (bool, error) {
+	var used bool
+	err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM remote_device_requests WHERE request_id = $1)`,
+		requestID).Scan(&used)
+	return used, err
+}
+
+// DeleteDeviceRequest removes a request whose fail-closed creation audit
+// couldn't be written (8.5.2: 503 audit_unavailable leaves nothing behind).
+func (r *Repo) DeleteDeviceRequest(ctx context.Context, requestID string) error {
+	_, err := r.db.Exec(ctx, `DELETE FROM remote_device_requests WHERE request_id = $1`, requestID)
+	return err
+}

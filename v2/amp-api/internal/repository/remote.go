@@ -19,8 +19,8 @@ import (
 func (r *Repo) GetOrgRemotePolicy(ctx context.Context, orgID int) (domain.RemotePolicy, error) {
 	var p domain.RemotePolicy
 	err := r.db.QueryRow(ctx, `SELECT remote_control_enabled, remote_idle_timeout_min, remote_max_lifetime_hours,
-		remote_device_pin_days FROM orgs WHERE id = $1`, orgID).Scan(&p.Enabled, &p.IdleTimeoutMin, &p.MaxLifetimeHours,
-		&p.DevicePinDays)
+		remote_device_pin_days, remote_device_approval FROM orgs WHERE id = $1`, orgID).Scan(&p.Enabled, &p.IdleTimeoutMin,
+		&p.MaxLifetimeHours, &p.DevicePinDays, &p.DeviceApproval)
 	if err == pgx.ErrNoRows {
 		return p, fmt.Errorf("org %d: %w", orgID, ErrNotFound)
 	}
@@ -30,9 +30,13 @@ func (r *Repo) GetOrgRemotePolicy(ctx context.Context, orgID int) (domain.Remote
 // SetOrgRemotePolicy stores orgID's remote control setting. The values must
 // already be in range (the table checks them too).
 func (r *Repo) SetOrgRemotePolicy(ctx context.Context, orgID int, p domain.RemotePolicy) error {
+	approval := p.DeviceApproval
+	if approval == "" {
+		approval = domain.RemoteDeviceApprovalAMP
+	}
 	tag, err := r.db.Exec(ctx, `UPDATE orgs SET remote_control_enabled = $2, remote_idle_timeout_min = $3,
-		remote_device_pin_days = $4, remote_max_lifetime_hours = $5 WHERE id = $1`,
-		orgID, p.Enabled, p.IdleTimeoutMin, p.DevicePinDays, p.MaxLifetimeHours)
+		remote_device_pin_days = $4, remote_max_lifetime_hours = $5, remote_device_approval = $6 WHERE id = $1`,
+		orgID, p.Enabled, p.IdleTimeoutMin, p.DevicePinDays, p.MaxLifetimeHours, approval)
 	if err == nil && tag.RowsAffected() == 0 {
 		return fmt.Errorf("org %d: %w", orgID, ErrNotFound)
 	}
@@ -48,6 +52,22 @@ func (r *Repo) RemoteEnabledOrgIDs(ctx context.Context, userID int) ([]int, erro
 		return nil, err
 	}
 	return collect(rows, func(row rowScanner, id *int) error { return row.Scan(id) })
+}
+
+// ProjectDeviceApproval is the device_approval setting of projectID's org
+// (#6251, 8.5.2): "amp" or "keyboard"; "amp" for a project with no org.
+// amp-api only (the relay never reads remote_device_approval, migration 069).
+func (r *Repo) ProjectDeviceApproval(ctx context.Context, projectID int) (string, error) {
+	var v *string
+	err := r.db.QueryRow(ctx, `SELECT o.remote_device_approval FROM projects p LEFT JOIN orgs o ON o.id = p.org_id
+		WHERE p.id = $1`, projectID).Scan(&v)
+	if err == pgx.ErrNoRows {
+		return "", fmt.Errorf("project %d: %w", projectID, ErrNotFound)
+	}
+	if err != nil || v == nil {
+		return domain.RemoteDeviceApprovalAMP, err
+	}
+	return *v, nil
 }
 
 // ProjectRemotePolicy is the remote control policy that applies to a
@@ -67,7 +87,10 @@ func (r *Repo) ProjectRemotePolicy(ctx context.Context, projectID int) (domain.R
 		return p, nil, err
 	}
 	if enabled != nil {
-		p = domain.RemotePolicy{Enabled: *enabled, IdleTimeoutMin: *idle, MaxLifetimeHours: *life, DevicePinDays: *pin}
+		// DeviceApproval isn't read here: the relay calls this, and its role
+		// doesn't depend on migration 069 (ProjectDeviceApproval does).
+		p = domain.RemotePolicy{Enabled: *enabled, IdleTimeoutMin: *idle, MaxLifetimeHours: *life, DevicePinDays: *pin,
+			DeviceApproval: domain.RemoteDeviceApprovalAMP}
 	}
 	return p, orgID, nil
 }

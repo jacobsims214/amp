@@ -14,6 +14,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"unicode/utf8"
 
@@ -43,6 +44,7 @@ func (rl *Relay) browserMux() *http.ServeMux {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /api/sessions", rl.ui(rl.listSessions))
 	m.HandleFunc("POST /api/sessions/revoke-all", rl.ui(rl.revokeAll))
+	m.HandleFunc("DELETE /api/sessions/devices/{device_id}", rl.ui(rl.revokeDevice))
 	m.HandleFunc("GET /api/sessions/{id}", rl.ui(rl.getSession))
 	// GET /api/sessions/{id}/events and GET /api/sessions/by-harness/{harness_id}
 	// (#6251, 12.6) overlap as ServeMux patterns, so one pattern serves both.
@@ -665,7 +667,7 @@ func (rl *Relay) revokeAll(w http.ResponseWriter, r *http.Request, p authz.Princ
 		return
 	}
 	for i := range list {
-		rl.deviceRevoked(ctx, &list[i]) // on the replica holding it
+		rl.deviceRevoked(ctx, &list[i], "") // on the replica holding it
 	}
 	ended, devices, err := rl.svc.RevokeAllRemote(ctx, p)
 	if err != nil {
@@ -673,4 +675,40 @@ func (rl *Relay) revokeAll(w http.ResponseWriter, r *http.Request, p authz.Princ
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ended": len(ended), "devices_revoked": devices})
+}
+
+// deviceIDRE is a device id: fp(device_pub), b64u of 32 bytes.
+var deviceIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+
+// revokeDevice is DELETE /api/sessions/devices/:device_id (#6308): every live
+// harness of the caller gets device_revoked {device_id} and unpins it, and
+// the caller's remote_devices rows for it are revoked, so the relay refuses
+// its commands early (unknown_device). Sessions stay up. 200
+// {"devices_revoked": m}, 0 when the device wasn't paired. Audited
+// remote.device.revoke (device_id), best effort.
+func (rl *Relay) revokeDevice(w http.ResponseWriter, r *http.Request, p authz.Principal) {
+	ctx := r.Context()
+	if err := rl.checkOrigin(r, true); err != nil {
+		writeErr(w, err)
+		return
+	}
+	deviceID := r.PathValue("device_id")
+	if !deviceIDRE.MatchString(deviceID) {
+		writeErr(w, errf(400, CodeMalformed, "device_id is not a device fingerprint"))
+		return
+	}
+	list, err := rl.repo.ListActiveRemoteSessions(ctx, p.UserID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	for i := range list {
+		rl.deviceRevoked(ctx, &list[i], deviceID) // on the replica holding it
+	}
+	n, err := rl.svc.RevokeRemoteDevice(ctx, p, deviceID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices_revoked": n})
 }

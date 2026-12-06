@@ -69,6 +69,9 @@ type relayEnv struct {
 	node     *cluster.Node
 	internal *httptest.Server
 	stop     context.CancelFunc
+	// api is amp-api's REST handler (device approval tests mount its
+	// /harness/v1 handler, AMP #6268).
+	api *api.RestHandler
 }
 
 // newRelayEnv runs one amp-relay replica (relayserver, exactly what
@@ -207,6 +210,7 @@ func newRelayEnvIn(t *testing.T, w *rbacWorld, clock *testClock, tune func(*rela
 	h := api.NewRestHandler(w.s.reg, w.s.repo, w.s.hub, w.s.kb)
 	h.SetRemoteControl(remoteOn)
 	hookRelayEnds(h.Service(), w.s.repo, node)
+	e.api = h
 	ampAPI := identify("rest", auth.ChannelUI, api.RejectCrossSiteWrites(apiMux(h)))
 
 	relaySrv := rs.Handler()

@@ -211,6 +211,10 @@ func ValidateRemotePolicy(pol domain.RemotePolicy) error {
 	if pol.DevicePinDays < 0 || pol.DevicePinDays > domain.RemoteDevicePinMax {
 		return authz.Coded(400, domain.RemoteCodeMalformed, "device_pin_days must be 0..%d", domain.RemoteDevicePinMax)
 	}
+	if pol.DeviceApproval != "" && pol.DeviceApproval != domain.RemoteDeviceApprovalAMP &&
+		pol.DeviceApproval != domain.RemoteDeviceApprovalKeyboard {
+		return authz.Coded(400, domain.RemoteCodeMalformed, `device_approval must be "amp" or "keyboard"`)
+	}
 	return nil
 }
 
@@ -226,11 +230,14 @@ func (s *Service) SetOrgRemotePolicy(ctx context.Context, p authz.Principal, org
 	if _, err := s.Authz.RequireOrgAdmin(ctx, p, orgID); err != nil {
 		return domain.RemotePolicy{}, err
 	}
-	if err := ValidateRemotePolicy(pol); err != nil {
-		return domain.RemotePolicy{}, err
-	}
 	before, err := s.Repo.GetOrgRemotePolicy(ctx, orgID)
 	if err != nil {
+		return domain.RemotePolicy{}, err
+	}
+	if pol.DeviceApproval == "" { // a caller that predates #6251 keeps the value
+		pol.DeviceApproval = before.DeviceApproval
+	}
+	if err := ValidateRemotePolicy(pol); err != nil {
 		return domain.RemotePolicy{}, err
 	}
 	if err := s.Repo.SetOrgRemotePolicy(ctx, orgID, pol); err != nil {
@@ -241,7 +248,7 @@ func (s *Service) SetOrgRemotePolicy(ctx context.Context, p authz.Principal, org
 		Summary: fmt.Sprintf("set remote control for org %s: enabled=%v", s.orgLabel(ctx, orgID), pol.Enabled),
 		Details: map[string]any{
 			"enabled": pol.Enabled, "idle_timeout_min": pol.IdleTimeoutMin, "max_lifetime_hours": pol.MaxLifetimeHours,
-			"device_pin_days": pol.DevicePinDays,
+			"device_pin_days": pol.DevicePinDays, "device_approval": pol.DeviceApproval,
 			"was_enabled": before.Enabled,
 		},
 	})
@@ -512,6 +519,22 @@ func (s *Service) RevokeAllRemote(ctx context.Context, p authz.Principal) (ended
 		Extra: map[string]any{"devices": devices, "sessions": len(ended)}})
 	s.remoteEnded(ctx, p, ended, domain.AuditRemoteDisable)
 	return ended, devices, nil
+}
+
+// RevokeRemoteDevice revokes one of p's devices on every harness (#6308,
+// DELETE /api/sessions/devices/:device_id): p's remote_devices rows for it.
+// Audited as remote.device.revoke (device_id), best effort.
+func (s *Service) RevokeRemoteDevice(ctx context.Context, p authz.Principal, deviceID string) (int, error) {
+	if err := s.requireRemotePerson(p); err != nil {
+		return 0, err
+	}
+	n, err := s.Repo.RevokeRemoteDevices(ctx, p.UserID, deviceID)
+	if err != nil {
+		return 0, err
+	}
+	s.RecordRemote(ctx, p, nil, RemoteAudit{Action: domain.AuditRemoteDeviceRevoke, Op: "revoke_device", DeviceID: deviceID,
+		Extra: map[string]any{"devices": n}})
+	return n, nil
 }
 
 // EndRemoteWithoutAccess ends the live sessions of owners (every live

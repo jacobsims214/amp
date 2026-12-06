@@ -61,6 +61,15 @@ type Service struct {
 	// ended (policy off, revoke-all, expiry), so the relay closes their
 	// streams. It must not block.
 	OnRemoteEnded func([]domain.RemoteSession)
+	// OnDeviceRequest, when set, is told that device request requestID for
+	// session sess was made or decided (protocol 7.8.3), so the relay
+	// replica holding the session sends the harness the unsigned
+	// `device_request` hint. Best effort; it must not block.
+	OnDeviceRequest func(sess domain.RemoteSession, requestID string)
+	// RemoteApproveMaxAuthAge is how old the person's AMP sign-in may be to
+	// approve a device in the web UI (8.5.2, #6308; REMOTE_APPROVE_MAX_AUTH_AGE).
+	// 0 is the default, 12 h; at most 18 h.
+	RemoteApproveMaxAuthAge time.Duration
 	// RelayAudit is set in amp-relay (cmd/relay): audit entries go through
 	// the database's relay_record_audit function (the relay's role can't
 	// insert into audit_log), and amp-api's webhook dispatcher picks them up

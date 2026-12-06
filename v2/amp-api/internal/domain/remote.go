@@ -159,7 +159,17 @@ type RemotePolicy struct {
 	IdleTimeoutMin   int  `json:"idle_timeout_min"`
 	MaxLifetimeHours int  `json:"max_lifetime_hours"`
 	DevicePinDays    int  `json:"device_pin_days"`
+	// DeviceApproval is how a new device may be approved (#6251, 7.8):
+	// RemoteDeviceApprovalAMP (the owner in the AMP web UI, or the harness's
+	// keyboard) or RemoteDeviceApprovalKeyboard (link pairing only).
+	DeviceApproval string `json:"device_approval"`
 }
+
+// RemotePolicy.DeviceApproval values.
+const (
+	RemoteDeviceApprovalAMP      = "amp"
+	RemoteDeviceApprovalKeyboard = "keyboard"
+)
 
 // Defaults and bounds of RemotePolicy. The idle limit and the lifetime are
 // off (0) by default; an admin may set 5..240 minutes and 1..720 hours.
@@ -177,7 +187,8 @@ const (
 // and with no time limits once turned on.
 func DefaultRemotePolicy() RemotePolicy {
 	return RemotePolicy{Enabled: false, IdleTimeoutMin: RemoteIdleTimeoutDefault,
-		MaxLifetimeHours: RemoteMaxLifetimeDefault, DevicePinDays: RemoteDevicePinDefault}
+		MaxLifetimeHours: RemoteMaxLifetimeDefault, DevicePinDays: RemoteDevicePinDefault,
+		DeviceApproval: RemoteDeviceApprovalAMP}
 }
 
 // IdleTimeout is the idle limit, 0 when there is none.
@@ -253,4 +264,19 @@ const (
 	// RemoteCodeTokenLimit: the person already holds 20 live agent tokens
 	// (protocol 8.4.1, 9.1).
 	RemoteCodeTokenLimit = "token_limit"
+	// Device approval (#6251, protocol 8.5, 9.1).
+	RemoteCodeUnsupportedAlg   = "unsupported_alg"
+	RemoteCodeWrongHarness     = "wrong_harness"
+	RemoteCodeBadSignature     = "bad_signature"
+	RemoteCodeStaleTS          = "stale_ts"
+	RemoteCodeReplayedNonce    = "replayed_nonce"
+	RemoteCodeTooLarge         = "too_large"
+	RemoteCodeRateLimited      = "rate_limited"
+	RemoteCodeHarnessOwned     = "harness_owned_elsewhere"
+	RemoteCodeHarnessUnknown   = "harness_unknown"
+	RemoteCodeDuplicateRequest = "duplicate_request"
+	RemoteCodeApprovalDisabled = "amp_approval_disabled"
+	RemoteCodeAlreadyDecided   = "already_decided"
+	RemoteCodeRequestExpired   = "request_expired"
+	RemoteCodeReauthRequired   = "reauth_required"
 )

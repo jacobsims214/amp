@@ -268,6 +268,11 @@ func (h *RestHandler) register(mux *deniedMux) {
 	// Agent tokens (agent_tokens.go, remote-control protocol 8.4.5, AMP #6261):
 	// the person's own harness credentials, web UI only.
 	h.registerAgentTokens(mux)
+	// Device approval through AMP (remote_devices.go, protocol 7.8 / 8.5,
+	// AMP #6268): the person's harnesses and device requests, web UI only.
+	// The harness's side (/harness/v1/) is HarnessV1Handler, on the MCP
+	// listener.
+	h.registerRemoteDevices(mux)
 	mux.HandleFunc("/api/agents", h.agents)
 	mux.HandleFunc("/api/audit", h.audit)
 	mux.HandleFunc("/api/audit/verify", h.auditVerify)
@@ -2172,7 +2177,11 @@ func jsonOK(w http.ResponseWriter, v interface{}) {
 func jsonErr(w http.ResponseWriter, err error, code int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	body := map[string]string{"error": err.Error()}
+	body := map[string]any{}
+	for k, v := range authz.ExtraOf(err) {
+		body[k] = v
+	}
+	body["error"] = err.Error()
 	// A stable code next to the message, when the error has one (additive:
 	// clients that read only "error" are unaffected).
 	if c := authz.CodeOf(err); c != "" {
