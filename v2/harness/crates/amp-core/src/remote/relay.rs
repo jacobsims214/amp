@@ -189,6 +189,10 @@ fn default_interval() -> i64 {
 pub struct Refreshed {
     pub connect_token: String,
     pub connect_token_expires_at_ms: i64,
+    /// The relay's last accepted event seq for the session (12.6, #6304): `None` when the holder
+    /// doesn't know it (JSON null, after a relay restart or failover) or a relay predates it.
+    #[serde(default)]
+    pub accepted_through: Option<i64>,
 }
 
 /// `POST …/events`' answer.
@@ -353,12 +357,16 @@ impl RelayClient {
         os: &str,
         version: &str,
         project_id: Option<i64>,
+        mode: crate::remote::envelope::HarnessMode,
+        label: &str,
     ) -> Result<Registered, RelayError> {
+        // `mode` and `label` (12.6, #6251) are additive: a relay that predates them ignores them.
         let body = json!({
             "protocol_versions": [1],
             "harness_id": harness_id, "harness_pub": harness_pub,
             "host": host, "os": os, "harness_version": version,
             "project_id": project_id,
+            "mode": mode, "label": label,
         });
         let v = self
             .call(reqwest::Method::POST, "", oauth_token, Some(body))
@@ -628,7 +636,17 @@ mod register_message_tests {
         let ca = std::env::var("AMP_RELAY_PROBE_CA").ok();
         let c = RelayClient::new(&url, ca.as_deref().map(Path::new)).unwrap();
         let e = c
-            .register("not-a-real-token", "h", "p", "host", "os", "0", None)
+            .register(
+                "not-a-real-token",
+                "h",
+                "p",
+                "host",
+                "os",
+                "0",
+                None,
+                crate::remote::envelope::HarnessMode::Interactive,
+                "",
+            )
             .await
             .unwrap_err();
         println!("PROBE status={} code={:?}", e.status, e.code);

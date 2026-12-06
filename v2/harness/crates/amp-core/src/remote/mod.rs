@@ -15,10 +15,12 @@
 //! - [`outbox`]: the events waiting for the relay, capped, with a gap notice and resync (#2438).
 //! - [`uploads`]: remote attachments in the harness state dir (5.9.5, #6274).
 //! - [`device_approval`]: device approval through AMP, the harness side (7.8, 8.5, #6276).
+//! - [`daemon`]: a daemon's session record, seq ceiling and command state across restarts (12.6).
 //! - [`link`]: [`link::RemoteLink`], the outbound link the chat turns on with `/remote`.
 //! - `mock_relay` (feature `mock-relay`): an in-process relay for end-to-end tests.
 
 pub mod crypto;
+pub mod daemon;
 pub mod device_approval;
 pub mod envelope;
 pub mod history;

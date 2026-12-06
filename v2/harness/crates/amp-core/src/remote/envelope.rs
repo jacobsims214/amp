@@ -329,7 +329,12 @@ impl ReplayState {
         self.last_seq.get(device_id).copied().unwrap_or(0)
     }
 
-    /// For tests and vectors: a device's last seq.
+    /// Every device's last seq: what a daemon writes at step 11 (12.6, #6303).
+    pub fn last_seqs(&self) -> &HashMap<String, i64> {
+        &self.last_seq
+    }
+
+    /// A device's last seq (tests and vectors, and a daemon's state reloaded after a restart).
     pub fn set_last_seq(&mut self, device_id: &str, seq: i64) {
         self.last_seq.insert(device_id.to_owned(), seq);
     }
@@ -811,6 +816,15 @@ impl EventSigner {
             key,
             session_id: session_id.into(),
             next_seq: 1,
+        }
+    }
+
+    /// A signer whose first event gets `next_seq` (a daemon resuming its session, 12.6).
+    pub fn with_next_seq(key: KeyPair, session_id: impl Into<String>, next_seq: i64) -> Self {
+        Self {
+            key,
+            session_id: session_id.into(),
+            next_seq: next_seq.max(1),
         }
     }
 

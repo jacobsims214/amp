@@ -229,6 +229,7 @@ pub async fn run(args: ChatArgs) -> Result<(), CliError> {
         dispatch: session::CHAT_DISPATCH,
         // AMP #4259: the manager's self-management writes ask the person here (below).
         confirmer: Some(confirmer),
+        resume: None,
     })
     .await?;
     let settings = args.conn.settings()?;

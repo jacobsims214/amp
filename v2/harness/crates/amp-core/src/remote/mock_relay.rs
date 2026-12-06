@@ -75,6 +75,11 @@ struct Session {
     proof_nonces: Vec<String>,
     events: Vec<Value>,
     accepted_through: i64,
+    /// The relay knows `accepted_through` (#6304): false after [`MockRelay::forget_accepted`]
+    /// (a relay restart): the token refresh answers null and the next batch is a new start.
+    seq_known: bool,
+    /// The register body's `mode` (12.6), `None` when it had none.
+    mode: Option<String>,
     stream: Option<mpsc::UnboundedSender<Bytes>>,
     streams_opened: u32,
     ended: Option<String>,
@@ -263,6 +268,8 @@ async fn register(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Re
                 harness_id,
                 harness_pub,
                 tokens: vec![connect.clone()],
+                seq_known: true,
+                mode: v["mode"].as_str().map(str::to_owned),
                 ..Session::default()
             },
         );
@@ -343,10 +350,13 @@ async fn refresh(
         return err(status, code, extra);
     }
     s.tokens.push(connect.clone());
+    // #6304: null when the holder doesn't know it.
+    let accepted = s.seq_known.then_some(s.accepted_through);
     ok(
         200,
         json!({"connect_token": connect,
-               "connect_token_expires_at_ms": now_ms() + app.opts.connect_token_ttl_ms}),
+               "connect_token_expires_at_ms": now_ms() + app.opts.connect_token_ttl_ms,
+               "accepted_through": accepted}),
     )
 }
 
@@ -398,6 +408,12 @@ async fn events(
         for (i, env) in list.iter().enumerate() {
             let text = env.to_string();
             let seq = env.get("seq").and_then(Value::as_i64).unwrap_or(0);
+            // #6304: a holder that doesn't know the session's seq takes the first one as a
+            // new start (section 11).
+            if !s.seq_known {
+                s.seq_known = true;
+                s.accepted_through = seq - 1;
+            }
             if seq <= s.accepted_through {
                 continue; // a retry
             }
@@ -682,6 +698,21 @@ impl MockRelay {
     /// The open pairing window `(pairing_id, expires_at_ms)`.
     pub fn pairing(&self) -> Option<(String, i64)> {
         self.with_last(|s| s.pairing.clone()).flatten()
+    }
+
+    /// The relay forgets the last session's `accepted_through`, as after a relay restart or a
+    /// failover (#6304): the next token refresh answers `accepted_through: null`.
+    pub fn forget_accepted(&self) {
+        self.with_last(|s| s.seq_known = false);
+    }
+
+    /// The `mode` the session `id` was registered with (12.6).
+    pub fn session_mode(&self, id: &str) -> Option<String> {
+        self.app
+            .lock()
+            .sessions
+            .get(id)
+            .and_then(|s| s.mode.clone())
     }
 
     /// The requests seen, by kind (`register`, `token`, `commands`, `delete`).

@@ -259,3 +259,178 @@ async fn serve_links_remote_at_start_with_only_an_agent_token() {
         .unwrap();
     assert!(status.success(), "exit {status:?}");
 }
+
+/// Starts `amp-harness serve` in `dir` with only the agent token, against the loopback origin
+/// `base` (mock AMP at `/mcp`, mock relay at `/relay/`).
+fn serve_with_agent_token(dir: &std::path::Path, base: &str, token: &str) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_amp-harness"))
+        .arg("serve")
+        .current_dir(dir.join("project"))
+        .env("HOME", dir.join("home"))
+        .env("XDG_CONFIG_HOME", dir.join("home/.config"))
+        .envs(xdg_env(&dir.join("home")))
+        .env("AMP_CREDENTIAL_STORE", "file")
+        .env("AMP_HARNESS_KEYCHAIN_SERVICE", "amp-harness-test")
+        .env("AMP_HARNESS_REMOTE_INSECURE_LOOPBACK", "1")
+        .env("AMP_HARNESS_HOST_NAME", "serve-test")
+        .env("AMP_AGENT_TOKEN", token)
+        .env("AMP_MCP_URL", format!("{base}/mcp"))
+        .env("AMP_HARNESS_CEILING_DIR", dir)
+        .env_remove("AMP_HARNESS_DISABLE_REMOTE")
+        .env_remove("AMP_HARNESS_MANAGED_CONFIG")
+        .env_remove("AMP_TOKEN")
+        .env_remove("AMP_CA_FILE")
+        .env_remove("AMP_WEB_URL")
+        .env_remove("AMP_HARNESS_PROFILE")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn amp-harness serve")
+}
+
+/// One run of the daemon: until remote control is on, then SIGTERM and a clean exit. Returns its
+/// log lines.
+async fn one_run(
+    dir: &std::path::Path,
+    base: &str,
+    token: &str,
+    relay: &MockRelay,
+    at_on: impl AsyncFnOnce(&[Value]),
+) -> Vec<Value> {
+    let mut child = serve_with_agent_token(dir, base, token);
+    let pid = child.id().expect("pid");
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = Vec::new();
+    let on = read_until(&mut lines, &mut seen, Duration::from_secs(60), |v| {
+        v["type"] == "remote" && v["state"] == "on"
+    })
+    .await;
+    if !on {
+        let _ = child.start_kill();
+        let out = child.wait_with_output().await.unwrap();
+        panic!(
+            "remote never on; stdout so far: {seen:#?}\nstderr: {}\nrelay: {:?}",
+            String::from_utf8_lossy(&out.stderr),
+            relay.requests()
+        );
+    }
+    at_on(&seen).await;
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let stopped = read_until(&mut lines, &mut seen, Duration::from_secs(30), |v| {
+        v["type"] == "serve" && v["event"] == "stopped"
+    })
+    .await;
+    assert!(stopped, "no stopped line: {seen:#?}");
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("serve exited within 30 s of SIGTERM")
+        .unwrap();
+    assert!(status.success(), "exit {status:?}");
+    seen
+}
+
+fn line<'a>(seen: &'a [Value], ty: &str, event_or_state: &str) -> &'a Value {
+    seen.iter()
+        .find(|v| v["type"] == ty && (v["event"] == event_or_state || v["state"] == event_or_state))
+        .unwrap_or_else(|| panic!("no {ty} {event_or_state} line: {seen:#?}"))
+}
+
+/// #6282 (protocol 12.6): a restarted daemon resumes the same remote session (no new
+/// registration, viewers keep their address) and reopens the same chat session file, so the
+/// history continues. A SIGTERM never ends the session on the relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_daemon_resumes_the_same_session_and_history() {
+    const AGENT: &str = "aat_serveRestart6282xxxxxxxxxxxxxxxxxxxxxxxxx";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let relay = MockRelay::serve(
+        MockOptions {
+            oauth_token: AGENT.into(),
+            ..MockOptions::default()
+        },
+        listener,
+        common::app(&MockAmp::new(), Some(AGENT)),
+    );
+    let dir = workdir("serve-restart", Some(2));
+    let config = dir.join("home/.config/amp-harness");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.toml"), FAUX_CONFIG).unwrap();
+    let state = dir.join("home/.local/state/amp-harness");
+
+    // First run: registers, records the session, and stops without ending it.
+    let first = one_run(&dir, &base, AGENT, &relay, async |_: &[Value]| {
+        relay
+            .wait_event(Duration::from_secs(20), |e| e["op"] == "hello")
+            .await
+            .expect("hello");
+    })
+    .await;
+    let sid = line(&first, "remote", "on")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let file = line(&first, "serve", "ready")["session_file"]
+        .as_str()
+        .expect("a chat session file")
+        .to_owned();
+    assert_eq!(relay.session_mode(&sid).as_deref(), Some("daemon"));
+    assert_eq!(relay.ended_of(&sid), None, "a stop never ends the session");
+    assert!(
+        !relay.requests().iter().any(|r| r == "delete"),
+        "{:?}",
+        relay.requests()
+    );
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(state.join("remote-daemon.json")).unwrap()).unwrap();
+    assert_eq!(record["session_id"], sid, "{record}");
+    assert_eq!(record["chat_session"], file.as_str(), "{record}");
+    assert_eq!(record["project_id"], 2);
+    assert!(record["seq_ceiling"].as_i64().unwrap() >= 999, "{record}");
+    assert!(record.get("connect_token").is_none(), "never a token");
+    let history = std::fs::read(&file).expect("the chat session file");
+    assert!(!history.is_empty());
+    let accepted = relay.events().last().unwrap()["seq"].as_i64().unwrap();
+
+    // Second run: the same session and the same chat file.
+    let second = one_run(&dir, &base, AGENT, &relay, async |_: &[Value]| {
+        relay
+            .wait_event(Duration::from_secs(20), |e| {
+                e["op"] == "chat_event"
+                    && e["body"]["type"] == "notice"
+                    && e["body"]["code"] == "harness_restarted"
+            })
+            .await
+            .expect("harness_restarted");
+    })
+    .await;
+    assert_eq!(line(&second, "remote", "on")["session_id"], sid.as_str());
+    let ready = line(&second, "serve", "ready");
+    assert_eq!(ready["session_file"], file.as_str(), "{ready}");
+    assert_eq!(ready["chat_session_resumed"], true, "{ready}");
+    assert_eq!(
+        relay.requests().iter().filter(|r| *r == "register").count(),
+        1,
+        "resumed, not registered again: {:?}",
+        relay.requests()
+    );
+    // The relay knew accepted_through: the seqs continue without a hole.
+    let next = relay
+        .events()
+        .iter()
+        .filter_map(|e| e["seq"].as_i64())
+        .find(|s| *s > accepted);
+    assert_eq!(next, Some(accepted + 1));
+    // The history is the same file, continued.
+    let after = std::fs::read(&file).unwrap();
+    assert!(after.starts_with(&history), "the chat history continues");
+    assert_eq!(relay.ended_of(&sid), None);
+}

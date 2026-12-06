@@ -31,11 +31,18 @@
 //!     harness knows (environment, provider keys) are redacted.
 //! - **State:** `$XDG_STATE_HOME/amp-harness` (else `~/.local/state/amp-harness`), as for every
 //!   command; a daemon points `XDG_STATE_HOME` (and `XDG_CONFIG_HOME` for the file credential
-//!   store) at its persistent volume (12.6). Identity and session resume across restarts are
-//!   #6280 / #6282.
+//!   store) at its persistent volume (12.6).
+//! - **Restarts keep the session (12.6, #6282):** the remote session is recorded in
+//!   `<state>/remote-daemon.json` (with its seq ceiling) and the commands' per-device `last_seq` in
+//!   `<state>/remote-daemon-seq.json` ([`amp_core::remote::daemon`]). The next start reopens the
+//!   recorded chat session file (`chat_session`; a new one, with a notice, only when it is missing
+//!   or can't be reopened) and resumes the same remote session with a token refresh, so viewers
+//!   find it again with its history. Only when the relay says the session is gone does it register
+//!   a new one (`mode: "daemon"`; the relay then supersedes the old one).
 //! - **Stopping:** SIGTERM, SIGHUP or Ctrl-C winds down as quitting the chat does (workers
-//!   cancelled and reported, bounded), ends remote control (bye + DELETE), shuts the MCP hub down
-//!   and exits 0. A second signal skips the wait.
+//!   cancelled and reported, bounded), then suspends remote control: the events held go out, and
+//!   the session stays live on the relay ("Agent offline") for the next start, with no bye and no
+//!   DELETE. It shuts the MCP hub down and exits 0. A second signal skips the wait.
 //!
 //! Pairing a new device needs an approval this daemon can't give from a keyboard: a pairing
 //! request expires refused (logged as a `chat_event` notice); devices paired before keep working.
@@ -52,7 +59,7 @@ use std::{
 use amp_core::{
     chat_event::ChatEvent,
     manager_feed::FeedEntry,
-    remote::{RemoteLink, RemoteState, redact::Redactor},
+    remote::{RemoteLink, RemoteState, daemon::DaemonStore, redact::Redactor},
 };
 use amp_tui::{Shell, shell::QuitOutcome};
 use clap::Args;
@@ -204,7 +211,10 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
         json!({"version": env!("CARGO_PKG_VERSION"), "pid": std::process::id()}),
     ));
 
-    let build = session::build(session::SessionRequest {
+    // 12.6: the daemon's state (on its volume) and the chat session its remote session records.
+    let store = amp_core::agent::state_dir(&|k| std::env::var(k).ok()).map(DaemonStore::new);
+    let (mut resume, mut chat_notice) = recorded_chat(store.as_ref(), args.no_session);
+    let request = |resume: Option<PathBuf>| session::SessionRequest {
         conn: &args.conn,
         role: args.role.as_deref(),
         cwd: args.cwd.as_deref(),
@@ -218,11 +228,33 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
         dispatch: session::CHAT_DISPATCH,
         // No person at a keyboard: every self-management write is denied, as in `run -p`.
         confirmer: None,
-    });
-    let session = tokio::select! {
-        s = build => s?,
-        signal = signals.recv() => {
-            return Err(CliError::new(format!("stopped while starting ({signal})")));
+        // The same chat after a restart, so history continues (12.6).
+        resume,
+    };
+    let (session, session_resumed) = loop {
+        let built = tokio::select! {
+            s = session::build(request(resume.clone())) => s,
+            signal = signals.recv() => {
+                return Err(CliError::new(format!("stopped while starting ({signal})")));
+            }
+        };
+        match (built, resume.take()) {
+            (Ok(s), r) => break (s, r.is_some()),
+            // The recorded chat can't be reopened (another cwd, a live writer, damaged): a new
+            // chat session, said in a notice.
+            (Err(e), Some(path)) => {
+                let text = format!(
+                    "The daemon's chat session {} could not be reopened ({e}); a new chat \
+                     session was started.",
+                    path.display()
+                );
+                log(&lifecycle(
+                    "chat_session_not_resumed",
+                    json!({"reason": e.to_string()}),
+                ));
+                chat_notice = Some(text);
+            }
+            (Err(e), None) => return Err(e),
         }
     };
     let settings = args.conn.settings()?;
@@ -261,6 +293,9 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
     shell.set_opener(Arc::new(|_url: &str| {
         Err("amp-harness serve does not open a browser".to_owned())
     }));
+    if let Some(text) = &chat_notice {
+        shell.notifier().notice(text);
+    }
     shell.set_supervisor(session.supervisor.clone());
     if let Some(reporter) = &session.reporter {
         let notes = shell.notifier();
@@ -351,6 +386,11 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
             // AMP is the only way a new device is approved here: no keyboard question, and no
             // decision is ever signed (protocol 7.8.4, #6276).
             link.set_mode(amp_core::remote::envelope::HarnessMode::Daemon);
+            // 12.6: the same remote session after a restart (unless `--no-session`: no chat
+            // file to reopen, so nothing to resume either).
+            if let Some(store) = store.clone().filter(|_| !args.no_session) {
+                link.set_daemon_store(store);
+            }
             link.retry_pending_ends();
             shell.set_remote(Ok(link.clone()), warning.clone());
             (
@@ -373,6 +413,7 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
             "project_id": project_id,
             "state_dir": session.rt.state_dir,
             "session_file": session.agent.session_file,
+            "chat_session_resumed": session_resumed,
             "amp": if session.offline.is_none() { "connected" } else { "offline" },
             "remote": match &remote {
                 Ok(_) => json!({"available": true}),
@@ -409,8 +450,9 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
         QuitOutcome::Skipped | QuitOutcome::TimedOut => shell.live_tickets(),
         QuitOutcome::Idle | QuitOutcome::Settled => Vec::new(),
     };
+    // 12.6: a stop is a restart to come: the session stays live, no bye, no DELETE.
     if let Some(link) = &link {
-        link.disable().await;
+        link.suspend().await;
     }
     if let Some(task) = remote_log {
         task.abort();
@@ -425,6 +467,33 @@ pub async fn run(args: ServeArgs) -> Result<(), CliError> {
         json!({"signal": signal, "unreported_tickets": unreported}),
     ));
     Ok(())
+}
+
+/// The chat session file the recorded remote session names (12.6), to reopen, and the notice
+/// to give when it names one that is gone.
+fn recorded_chat(
+    store: Option<&DaemonStore>,
+    no_session: bool,
+) -> (Option<PathBuf>, Option<String>) {
+    if no_session {
+        return (None, None);
+    }
+    let Some(path) = store
+        .and_then(DaemonStore::load)
+        .and_then(|r| r.chat_session)
+        .map(PathBuf::from)
+    else {
+        return (None, None);
+    };
+    if path.is_file() {
+        (Some(path), None)
+    } else {
+        let text = format!(
+            "The daemon's chat session {} is missing; a new chat session was started.",
+            path.display()
+        );
+        (None, Some(text))
+    }
 }
 
 /// The headless loop: what [`amp_tui::terminal::run`]'s event loop does, minus the terminal.

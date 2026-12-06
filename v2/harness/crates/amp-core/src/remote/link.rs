@@ -25,6 +25,13 @@
 //! and reports `pinned`/`failed`. An interactive chat asks at the keyboard too
 //! ([`PairingPrompt`] with `via: Amp`); only a typed answer is signed as a decision, and a daemon
 //! ([`RemoteLink::set_mode`]) never asks or signs.
+//!
+//! A daemon with a [`DaemonStore`] ([`RemoteLink::set_daemon_store`], protocol 12.6, #6282) keeps
+//! its session across restarts: `enable` resumes the recorded session (a token refresh, its seqs
+//! continuing after the relay's `accepted_through`, or past the stored seq ceiling when the relay
+//! doesn't know it) instead of registering, and says `harness_restarted` after its `hello`; the
+//! outbox reserves seqs under a durable ceiling; each accepted command's `last_seq` is on disk
+//! before it is acted on; and [`RemoteLink::suspend`] stops without ending the session.
 
 use std::{
     collections::VecDeque,
@@ -41,6 +48,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::crypto::{KeyPair, KeyStore};
+use super::daemon::{self, DaemonRecord, DaemonSession, DaemonStore};
 use super::device_approval::{self as approval, ApiOutcome, Decided, DeviceRequestRow};
 use super::envelope::{
     self, Code, Command, CommandContext, Decision, EventSigner, HarnessMode, PairVia, Refusal,
@@ -591,6 +599,10 @@ enum Control {
         reply: oneshot::Sender<Result<(String, i64), String>>,
     },
     DevicesChanged,
+    /// A daemon stops for a restart (12.6): the events go out, the session stays live.
+    Suspend {
+        done: oneshot::Sender<()>,
+    },
     /// Tests only: stop as a killed process would (no `bye`, no `DELETE`, the record left).
     #[cfg(feature = "mock-relay")]
     Abandon {
@@ -621,6 +633,8 @@ struct Shared {
     device_approval: Mutex<approval::DeviceApproval>,
     /// Device requests from AMP this harness handled, and when (7.8.5 step 7: 24 h).
     amp_handled: Mutex<std::collections::HashMap<String, i64>>,
+    /// A daemon's state directory (12.6): its session is resumed across restarts.
+    daemon_store: Mutex<Option<DaemonStore>>,
 }
 
 /// The remote link of one chat. Cheap to clone.
@@ -652,6 +666,7 @@ impl RemoteLink {
                 label: Mutex::new(approval::label_from_env()),
                 device_approval: Mutex::new(approval::DeviceApproval::Amp),
                 amp_handled: Mutex::new(Default::default()),
+                daemon_store: Mutex::new(None),
                 deps,
                 state,
                 local_tx,
@@ -693,6 +708,38 @@ impl RemoteLink {
 
     pub fn device_approval(&self) -> approval::DeviceApproval {
         *lock(&self.shared.device_approval)
+    }
+
+    /// A daemon keeps its remote session in `store` across restarts (12.6, #6282); used only in
+    /// [`HarnessMode::Daemon`]. The AMP device requests handled in the last 24 h are read back
+    /// from it now, so a restart doesn't handle one again.
+    pub fn set_daemon_store(&self, store: DaemonStore) {
+        let handled = store.load_handled(now_ms(), approval::HANDLED_FOR_MS);
+        lock(&self.shared.amp_handled).extend(handled);
+        *lock(&self.shared.daemon_store) = Some(store);
+    }
+
+    /// The daemon store, when this link is a daemon's and has one.
+    fn daemon_store(&self) -> Option<DaemonStore> {
+        (self.mode() == HarnessMode::Daemon)
+            .then(|| lock(&self.shared.daemon_store).clone())
+            .flatten()
+    }
+
+    /// Stops for a restart (12.6): the events held go out (bounded), and the session stays live
+    /// on the relay ("Agent offline") for the next process to resume. Without a daemon store
+    /// this is [`Self::disable`].
+    pub async fn suspend(&self) {
+        if self.daemon_store().is_none() {
+            return self.disable().await;
+        }
+        let tx = lock(&self.shared.control).clone();
+        if let Some(tx) = tx {
+            let (done, rx) = oneshot::channel();
+            if tx.send(Control::Suspend { done }).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+            }
+        }
     }
 
     /// The badge's state; changes are sent as they happen.
@@ -866,38 +913,63 @@ impl RemoteLink {
         let oauth = deps.tokens.oauth_token().await.map_err(RemoteError::new)?;
         super::policy::check_token(&oauth).map_err(RemoteError::new)?;
         let user_id = deps.tokens.user_id().await.map_err(RemoteError::new)?;
-        let reg = match client
-            .register(
-                &oauth,
-                key.id(),
-                &key.public_b64u(),
-                &deps.setup.host,
-                &deps.setup.os,
-                &deps.setup.version,
-                deps.setup.project_id,
-            )
-            .await
-        {
-            Ok(reg) => reg,
-            // 13.1 (#6278): an older relay and a refused agent token both answer 401; amp-api's
-            // answer to the same token on the identity publish tells them apart.
-            Err(e) if e.status == 401 && amp_mcp::is_agent_token(&oauth) => {
-                let body = approval::identity_body(
-                    &key,
-                    &deps.setup.host,
-                    &deps.setup.os,
-                    &self.label(),
-                    self.mode(),
-                    now_ms(),
-                );
-                let published = approval::publish(&client, &oauth, key.id(), body).await;
-                let text =
-                    approval::agent_token_refused_text(&deps.setup.api_base, &oauth, &published);
-                tracing::warn!("remote: {text}");
-                return Err(RemoteError::new(text));
-            }
-            Err(e) => return Err(RemoteError::new(e.register_message())),
+        // 12.6: a daemon resumes the session it recorded instead of registering a new one.
+        let store = self.daemon_store();
+        let resumed = match &store {
+            Some(store) => self.resume(store, &client, &oauth, &key).await?,
+            None => None,
         };
+        let (reg, start) = match resumed {
+            Some(r) => r,
+            None => {
+                let reg = match client
+                    .register(
+                        &oauth,
+                        key.id(),
+                        &key.public_b64u(),
+                        &deps.setup.host,
+                        &deps.setup.os,
+                        &deps.setup.version,
+                        deps.setup.project_id,
+                        self.mode(),
+                        &self.label(),
+                    )
+                    .await
+                {
+                    Ok(reg) => reg,
+                    Err(e) => return Err(self.refused(&client, &oauth, &key, e).await),
+                };
+                // A daemon records its new session at once (seq_ceiling 0: its first event
+                // reserves the first block), and its old command state goes.
+                let daemon = store.map(|store| {
+                    store.drop_session();
+                    let record = DaemonRecord {
+                        origin: deps.setup.api_base.clone(),
+                        project_id: deps.setup.project_id.unwrap_or_default(),
+                        session_id: reg.session_id.clone(),
+                        harness_id: key.id().to_owned(),
+                        chat_session: None,
+                        accepted_through: 0,
+                        seq_ceiling: Some(0),
+                        started_at_ms: Some(reg.started_at_ms),
+                    };
+                    Arc::new(DaemonSession::new(store, record))
+                });
+                (
+                    reg,
+                    ActorStart {
+                        daemon,
+                        ..ActorStart::default()
+                    },
+                )
+            }
+        };
+        if let Some(d) = &start.daemon {
+            d.set_chat_session(deps.host.session_file().as_deref());
+            if let Err(e) = d.save() {
+                tracing::warn!(error = %e, "remote: the daemon session record was not written");
+            }
+        }
         if reg.protocol_version != 1 {
             let _ = client
                 .end(&reg.session_id, &reg.connect_token, "harness_ended")
@@ -964,6 +1036,7 @@ impl RemoteLink {
                     session_id: reg.session_id.clone(),
                     harness_id: key.id().to_owned(),
                     started_at_ms: reg.started_at_ms,
+                    mode: Some(self.mode()),
                 },
             )
             .map_err(|e| tracing::warn!(error = %e, "remote: no live session record"))
@@ -978,10 +1051,114 @@ impl RemoteLink {
             (window, link),
             user_id,
             ctl_rx,
+            start,
         );
         actor.live = record;
         tokio::spawn(actor.run());
         Ok(enabled)
+    }
+
+    /// 13.1 (#6278): an older relay and a refused agent token both answer 401; amp-api's answer
+    /// to the same token on the identity publish tells them apart.
+    async fn refused(
+        &self,
+        client: &RelayClient,
+        oauth: &str,
+        key: &KeyPair,
+        e: RelayError,
+    ) -> RemoteError {
+        let deps = &self.shared.deps;
+        if e.status == 401 && amp_mcp::is_agent_token(oauth) {
+            let body = approval::identity_body(
+                key,
+                &deps.setup.host,
+                &deps.setup.os,
+                &self.label(),
+                self.mode(),
+                now_ms(),
+            );
+            let published = approval::publish(client, oauth, key.id(), body).await;
+            let text = approval::agent_token_refused_text(&deps.setup.api_base, oauth, &published);
+            tracing::warn!("remote: {text}");
+            return RemoteError::new(text);
+        }
+        RemoteError::new(e.register_message())
+    }
+
+    /// 12.6: the daemon's recorded session, resumed with a token refresh (8.2). `Ok(None)`: there
+    /// is none to resume (no record, another AMP/project/key, a record from before #6304, or the
+    /// relay says the session is gone): the record is dropped and the caller registers. An error
+    /// the relay may get over (unreachable, a refused proof) is returned, and the record kept.
+    async fn resume(
+        &self,
+        store: &DaemonStore,
+        client: &RelayClient,
+        oauth: &str,
+        key: &KeyPair,
+    ) -> Result<Option<(super::relay::Registered, ActorStart)>, RemoteError> {
+        let deps = &self.shared.deps;
+        let Some(record) = store.load() else {
+            return Ok(None);
+        };
+        let forget = |why: &str| {
+            tracing::info!(session_id = %record.session_id, "remote: daemon session not resumed: {why}");
+            store.drop_session();
+            if let Some(dir) = self.live_dir() {
+                live::forget(&dir, &record.session_id);
+            }
+        };
+        if !record.resumable(&deps.setup.api_base, deps.setup.project_id, key.id()) {
+            forget("another AMP, project or harness key, or a record from before #6304");
+            return Ok(None);
+        }
+        let refreshed = match client.refresh(&record.session_id, oauth, key).await {
+            Ok(r) => r,
+            Err(e)
+                if e.ended_reason().is_some()
+                    || session_gone(&e)
+                    || (e.status == 403 && e.code.as_deref() == Some("remote_disabled")) =>
+            {
+                forget(&format!("the relay answered {e}"));
+                return Ok(None);
+            }
+            Err(e) => return Err(self.refused(client, oauth, key, e).await),
+        };
+        let ceiling = record.seq_ceiling.unwrap_or_default();
+        let next_seq = daemon::next_seq_after(refreshed.accepted_through, ceiling);
+        tracing::info!(
+            session_id = %record.session_id,
+            accepted_through = ?refreshed.accepted_through,
+            seq_ceiling = ceiling,
+            next_seq,
+            "remote: resuming the daemon's session"
+        );
+        let mut replay = ReplayState::default();
+        for (device, seq) in store.load_last_seq(&record.session_id) {
+            replay.set_last_seq(&device, seq);
+        }
+        let reg = super::relay::Registered {
+            session_id: record.session_id.clone(),
+            protocol_version: 1,
+            connect_token: refreshed.connect_token,
+            connect_token_expires_at_ms: refreshed.connect_token_expires_at_ms,
+            started_at_ms: record.started_at_ms.unwrap_or_else(now_ms),
+            // The relay keeps enforcing any org limit; a daemon's session has none by default.
+            expires_at_ms: None,
+            idle_timeout_s: None,
+            device_pin_max_days: 30,
+            heartbeat_interval_s: 20,
+            session_url: None,
+        };
+        let session = DaemonSession::new(store.clone(), record);
+        Ok(Some((
+            reg,
+            ActorStart {
+                daemon: Some(Arc::new(session)),
+                next_seq,
+                replay,
+                restarted: true,
+            },
+        )))
     }
 
     /// The harness key, loaded once (from the store, creating it if there is none).
@@ -1313,6 +1490,29 @@ enum PosterMsg {
     Flush(oneshot::Sender<()>),
 }
 
+/// How the actor starts: a new session, or a daemon's resumed one (12.6).
+struct ActorStart {
+    /// A daemon's session record (seq ceiling, `last_seq`); `None` for a chat.
+    daemon: Option<Arc<DaemonSession>>,
+    /// The first event's seq.
+    next_seq: i64,
+    /// The commands' per-device `last_seq` (reloaded after a restart).
+    replay: ReplayState,
+    /// Resumed after a restart: say `harness_restarted` after the first `hello`.
+    restarted: bool,
+}
+
+impl Default for ActorStart {
+    fn default() -> Self {
+        Self {
+            daemon: None,
+            next_seq: 1,
+            replay: ReplayState::default(),
+            restarted: false,
+        }
+    }
+}
+
 struct Actor {
     link: RemoteLink,
     key: KeyPair,
@@ -1390,6 +1590,10 @@ struct Actor {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Device approval through AMP (7.8).
     amp: AmpApproval,
+    /// A daemon's session record (12.6): seq ceiling, `accepted_through`, `last_seq`.
+    daemon: Option<Arc<DaemonSession>>,
+    /// The session was resumed after a restart and `harness_restarted` wasn't sent yet.
+    restarted: bool,
 }
 
 impl Actor {
@@ -1403,16 +1607,23 @@ impl Actor {
         (window, window_link): (PairingWindow, String),
         user_id: i64,
         control: mpsc::UnboundedReceiver<Control>,
+        start: ActorStart,
     ) -> Self {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (poster, poster_rx) = mpsc::unbounded_channel();
         let now = now_ms();
+        let mut outbox = Outbox::new(
+            EventSigner::with_next_seq(key.clone(), reg.session_id.clone(), start.next_seq),
+            link.shared.deps.tuning.outbox,
+            Arc::clone(&link.shared.outbox_stats),
+        );
+        if let Some(d) = &start.daemon {
+            // #6304: nothing above the durable ceiling is signed.
+            let d = Arc::clone(d);
+            outbox.set_ceiling(d.seq_ceiling(), Box::new(move |c| d.reserve(c)));
+        }
         Self {
-            outbox: Arc::new(Mutex::new(Outbox::new(
-                EventSigner::new(key.clone(), reg.session_id.clone()),
-                link.shared.deps.tuning.outbox,
-                Arc::clone(&link.shared.outbox_stats),
-            ))),
+            outbox: Arc::new(Mutex::new(outbox)),
             outbox_wake: Arc::new(tokio::sync::Notify::new()),
             key,
             client,
@@ -1423,7 +1634,7 @@ impl Actor {
             refresh_after_ms: 0,
             told_login: false,
             told_refresh: None,
-            replay: ReplayState::default(),
+            replay: start.replay,
             window: Some(window),
             window_link: Some(window_link),
             pending_pair: None,
@@ -1465,6 +1676,8 @@ impl Actor {
             control,
             tasks: Vec::new(),
             amp: AmpApproval::default(),
+            daemon: start.daemon,
+            restarted: start.restarted,
             link,
         }
     }
@@ -1676,6 +1889,7 @@ impl Actor {
                 inbound: self.inbound_tx.clone(),
                 outbox: Arc::clone(&self.outbox),
                 wake: Arc::clone(&self.outbox_wake),
+                daemon: self.daemon.clone(),
             };
             self.tasks.push(tokio::spawn(poster.run(rx)));
         }
@@ -1779,6 +1993,11 @@ impl Actor {
                     Some(Control::DevicesChanged) => {
                         self.maybe_status(true);
                         self.publish_state();
+                    }
+                    Some(Control::Suspend { done }) => {
+                        self.suspend().await;
+                        let _ = done.send(());
+                        return;
                     }
                     #[cfg(feature = "mock-relay")]
                     Some(Control::Abandon { done }) => {
@@ -2077,6 +2296,17 @@ impl Actor {
                 self.online = true;
                 self.backoff = self.tuning().backoff_base;
                 self.send_hello();
+                if std::mem::take(&mut self.restarted) {
+                    // 12.6: after hello, status and commands; the page clears its open run and
+                    // asks for a fresh latest page (as after events_dropped).
+                    let body = serde_json::to_value(ChatEvent::notice(
+                        NoticeLevel::Info,
+                        Some("harness_restarted"),
+                        "The agent restarted.",
+                    ))
+                    .unwrap_or(Value::Null);
+                    self.send("chat_event", None, body);
+                }
                 self.publish_state();
                 // 7.8.4: the device requests are read after every connection of the stream.
                 self.want_device_requests();
@@ -2222,7 +2452,35 @@ impl Actor {
             pins: &pins,
         };
         let ops = self.ops();
-        let cmd = match envelope::check_command_with_ops(text, &ctx, &mut self.replay, ops) {
+        let checked = envelope::check_command_with_ops(text, &ctx, &mut self.replay, ops);
+        // 12.6 (#6303): a daemon's `last_seq` is on disk before the command is acted on (or
+        // refused after step 11); if it can't be written, the command is refused instead.
+        let committed = match &checked {
+            Ok(_) => true,
+            Err(r) => matches!(r.code, Code::UnknownOp | Code::InvalidBody),
+        };
+        if committed
+            && let Some(d) = &self.daemon
+            && let Err(e) = d.save_last_seq(self.replay.last_seqs())
+        {
+            tracing::warn!(error = %e, "remote: the command state was not written; refused");
+            let refusal = match &checked {
+                Ok(c) => Refusal {
+                    code: Code::InternalError,
+                    device_id: Some(c.device_id.clone()),
+                    seq: Some(c.seq),
+                    op: Some(c.command.op().into()),
+                    last_seq: None,
+                },
+                Err(r) => Refusal {
+                    code: Code::InternalError,
+                    ..r.clone()
+                },
+            };
+            self.refuse(&refusal);
+            return None;
+        }
+        let cmd = match checked {
             Ok(c) => c,
             Err(r) => {
                 self.refuse(&r);
@@ -3170,7 +3428,16 @@ impl Actor {
     }
 
     fn amp_handled(&mut self, request_id: &str) {
-        lock(&self.link.shared.amp_handled).insert(request_id.to_owned(), now_ms());
+        {
+            let mut handled = lock(&self.link.shared.amp_handled);
+            handled.insert(request_id.to_owned(), now_ms());
+            // A daemon remembers them across a restart (#6276 follow-up).
+            if let Some(d) = &self.daemon
+                && let Err(e) = d.store().save_handled(&handled)
+            {
+                tracing::warn!(error = %e, "remote: the handled device requests were not written");
+            }
+        }
         self.amp.prompts.remove(request_id);
         self.amp.prompted.remove(request_id);
     }
@@ -3427,6 +3694,34 @@ impl Actor {
     }
 
     /// Ends the session: `bye` and `DELETE` when the relay should hear it, then everything stops.
+    /// A daemon stops for a restart (12.6): no `bye`, no `DELETE`. What the outbox holds goes
+    /// out (bounded by `bye_wait`), the record is written with the relay's `accepted_through`,
+    /// and the live record stays for the next process (its lock goes with this one).
+    async fn suspend(&mut self) {
+        self.flush_guard();
+        let (done, rx) = oneshot::channel();
+        if self.poster.send(PosterMsg::Flush(done)).is_ok() {
+            let _ = tokio::time::timeout(self.tuning().bye_wait, rx).await;
+        }
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        drop(self.live.take());
+        if let Some(d) = &self.daemon
+            && let Err(e) = d.save()
+        {
+            tracing::warn!(error = %e, "remote: the daemon session record was not written");
+        }
+        if let Some(u) = self.uploads.as_mut() {
+            u.end();
+        }
+        self.log_action("suspend", None, "restart");
+        *lock(&self.link.shared.control) = None;
+        self.link.shared.state.send_replace(RemoteState::Off {
+            reason: Some("suspended".to_owned()),
+        });
+    }
+
     async fn finish(&mut self, reason: &str, tell_relay: bool) {
         self.flush_guard();
         let mut late_end = false;
@@ -3482,6 +3777,10 @@ impl Actor {
         // Ended here (or its end is a pending end now): nothing is left behind (#2424).
         if let Some(record) = self.live.take() {
             record.release();
+        }
+        // A daemon's session is over: the next start registers a new one (12.6).
+        if let Some(d) = &self.daemon {
+            d.store().drop_session();
         }
         if !self.queue.is_empty() {
             self.clear_queue();
@@ -3658,6 +3957,8 @@ struct Poster {
     inbound: mpsc::UnboundedSender<Inbound>,
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<tokio::sync::Notify>,
+    /// A daemon's record: `accepted_through` follows the relay's answers (12.6).
+    daemon: Option<Arc<DaemonSession>>,
 }
 
 const BATCH_EVENTS: usize = 64;
@@ -3705,6 +4006,9 @@ impl Poster {
                     Ok(a) => {
                         if lock(&self.outbox).accepted(a.accepted_through) {
                             let _ = self.inbound.send(Inbound::Resync);
+                        }
+                        if let Some(d) = &self.daemon {
+                            d.accepted(a.accepted_through);
                         }
                         retry = Duration::from_millis(250);
                     }
