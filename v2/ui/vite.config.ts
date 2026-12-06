@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { VitePWA } from 'vite-plugin-pwa'
+import { VitePWA, type VitePWAOptions } from 'vite-plugin-pwa'
 import { cspFor } from './src/remote/csp'
 import { isShellNavigation } from './src/pwaRoutes'
 
@@ -67,6 +67,31 @@ function publicHomePages(): Plugin {
 }
 
 /**
+ * The offline shell (AMP #6328): a copy of the built index.html at /offline-shell.html, the
+ * service worker's offline fallback. The worker precaches this copy and never index.html.
+ *
+ * Workbox's precache route runs before every runtime route and, by default, answers a URL
+ * ending in "/" with its precached `index.html` (directoryIndex) and "/x" with "/x.html"
+ * (cleanURLs), cache-first. With index.html precached, a navigation to "/", the manifest's
+ * start_url, never reached nginx or oauth2-proxy. Nobody navigates to /offline-shell.html,
+ * so precaching it under that name keeps every navigation on the NetworkOnly route below.
+ */
+export const OFFLINE_SHELL = 'offline-shell.html'
+
+export function offlineShell(): Plugin {
+  return {
+    name: 'amp-offline-shell',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle(_, bundle) {
+      const html = bundle['index.html']
+      if (!html || html.type !== 'asset') this.error('amp-offline-shell: no index.html in the bundle')
+      this.emitFile({ type: 'asset', fileName: OFFLINE_SHELL, source: html.source })
+    },
+  }
+}
+
+/**
  * The service worker (AMP #6252): precache the built app shell, serve it for app navigations
  * only when the network fails, and leave everything else to the browser. src/pwa.ts registers
  * it and shows the update prompt; src/pwaRoutes.ts says which navigations it may answer.
@@ -81,8 +106,29 @@ function publicHomePages(): Plugin {
  *    fallback reaches the network every time and uses the cache only offline.
  *  - No runtime caching beyond that route, so /api (JSON, SSE, uploads), /oauth2, /mcp and
  *    /sessions/ are never cached or answered by the worker.
- *  - The precache leaves out public/home/** (static pages, not the app).
+ *  - The precache leaves out public/home/** (static pages, not the app) and index.html. The
+ *    shell is precached only as /offline-shell.html (see offlineShell above), so the precache
+ *    route matches no navigation, "/" included (AMP #6328).
  */
+export const pwaWorkbox = {
+  globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2,webmanifest}'],
+  globIgnores: ['home/**', 'index.html', 'sw.js', 'workbox-*.js'],
+  // The main bundle is above Workbox's 2 MiB default; a precache without it is useless offline.
+  maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
+  navigateFallback: null,
+  navigationPreload: true,
+  cleanupOutdatedCaches: true,
+  clientsClaim: true,
+  skipWaiting: false,
+  runtimeCaching: [
+    {
+      urlPattern: isShellNavigation,
+      handler: 'NetworkOnly',
+      options: { precacheFallback: { fallbackURL: `/${OFFLINE_SHELL}` } },
+    },
+  ],
+} satisfies VitePWAOptions['workbox']
+
 const pwa = VitePWA({
   strategies: 'generateSW',
   registerType: 'prompt',
@@ -90,28 +136,11 @@ const pwa = VitePWA({
   manifest: false,
   includeManifestIcons: false,
   devOptions: { enabled: false },
-  workbox: {
-    globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2,webmanifest}'],
-    globIgnores: ['home/**', 'sw.js', 'workbox-*.js'],
-    // The main bundle is above Workbox's 2 MiB default; a precache without it is useless offline.
-    maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
-    navigateFallback: null,
-    navigationPreload: true,
-    cleanupOutdatedCaches: true,
-    clientsClaim: true,
-    skipWaiting: false,
-    runtimeCaching: [
-      {
-        urlPattern: isShellNavigation,
-        handler: 'NetworkOnly',
-        options: { precacheFallback: { fallbackURL: '/index.html' } },
-      },
-    ],
-  },
+  workbox: pwaWorkbox,
 })
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), pageCsp(), publicHomePages(), pwa],
+  plugins: [react(), tailwindcss(), pageCsp(), publicHomePages(), offlineShell(), pwa],
   server: {
     port: 5173,
     proxy: {

@@ -6,8 +6,10 @@
  * self-contained: no imports, and no references to anything outside its own body.
  *
  * A match goes to the network first (NetworkOnly). Only when the network fails does the
- * worker serve the precached index.html. So online, every navigation still reaches nginx and
- * oauth2-proxy, and sign-in redirects pass through unchanged.
+ * worker serve the precached shell (/offline-shell.html, a copy of index.html). So online,
+ * every navigation still reaches nginx and oauth2-proxy, and sign-in redirects pass through
+ * unchanged. index.html itself is not precached: Workbox's precache route runs first and
+ * would answer "/" with it cache-first (directoryIndex, AMP #6328).
  *
  * Never matched, so the browser handles them as if there were no worker:
  *  - /api/*: JSON, the SSE event streams, receipt and artifact uploads.
