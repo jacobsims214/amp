@@ -766,14 +766,18 @@ fn history_ids(event: ChatEvent, index: u64) -> ChatEvent {
         ChatEvent::UserMessage { text, .. } => {
             let prompt_id = format!("hp_{index}");
             match strip_remote_tag(&text) {
-                Some((name, rest)) => ChatEvent::UserMessage {
-                    prompt_id,
-                    text: rest.to_owned(),
-                    origin: Origin::Remote,
-                    device_id: None,
-                    device_name: Some(name.to_owned()),
-                    attachments: None,
-                },
+                Some((name, rest)) => {
+                    // A remote prompt's files are `attachments`, as live, not path lines.
+                    let (rest, list) = crate::remote::history::split_attached(rest);
+                    ChatEvent::UserMessage {
+                        prompt_id,
+                        text: rest.to_owned(),
+                        origin: Origin::Remote,
+                        device_id: None,
+                        device_name: Some(name.to_owned()),
+                        attachments: (!list.is_empty()).then_some(list),
+                    }
+                }
                 None => ChatEvent::user_message(prompt_id, &text, &PromptOrigin::Local),
             }
         }

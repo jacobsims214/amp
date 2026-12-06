@@ -21,8 +21,9 @@
 
 use serde_json::Value;
 
-use super::envelope::MAX_HISTORY_PAGE_BYTES;
+use super::envelope::{AttachmentInfo, MAX_HISTORY_PAGE_BYTES};
 use super::redact;
+use super::uploads::safe_name;
 use crate::chat_event::{
     ChatEvent, DELTA_MAX, HistoryEntry, NoticeLevel, QueueItem, WorkerChip, cut,
 };
@@ -38,6 +39,71 @@ pub const PAGE_BODY_BUDGET: usize = MAX_HISTORY_PAGE_BYTES - 16 * 1024;
 pub const TRUNCATED_CODE: &str = "history_truncated";
 pub const TRUNCATED_TEXT: &str =
     "This message is too long to show here; the full text is on the laptop.";
+
+/// The image types the link sniffs ([`super::uploads::sniff_image`]); a model line names one of
+/// these exactly when the upload was sniffed as an image.
+const IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// One `[attached: <name> (<mime>, <size> bytes) at <path>]` line
+/// ([`super::uploads::PromptAttachment::model_line`]) as the `attachments` item it was made from.
+/// The `upload_id` comes back from the file name `<upload_id>-<safe name>`; the name is the
+/// line's (brackets and control characters already `_`).
+fn attached_line(line: &str) -> Option<AttachmentInfo> {
+    let inner = line.strip_prefix("[attached: ")?.strip_suffix(']')?;
+    let (head, path) = inner.rsplit_once(" bytes) at ")?;
+    let (head, size) = head.rsplit_once(", ")?;
+    let size: u64 = size.parse().ok()?;
+    let (name, mime) = head.rsplit_once(" (")?;
+    if name.is_empty() || mime.is_empty() || !path.starts_with('/') {
+        return None;
+    }
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let upload_id = file
+        .strip_suffix(&safe_name(name))
+        .and_then(|id| id.strip_suffix('-'))
+        .or_else(|| file.split_once('-').map(|(id, _)| id))
+        .filter(|id| super::uploads::is_plain_id(id))?;
+    Some(AttachmentInfo {
+        upload_id: upload_id.to_owned(),
+        name: name.to_owned(),
+        mime: mime.to_owned(),
+        size,
+        image: IMAGE_MIMES.contains(&mime),
+    })
+}
+
+/// A saved remote prompt's text split back into what the live `user_message` carried (5.9.5):
+/// the text without the trailing `[attached: …]` lines
+/// ([`super::uploads::prompt_with_attachments`]), and those lines as `attachments`. Text with
+/// no such lines comes back whole with an empty list.
+pub fn split_attached(text: &str) -> (&str, Vec<AttachmentInfo>) {
+    let mut rest = text;
+    let mut found = Vec::new();
+    loop {
+        let (before, last) = match rest.rsplit_once('\n') {
+            Some((b, l)) => (Some(b), l),
+            None => (None, rest),
+        };
+        let Some(info) = attached_line(last) else {
+            break;
+        };
+        found.push(info);
+        match before {
+            Some(b) => rest = b,
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    if found.is_empty() {
+        return (text, found);
+    }
+    found.reverse();
+    // `text` + a blank line + the lines; the lines alone when the text was empty.
+    let rest = rest.strip_suffix('\n').unwrap_or(rest);
+    (rest, found)
+}
 
 /// A tool event the feed cut short loses its trailing partial word, so a secret cut in half
 /// can't slip past redaction (as the link does with live events).
@@ -808,5 +874,102 @@ mod tests {
         assert_eq!(page.events[0]["origin"], "remote");
         assert_eq!(page.events[0]["device_name"], "Phone");
         assert_eq!(page.events[0]["text"], "hi");
+    }
+    fn attachment(id: &str, name: &str, mime: &str, size: u64, image: bool) -> AttachmentInfo {
+        AttachmentInfo {
+            upload_id: id.into(),
+            name: name.into(),
+            mime: mime.into(),
+            size,
+            image,
+        }
+    }
+
+    /// The model text a remote prompt with files is saved as, built by the real
+    /// `prompt_with_attachments` (file name `<upload_id>-<safe name>` as the store writes it).
+    fn saved_prompt(device: &str, text: &str, list: &[AttachmentInfo]) -> String {
+        use crate::remote::uploads::{PromptAttachment, prompt_with_attachments};
+        let atts: Vec<PromptAttachment> = list
+            .iter()
+            .map(|info| PromptAttachment {
+                path: std::path::PathBuf::from(format!(
+                    "/state/uploads/chat-1/{}-{}",
+                    info.upload_id,
+                    safe_name(&info.name)
+                )),
+                image_mime: IMAGE_MIMES
+                    .into_iter()
+                    .find(|m| info.image && *m == info.mime),
+                info: info.clone(),
+            })
+            .collect();
+        format!(
+            "[remote: {device}] {}",
+            prompt_with_attachments(text, &atts)
+        )
+    }
+
+    fn user_line(ts: i64, content: &str) -> String {
+        serde_json::json!({
+            "kind": "entry", "type": "message", "timestamp": ts,
+            "message": {"kind": "user", "role": "user", "content": content, "timestamp": ts},
+        })
+        .to_string()
+    }
+
+    /// A replayed remote prompt with files reads as the live one did: `attachments` listed,
+    /// no `[attached: …]` path lines in the text, on the latest page and on older pages (#6323).
+    #[test]
+    fn replayed_attachments_are_listed_not_path_lines() {
+        let two = [
+            attachment("u-1_a", "shot 1 [x].png", "image/png", 2048, true),
+            attachment("u2", "notes-v2.txt", "text/plain", 17, false),
+        ];
+        let one = [attachment("u3", "a.pdf", "application/pdf", 9, false)];
+        let text = [
+            user_line(900, &saved_prompt("Phone", "look at these", &two)),
+            user_line(1000, &saved_prompt("Phone", "", &one)),
+            user_line(1100, "[remote: Phone] no files\n[attached: not a line]"),
+        ]
+        .join("\n");
+        let entries = session_history_entries(&text);
+        // The name the model saw has its brackets as `_`; that is the name replay can know.
+        let mut want_two = two.to_vec();
+        want_two[0].name = "shot 1 _x_.png".into();
+        let latest = latest_page(&entries, &LiveState::default(), 200, PAGE_BODY_BUDGET);
+        let older = older_page(&entries, 3, 200, PAGE_BODY_BUDGET);
+        for page in [&latest, &older] {
+            let ev = &page.events;
+            assert_eq!(ev.len(), 3);
+            assert_eq!(ev[0]["text"], "look at these");
+            assert_eq!(
+                ev[0]["attachments"],
+                serde_json::to_value(&want_two).unwrap()
+            );
+            assert_eq!(ev[1]["text"], "");
+            assert_eq!(ev[1]["attachments"], serde_json::to_value(&one).unwrap());
+            assert_eq!(ev[2]["text"], "no files\n[attached: not a line]");
+            assert!(ev[2]["attachments"].is_null());
+            for e in ev {
+                assert_eq!(e["origin"], "remote");
+                assert!(!e["text"].as_str().unwrap().contains(" at /state/"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_attached_keeps_text_without_lines() {
+        for t in [
+            "",
+            "hi",
+            "a\n\nb",
+            "[attached: x (a/b, 1 bytes) at relative]",
+        ] {
+            assert_eq!(split_attached(t), (t, vec![]), "{t:?}");
+        }
+        // An id that doesn't match the safe name falls back to the part before the first `-`.
+        let (rest, list) = split_attached("q\n\n[attached: n (a/b, 3 bytes) at /x/id9-other]");
+        assert_eq!(rest, "q");
+        assert_eq!(list, [attachment("id9", "n", "a/b", 3, false)]);
     }
 }
