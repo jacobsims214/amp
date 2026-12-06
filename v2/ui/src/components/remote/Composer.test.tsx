@@ -116,6 +116,16 @@ describe('Composer: the / menu (#6267, protocol 5.9.1)', () => {
     expect(screen.getByTestId('slash-offer')).toHaveTextContent("The laptop doesn't run /frobnicate from here.")
   })
 
+  it('says /mcp <action> works only at the laptop instead of "takes no argument" (#6342)', async () => {
+    const commands = { ...MOCK_COMMANDS, commands: [...MOCK_COMMANDS.commands, { name: 'mcp', usage: '/mcp', summary: 'MCP server health', args: 'none' as const }] }
+    const { user, box, onSlash } = renderComposer({ commands })
+    await user.type(box, '/mcp restart foo')
+    await user.keyboard('{Enter}')
+    expect(screen.getByTestId('slash-offer')).toHaveTextContent("/mcp works only in the laptop's terminal. Its actions start or trust servers on the laptop.")
+    expect(screen.queryByText(/takes no argument/)).not.toBeInTheDocument()
+    expect(onSlash).not.toHaveBeenCalled()
+  })
+
   it('reports a bad argument form instead of sending', async () => {
     const { user, box, onSlash } = renderComposer()
     await user.type(box, '/usage now')

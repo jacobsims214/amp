@@ -309,6 +309,13 @@ export type SlashIntent =
   | { kind: 'bad_args'; name: string; message: string }
 
 /**
+ * Listed commands whose every argument form is local-only (5.9.3): `/mcp restart|enable|trust …` start or trust
+ * servers on the laptop, so they say "only at the laptop" rather than "takes no argument" (the harness's
+ * `slash_check` refuses them `local_only`).
+ */
+const LOCAL_ONLY_ARG_FORMS = new Set(['mcp'])
+
+/**
  * Routes typed text per 5.9.1. `commands` is the latest `commands` event, or null when the harness doesn't
  * advertise `slash` (then every line is a prompt, as with an older harness).
  */
@@ -322,6 +329,7 @@ export function slashIntent(text: string, commands: { commands: RemoteCommand[];
   const cmd = commands.commands.find(c => c.name === name)
   if (!cmd) return commands.local_only.includes(name) ? { kind: 'local_only', name } : { kind: 'unknown', name }
   const raw = m[2]?.trim() || null
+  if (raw !== null && LOCAL_ONLY_ARG_FORMS.has(name)) return { kind: 'local_only', name }
   if (cmd.args === 'none' && raw !== null) return { kind: 'bad_args', name, message: `/${name} takes no argument.` }
   if (cmd.args === 'required' && raw === null) return { kind: 'bad_args', name, message: `/${name} needs an argument: ${cmd.usage}` }
   try {

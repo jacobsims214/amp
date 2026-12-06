@@ -152,6 +152,7 @@ describe('slash routing (5.9.1)', () => {
       { name: 'compact', usage: '/compact [instructions]', summary: '', args: 'optional' },
       { name: 'usage', usage: '/usage', summary: '', args: 'none' },
       { name: 'ticket', usage: '/ticket [id|none]', summary: '', args: 'optional' },
+      { name: 'mcp', usage: '/mcp', summary: '', args: 'none' },
     ],
     local_only: ['connect', 'remote', 'quit'],
   }
@@ -175,6 +176,12 @@ describe('slash routing (5.9.1)', () => {
     expect(slashIntent('/frobnicate', list)).toEqual({ kind: 'unknown', name: 'frobnicate' })
     expect(slashIntent('/help', list)).toEqual({ kind: 'help' })
     expect(slashIntent('/ticket a\nb', list)).toMatchObject({ kind: 'bad_args' })
+  })
+
+  it('treats /mcp with an action as local-only, not a bad argument (5.9.3, #6342)', () => {
+    expect(slashIntent('/mcp', list)).toMatchObject({ kind: 'slash', body: { name: 'mcp', args: null } })
+    expect(slashIntent('/mcp restart foo', list)).toEqual({ kind: 'local_only', name: 'mcp' })
+    expect(slashIntent('/MCP trust', list)).toEqual({ kind: 'local_only', name: 'mcp' })
   })
 })
 
