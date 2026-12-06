@@ -110,6 +110,17 @@ describe('Sessions page', () => {
     expect(screen.getByText(/Ended sessions stay listed for 7 days/)).toBeInTheDocument()
   })
 
+  it('lists a session under its label with the host beside it, else under the host (#6354)', async () => {
+    setup(true, [{ ...other, host: 'bc6cf6ceccf4', label: 't6294-agent-container', mode: 'daemon' }, { ...legacy, label: '' }])
+    const rows = await screen.findAllByTestId('session-row')
+    const box = rows.find(r => within(r).queryByText('t6294-agent-container'))!
+    expect(within(box).getByRole('link', { name: 't6294-agent-container' })).toBeInTheDocument()
+    expect(within(box).getByTestId('session-host')).toHaveTextContent('bc6cf6ceccf4')
+    const plain = rows.find(r => within(r).queryByText('legacy-box'))!
+    expect(within(plain).getByRole('link', { name: 'legacy-box' })).toBeInTheDocument()
+    expect(within(plain).queryByTestId('session-host')).toBeNull()
+  })
+
   it('shows the model, current ticket and paired devices of each session', async () => {
     setup()
     const [mine, box] = await screen.findAllByTestId('session-row')

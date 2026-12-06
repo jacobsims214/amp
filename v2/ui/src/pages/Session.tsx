@@ -16,6 +16,7 @@ import { useRemoteSession } from '../remote/useRemoteSession'
 import { RelayError } from '../remote/transport'
 import { endReasonText, isBusy, type HistoryState, type TranscriptItem } from '../remote/session'
 import type { SessionDetail, SessionStatus } from '../remote/types'
+import { sessionHostAside, sessionName } from '../remote/sessionName'
 import { BandLoader } from '../components/brand/BandLoader'
 import { PairingPanel } from '../components/remote/PairingPanel'
 import { DeviceApprovalCards } from '../components/remote/DeviceApproval'
@@ -330,7 +331,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
     // isn't available, link pairing is offered instead. `LinkEntry` re-reads the session with the
     // link now held in memory: the same `pairing` phase a page load from the laptop's link reaches
     // (`useRemoteSession`), so both entries pair identically.
-    return <Frame title={phase.detail.host}>
+    return <Frame title={sessionName(phase.detail)}>
       <DeviceWaiting detail={phase.detail} onPaired={paired} keyboardPairing={<>
         <LinkEntry detail={phase.detail} onAccepted={retryLoad} />
         <p className="m-0 amp-num text-[12px] text-ink-3">Laptop key {phase.detail.harness_fp_display}</p>
@@ -340,6 +341,9 @@ function SessionView({ sessionId }: { sessionId: string }) {
 
   const { detail } = phase
   const host = state.hello?.harness.host ?? detail.host
+  // The header names the session by its label (AMP_HARNESS_LABEL) when it has one, the host
+  // otherwise (#6354); `host` stays the machine's name for the history texts below.
+  const named = { host, label: state.hello?.harness.label ?? detail.label }
   const online = state.online === true && !state.ended
   const ended = state.ended
   const disabledReason = ended ? endReasonText(ended.reason, state.hello?.idle_timeout_s)
@@ -376,7 +380,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
   }
 
   return (
-    <Frame title={host} keyboard={keyboard} sub={<HeaderFacts status={status} os={state.hello?.harness.os ?? detail.os} />}
+    <Frame title={sessionName(named)} keyboard={keyboard} sub={<HeaderFacts status={status} host={sessionHostAside(named)} os={state.hello?.harness.os ?? detail.os} />}
       ticket={hasTicket && !keyboard ? <TicketChip status={status} /> : undefined}
       right={<>
         <AmpConnectionBadge status={status} />

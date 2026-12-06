@@ -9,6 +9,7 @@ import { Panel } from '../ui/PageHeader'
 import { useRemote } from '../../remote/remote-context'
 import { useVisibleInterval } from '../../hooks/useVisibleInterval'
 import type { SessionSummary } from '../../remote/types'
+import { sessionHostAside, sessionName } from '../../remote/sessionName'
 
 function since(ms: number): string {
   const d = Date.now() - ms
@@ -48,10 +49,10 @@ export function MySessionsPanel() {
         <a key={s.session_id} href={`/sessions/${encodeURIComponent(s.session_id)}`}
           className="grid grid-cols-[auto_1fr_auto] gap-x-2.5 gap-y-0.5 items-center px-4 py-2.5 border-t border-line first:border-t-0 hover:bg-surface-2">
           <MonitorSmartphone size={18} className="row-span-2 text-ink" aria-hidden="true" />
-          <span className="text-[13px] font-semibold text-ink truncate">{s.host}</span>
+          <span className="text-[13px] font-semibold text-ink truncate">{sessionName(s)}</span>
           <span className={`amp-num text-[11px] ${s.online ? 'text-success-ink' : 'text-danger-ink'}`}>{s.online ? 'online' : 'offline'}</span>
           <span className="col-start-2 col-span-2 text-[11.5px] text-ink-2 truncate">
-            {s.project ? s.project.name : 'no project'} · started {since(s.started_at_ms)} ago · key {s.harness_fp_display}
+            {sessionHostAside(s) && `${sessionHostAside(s)} · `}{s.project ? s.project.name : 'no project'} · started {since(s.started_at_ms)} ago · key {s.harness_fp_display}
           </span>
         </a>
       ))}

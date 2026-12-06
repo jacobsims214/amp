@@ -62,6 +62,8 @@ export interface MockRelayOptions {
   status?: Partial<SessionStatus>
   /** More sessions for the list (the Sessions page in dev), besides this one. */
   others?: SessionSummary[]
+  /** The registration label (12.6, `AMP_HARNESS_LABEL`) in the hello and the session (#6354); unset: none. */
+  label?: string
   /**
    * Answer `history` (protocol 6.6) as a harness would from its session file, and advertise it in
    * `hello.ops`. `entries` is the chat from before `/remote` (one array of ChatEvents per saved
@@ -200,6 +202,7 @@ export class MockRelay {
   /** Every command the relay received, for tests. */
   readonly received: CommandEnvelope[] = []
   readonly others: SessionSummary[]
+  readonly label: string | undefined
   /** Set by revoke-all. */
   revoked = false
   /** The `history` the fake harness answers (6.6); null: not advertised. */
@@ -222,6 +225,7 @@ export class MockRelay {
     this.stepMs = opts.stepMs ?? 250
     this.online = opts.online ?? true
     this.others = opts.others ?? []
+    this.label = opts.label
     if (opts.status) this.statusBody = { ...this.statusBody, ...opts.status }
     this.history = opts.history ?? null
     this.commands = opts.slash === true ? MOCK_COMMANDS : opts.slash || null
@@ -234,7 +238,8 @@ export class MockRelay {
     this.questions = q === true ? MOCK_QUESTIONS.map(x => ({ ...x })) : q ? (q.items ?? MOCK_QUESTIONS).map(x => ({ ...x })) : null
     if (q && q !== true) this.answerFail = q.fail ?? null
     const hello: HelloBody = {
-      harness: { harness_id: MOCK_HARNESS_ID, harness_pub: MOCK_HARNESS_PUB, host: 'jacobs-mbp', os: 'macos', version: '0.4.0' },
+      harness: { harness_id: MOCK_HARNESS_ID, harness_pub: MOCK_HARNESS_PUB, host: 'jacobs-mbp', os: 'macos', version: '0.4.0',
+        ...(opts.label !== undefined ? { label: opts.label } : {}) },
       user_id: 1001, ops: ['prompt', 'stop', 'detach', ...(opts.history ? ['history'] : []), ...(this.commands ? ['slash'] : []), ...(this.attach ? ['attach'] : []), ...(this.questions ? ['answer'] : [])],
       started_at_ms: Date.now() - 3_600_000, expires_at_ms: null, idle_timeout_s: null,
       status: this.statusBody,
@@ -281,6 +286,7 @@ export class MockRelay {
       state: 'active', end_reason: null, ended_at_ms: null, model: this.statusBody.model,
       ticket: this.statusBody.ticket_id == null ? null : { id: this.statusBody.ticket_id, name: this.statusBody.ticket_name ?? null },
       devices: this.statusBody.devices.map(d => ({ ...d, paired_at_ms: Date.now() - 2 * 86_400_000, expires_at_ms: Date.now() + 28 * 86_400_000 })),
+      ...(this.label !== undefined ? { label: this.label } : {}),
     }
   }
 

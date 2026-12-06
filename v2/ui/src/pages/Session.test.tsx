@@ -49,10 +49,10 @@ const TICKET_STATUS: Partial<SessionStatus> = {
   epic: 'Remote control', story: 'M1',
 }
 
-function mockSession(opts: { seed?: boolean; online?: boolean; paired?: boolean; status?: Partial<SessionStatus>; stepMs?: number } = {}) {
+function mockSession(opts: { seed?: boolean; online?: boolean; paired?: boolean; status?: Partial<SessionStatus>; stepMs?: number; label?: string } = {}) {
   // Each fake run takes 8 steps: ~1.2 s by default. The tests that queue a prompt behind
   // a run pass a slower step (QUEUE_STEP_MS), since typing that prompt can take longer than 1.2 s.
-  const relay = new MockRelay({ stepMs: opts.stepMs ?? 150, seed: opts.seed ?? true, online: opts.online, status: opts.status })
+  const relay = new MockRelay({ stepMs: opts.stepMs ?? 150, seed: opts.seed ?? true, online: opts.online, status: opts.status, label: opts.label })
   const deps: RemoteDeps = { transport: mockTransport(relay), crypto: mockCrypto({ paired: opts.paired }), mock: false }
   return { relay, deps }
 }
@@ -108,6 +108,20 @@ describe('Session page', () => {
     expect(screen.getByTestId('header-facts')).toHaveTextContent('AMP #2 · ticket #2372 · remote-m1-2372 · macos')
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('jacobs-mbp')
     expect(screen.getByText('Laptop online')).toBeInTheDocument()
+  })
+
+  it('names the session by its label (AMP_HARNESS_LABEL), with the host beside it (#6354)', async () => {
+    const { deps } = mockSession({ label: 't6294-agent-container' })
+    renderSession(deps)
+    expect(await screen.findByRole('heading', { level: 1 }, { timeout: 4000 })).toHaveTextContent('t6294-agent-container')
+    await waitFor(() => expect(screen.getByTestId('header-facts')).toHaveTextContent('jacobs-mbp'))
+  })
+
+  it('falls back to the host when the label is empty (#6354)', async () => {
+    const { deps } = mockSession({ label: '' })
+    renderSession(deps)
+    expect(await screen.findByRole('heading', { level: 1 }, { timeout: 4000 })).toHaveTextContent('jacobs-mbp')
+    await waitFor(() => expect(screen.getByTestId('header-facts')).not.toHaveTextContent('jacobs-mbp'))
   })
 
   it('sends a prompt, shows the reply, and queues a second one while the agent is busy', async () => {

@@ -600,8 +600,8 @@ export function StatusLine({ status, totals, startedAt, workers, now }: {
 }
 
 /** The page's header facts (the TUI's header and footer): project, working directory (its
- *  last component only), branch, role and OS. */
-export function HeaderFacts({ status, os }: { status: SessionStatus | null; os: string | null }) {
+ *  last component only), branch, role, host (when the title is the label, #6354) and OS. */
+export function HeaderFacts({ status, os, host = null }: { status: SessionStatus | null; os: string | null; host?: string | null }) {
   const s = status
   const facts: string[] = []
   if (s?.project) facts.push(`${s.project.name} #${s.project.id}`)
@@ -612,6 +612,7 @@ export function HeaderFacts({ status, os }: { status: SessionStatus | null; os: 
   const where = cwd && branch ? `${cwd} (${branch})` : cwd || branch
   if (where) facts.push(where)
   if (s?.role) facts.push(clean(s.role))
+  if (host) facts.push(clean(host))
   if (os) facts.push(os)
   if (!facts.length) return null
   // A phone has one header row for the back link, the host, these facts, the AMP dot, presence and

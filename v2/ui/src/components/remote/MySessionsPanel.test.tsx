@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
 import { MemoryRouter } from 'react-router-dom'
@@ -68,6 +68,28 @@ describe('My Work → My sessions', () => {
     expect(screen.getAllByRole('link', { name: /host/ })).toHaveLength(1)
     expect(screen.getByRole('link', { name: /live-host/ })).toHaveAttribute('href', '/sessions/s-live')
     expect(screen.queryByText(/ended-host/)).toBeNull()
+  })
+
+  it('names a session by its label, with the host beside it, else by the host (#6354)', async () => {
+    const row = (id: string, host: string, label?: string) => ({
+      session_id: id, host, ...(label !== undefined ? { label } : {}), project: null, harness_fp_display: 'ab:cd', online: true,
+      viewers: 0, started_at_ms: Date.now() - 60_000, expires_at_ms: null, last_activity_at_ms: Date.now(),
+      protocol_version: 1, state: 'active',
+    })
+    server.use(http.get('*/api/sessions', () => HttpResponse.json({ sessions: [
+      row('s-agent', 'bc6cf6ceccf4', 't6294-agent-container'), row('s-laptop', 'jacobs-mbp', ''), row('s-old', 'old-relay-host'),
+    ] })))
+    render(
+      <RemoteProvider deps={{ transport: httpTransport, crypto: unpairedCrypto, mock: false }}>
+        <MemoryRouter><MySessionsPanel /></MemoryRouter>
+      </RemoteProvider>,
+    )
+    const agent = await screen.findByRole('link', { name: /t6294-agent-container/ })
+    expect(agent).toHaveAttribute('href', '/sessions/s-agent')
+    expect(within(agent).getByText('t6294-agent-container')).toHaveClass('font-semibold')
+    expect(agent).toHaveTextContent('bc6cf6ceccf4 · no project')
+    expect(within(screen.getByRole('link', { name: /jacobs-mbp/ })).getByText('jacobs-mbp')).toHaveClass('font-semibold')
+    expect(within(screen.getByRole('link', { name: /old-relay-host/ })).getByText('old-relay-host')).toHaveClass('font-semibold')
   })
 
   it('says "No live sessions" when every session has ended', async () => {

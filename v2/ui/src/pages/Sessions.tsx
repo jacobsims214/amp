@@ -25,6 +25,7 @@ import { remoteAvailable, useRemote } from '../remote/remote-context'
 import type { SessionDevice, SessionSummary } from '../remote/types'
 import { ago, inTime } from '../remote/toolText'
 import { endReasonLabel, endReasonText } from '../remote/session'
+import { sessionHostAside, sessionName } from '../remote/sessionName'
 import { projectLink } from '../lib/projectLink'
 import { DeviceApprovalCards } from '../components/remote/DeviceApproval'
 import { RecentDevicesList } from '../components/remote/RecentDevicesBanner'
@@ -112,6 +113,9 @@ function SessionRow({ s, now, onDisconnect, busy }: { s: SessionSummary; now: nu
   const ended = isEnded(s)
   // A full page load (not client-side routing), so the session page gets its strict CSP header.
   const href = `/sessions/${encodeURIComponent(s.session_id)}`
+  // The label (AMP_HARNESS_LABEL) names the row when there is one, the host otherwise (#6354).
+  const name = sessionName(s)
+  const aside = sessionHostAside(s)
   return (
     <li className="px-3 sm:px-4 py-3 border-t border-line first:border-t-0 grid gap-2.5" data-testid={ended ? 'ended-session-row' : 'session-row'}>
       {/* The host and the actions share one line, so Open and Disconnect are visible targets with
@@ -121,9 +125,12 @@ function SessionRow({ s, now, onDisconnect, busy }: { s: SessionSummary; now: nu
         <MonitorSmartphone size={18} className={`${ended ? 'text-ink-3' : 'text-ink'} shrink-0`} aria-hidden="true" />
         <div className="min-w-0 flex-1 grid gap-0.5">
           {ended
-            ? <span className="text-[14.5px] font-semibold text-ink-2 truncate">{s.host}</span>
-            : <a href={href} className="text-[14.5px] font-semibold text-ink hover:underline truncate">{s.host}</a>}
-          <span className="text-[12px] text-ink-2 truncate">{s.project ? `${s.project.name} #${s.project.id}` : 'no project'}</span>
+            ? <span className="text-[14.5px] font-semibold text-ink-2 truncate">{name}</span>
+            : <a href={href} className="text-[14.5px] font-semibold text-ink hover:underline truncate">{name}</a>}
+          <span className="text-[12px] text-ink-2 truncate">
+            {aside && <span className="amp-num" data-testid="session-host">{aside} · </span>}
+            {s.project ? `${s.project.name} #${s.project.id}` : 'no project'}
+          </span>
         </div>
         {!ended && (
           <div className="flex items-center gap-1.5 shrink-0 [&_.amp-btn]:min-h-[40px] sm:[&_.amp-btn]:min-h-0 max-[359px]:w-full max-[359px]:order-last">
