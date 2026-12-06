@@ -520,6 +520,9 @@ export function endReasonText(reason: string, idleTimeoutS?: number | null): str
       : 'The session ended after its idle time without remote activity (your org sets it).',
     expired: 'The session reached the time limit your organization set.',
     killed: 'An admin ended this session.',
+    token_revoked: 'The agent token this session connected with was revoked.',
+    superseded: 'The agent restarted and opened a new session, which replaced this one.',
+    unproven: 'The session ended because the harness never proved its key after registering.',
   }
   return m[reason] ?? 'This session has ended.'
 }
@@ -537,6 +540,9 @@ export function endReasonLabel(reason: string | null | undefined): string {
     idle: 'Idle timeout',
     expired: 'Time limit',
     killed: 'Ended by an admin',
+    token_revoked: 'Agent token revoked',
+    superseded: 'Replaced by a new session',
+    unproven: 'Never verified',
   }
   return (reason && m[reason]) || 'Ended'
 }

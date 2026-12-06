@@ -213,7 +213,11 @@ describe('endReasonText', () => {
     expect(endReasonText('revoked')).toBe('All your remote sessions were revoked.')
     expect(endReasonLabel('access_lost')).toBe('Project access removed')
     expect(endReasonLabel('deactivated')).toBe('Account deactivated')
-    const reasons = ['harness_ended', 'disconnected', 'revoked', 'access_lost', 'deactivated', 'policy_off', 'idle', 'expired', 'killed']
+    // #6251/#6305: an agent token's revoke, a daemon's replacement session and a registration that never signed.
+    expect(endReasonText('token_revoked')).toBe('The agent token this session connected with was revoked.')
+    expect(endReasonLabel('superseded')).toBe('Replaced by a new session')
+    expect(endReasonLabel('unproven')).toBe('Never verified')
+    const reasons = ['harness_ended', 'disconnected', 'revoked', 'access_lost', 'deactivated', 'policy_off', 'idle', 'expired', 'killed', 'token_revoked', 'superseded', 'unproven']
     const texts = reasons.map(r => endReasonText(r))
     expect(new Set(texts).size).toBe(reasons.length)
     expect(texts).not.toContain('This session has ended.')

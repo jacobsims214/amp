@@ -129,6 +129,20 @@ async function send(
   return res
 }
 
+/** One agent token as GET /api/agent-tokens lists it (protocol 8.4.5): times in epoch ms. */
+export interface AgentToken {
+  id: number
+  name: string
+  prefix: string
+  scope: string
+  created_at_ms: number
+  expires_at_ms: number | null
+  last_used_at_ms: number | null
+  revoked_at_ms: number | null
+  live_sessions: number
+  harnesses: { harness_id: string; harness_fp_display: string; host: string; label: string }[]
+}
+
 /** A cancellable read's option: the signal that aborts it. */
 export interface ReadOpts { signal?: AbortSignal }
 
@@ -539,6 +553,13 @@ export const api = {
       ...(scope ? { scope: scope.scope, ...(scope.scopeTeamId != null ? { scope_team_id: scope.scopeTeamId } : {}) } : {}),
     }).then(r => r.token),
   revokeToken: (tokenId: number) => del(`/tokens/${tokenId}`),
+  // Agent tokens (remote-control protocol 8.4.5): the caller's own `aat_` harness credentials,
+  // from the web UI only. The secret is in createAgentToken's answer and nowhere else.
+  listAgentTokens: () => get<{ tokens: AgentToken[] | null }>('/agent-tokens').then(r => r.tokens ?? []),
+  createAgentToken: (name: string, expiresInDays: number) =>
+    post<{ token: AgentToken; secret: string }>('/agent-tokens', { name, expires_in_days: expiresInDays }),
+  revokeAgentToken: (id: number) =>
+    del<{ token_id: number; revoked: boolean; sessions_ended: number }>(`/agent-tokens/${id}`),
 
   // Audit log: global admins any; org admins pass orgId; project owners projectId.
   // `q.limit` caps the rows; `opts.signal` cancels the load.

@@ -14,7 +14,7 @@
  * "—". A relay that predates #4898 also leaves out workers_running, which then shows "—" too.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { ChevronDown, ExternalLink, History, MonitorSmartphone, RefreshCw, ShieldOff, Unplug } from 'lucide-react'
+import { ChevronDown, ExternalLink, History, KeyRound, MonitorSmartphone, RefreshCw, ShieldOff, Unplug } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { PageHeader, Panel } from '../components/ui/PageHeader'
 import { ConfirmButton } from '../components/ui/ConfirmButton'
@@ -233,6 +233,7 @@ export function Sessions() {
         meta={<>Harness sessions you opened with <code className="font-mono">/remote</code>, in every project and org.</>}
         actions={<>
           <button type="button" className="amp-btn amp-btn-sm amp-btn-ghost" onClick={() => load()} aria-label="Refresh"><RefreshCw size={12} />Refresh</button>
+          <Link to="/settings/remote-control/agent-tokens" className="amp-btn amp-btn-sm amp-btn-ghost"><KeyRound size={12} />Agent tokens</Link>
           {!!live?.length && <ConfirmButton danger label="Revoke all" confirmLabel="End all and forget devices" icon={<ShieldOff size={12} />}
             busy={busy === 'all'} onConfirm={() => { revokeAll() }} />}
         </>} />
