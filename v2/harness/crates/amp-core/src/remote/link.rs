@@ -3933,6 +3933,11 @@ fn session_gone(e: &RelayError) -> bool {
 /// `idle_timeout_ms` and `lifetime_ms` are the org's limits, when it set them (#2424). Each reason
 /// has its own words (#2455): losing access to the project is not a Revoke all. A reason this
 /// harness doesn't know yet (a newer AMP) is named as it is.
+/// The notice for the end reason `token_revoked` (12.2): the agent token the session used was
+/// revoked. A daemon (`serve`) retries slowly after it, as for a refused token (13.1).
+pub const TOKEN_REVOKED_NOTICE: &str = "Remote control turned off: the agent token it used was revoked in AMP. Set a new \
+     AMP_AGENT_TOKEN.";
+
 fn end_notice(reason: &str, idle_timeout_ms: Option<i64>, lifetime_ms: Option<i64>) -> String {
     match reason {
         "idle" => format!(
@@ -3956,6 +3961,14 @@ fn end_notice(reason: &str, idle_timeout_ms: Option<i64>, lifetime_ms: Option<i6
         "deactivated" => "Remote control ended: your AMP account was deactivated.".to_owned(),
         "policy_off" => "Remote control turned off by the organization's setting.".to_owned(),
         "killed" => "Remote control ended: an AMP admin ended this session.".to_owned(),
+        // 12.2 (#6251, #6305).
+        "token_revoked" => TOKEN_REVOKED_NOTICE.to_owned(),
+        "superseded" => "Remote control ended: this harness started a newer remote session, \
+                         which replaced this one."
+            .to_owned(),
+        "unproven" => "Remote control turned off: AMP never got a signed message from this \
+                       harness within 2 minutes of turning it on. Turn it on again with /remote."
+            .to_owned(),
         other => format!("Remote control turned off ({other})."),
     }
 }
@@ -4206,6 +4219,11 @@ mod tests {
             end_notice("revoked", None, None),
             "Remote control turned off: all remote sessions were revoked in AMP."
         );
+        let revoked = end_notice("token_revoked", None, None);
+        assert!(
+            revoked.contains("agent token") && revoked.contains("AMP_AGENT_TOKEN"),
+            "{revoked}"
+        );
         assert_eq!(
             end_notice("idle", Some(30 * 60_000), None),
             "Remote control turned off after 30 minutes without remote activity. That is the \
@@ -4226,6 +4244,9 @@ mod tests {
             "deactivated",
             "policy_off",
             "killed",
+            "token_revoked",
+            "superseded",
+            "unproven",
         ];
         let texts: std::collections::HashSet<String> =
             reasons.iter().map(|r| end_notice(r, None, None)).collect();

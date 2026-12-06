@@ -947,13 +947,23 @@ fn off(link: &RemoteLink) -> Option<Off> {
 }
 
 /// Classifies an off reason. The texts are `amp_core::remote::device_approval`'s
-/// (`agent_token_refused_text`, `agent_token_refresh_refused_text`); a test here pins them, so a
-/// change there fails it rather than silently retrying a refused token every few seconds.
+/// (`agent_token_refused_text`, `agent_token_refresh_refused_text`), `/remote`'s for a 401 on
+/// `AMP_AGENT_TOKEN` while asking AMP who you are (`remote::whoami_error_text`), and the end
+/// reason `token_revoked` (#6345): a revoked token can't come back, so none of them is retried
+/// every few seconds. A test here pins them, so a wording change there fails it.
 fn off_kind(reason: Option<&str>) -> Off {
     match reason {
         Some(r)
-            if r.contains("refused the agent token") || r.contains("too old for agent tokens") =>
+            if r == "token_revoked"
+                || r.contains("refused the agent token")
+                || r.contains("too old for agent tokens")
+                || r.contains(crate::remote::AGENT_TOKEN_REFUSED_MARK) =>
         {
+            let r = if r == "token_revoked" {
+                amp_core::remote::link::TOKEN_REVOKED_NOTICE
+            } else {
+                r
+            };
             Off::Refused(r.to_owned())
         }
         _ => Off::Other,
@@ -1342,6 +1352,41 @@ mod tests {
         assert!(r.due(Some(false), t2 + REMOTE_RETRY_FIRST, w(1.0)));
     }
 
+    /// #6345: the agent token is revoked while remote control is on. The session ends
+    /// `token_revoked`, and every `/remote` after it fails with whoami's 401 text: serve tries
+    /// at most once at the end, then waits the refused-token wait (at least 8 min), never the
+    /// 5-10 s backoff.
+    #[test]
+    fn a_revoked_agent_token_is_not_retried_every_few_seconds() {
+        let t0 = tokio::time::Instant::now();
+        let mut r = RemoteRetry::new(t0);
+        assert!(r.due(Some(false), t0, w(1.0)));
+        // On for an hour, then AMP ends the session.
+        let on = t0 + Duration::from_secs(5);
+        assert!(!r.due(None, on, w(1.0)));
+        let ended = on + Duration::from_secs(3600);
+        let revoked = off_kind(Some("token_revoked"));
+        assert!(revoked.refused());
+        assert!(r.due(Some(revoked.refused()), ended, w(0.8)));
+        // That try's whoami got a 401 on AMP_AGENT_TOKEN.
+        let text =
+            crate::remote::tests::refused_whoami_text(&crate::remote::tests::agent_token_auth());
+        let refused = Some(off_kind(Some(&text)).refused());
+        assert_eq!(refused, Some(true), "{text}");
+        let mut tries = 0;
+        for s in 1..480 {
+            if r.due(refused, ended + Duration::from_secs(s), w(0.8)) {
+                tries += 1;
+            }
+        }
+        assert_eq!(
+            tries, 0,
+            "retried within 8 minutes of a refused agent token"
+        );
+        assert!(r.due(refused, ended + Duration::from_secs(480), w(0.8)));
+        assert!(REFUSED_RETRY.mul_f64(0.8) >= Duration::from_secs(300));
+    }
+
     #[test]
     fn the_refused_line_is_logged_at_most_hourly() {
         let t0 = tokio::time::Instant::now();
@@ -1377,9 +1422,25 @@ mod tests {
             agent_token_refused_text(origin, token, &ApiOutcome::Missing),
             agent_token_refused_text(origin, token, &ApiOutcome::Ok(())),
             agent_token_refresh_refused_text(token),
+            // #6345: the session ended because the token was revoked, and /remote's whoami 401.
+            "token_revoked".to_owned(),
+            crate::remote::tests::refused_whoami_text(&crate::remote::tests::agent_token_auth()),
         ] {
             assert!(off_kind(Some(&text)).refused(), "{text}");
         }
+        assert_eq!(
+            off_kind(Some("token_revoked")),
+            Off::Refused(amp_core::remote::link::TOKEN_REVOKED_NOTICE.to_owned())
+        );
+        // An amp_ token refused while asking who you are is not the agent token's case.
+        let amp_token = amp_mcp::Auth::Static {
+            token: amp_mcp::StaticToken::new("amp_0123456789").unwrap(),
+            env: amp_mcp::ENV_TOKEN.to_owned(),
+        };
+        assert_eq!(
+            off_kind(Some(&crate::remote::tests::refused_whoami_text(&amp_token))),
+            Off::Other
+        );
         for text in [
             agent_token_refused_text(origin, token, &failed(503)),
             "AMP unreachable".to_owned(),

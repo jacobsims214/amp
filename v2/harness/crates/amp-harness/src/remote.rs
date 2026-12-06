@@ -68,11 +68,12 @@ impl TokenSource for HarnessLogin {
 
     fn user_id(&self) -> BoxFuture<'static, Result<i64, String>> {
         let mcp = Arc::clone(&self.mcp);
-        let agent_token = self.settings.auth.is_agent_token();
+        let settings = self.settings.clone();
+        let agent_token = settings.auth.is_agent_token();
         Box::pin(async move {
             let me = crate::whoami::fetch(&mcp)
                 .await
-                .map_err(|e| format!("who you are in AMP (amp_whoami): {e}"))?;
+                .map_err(|e| whoami_error_text(&settings.url, &settings.auth, &e))?;
             if me.account.as_deref() == Some("agent") {
                 return Err("remote control is for people: this login is an agent account".into());
             }
@@ -87,6 +88,27 @@ impl TokenSource for HarnessLogin {
         })
     }
 }
+
+/// Why `/remote` couldn't ask AMP who you are. AMP refusing the agent token (a 401 on
+/// `AMP_AGENT_TOKEN`, e.g. once it was revoked) gets `amp-harness whoami`'s own words (#6345),
+/// not MCP's "AMP login required ... set AMP_TOKEN", which can't help: remote control refuses
+/// `AMP_TOKEN` and a daemon can't log in. `serve` retries that reason slowly
+/// ([`AGENT_TOKEN_REFUSED_MARK`]).
+pub(crate) fn whoami_error_text(
+    url: &str,
+    auth: &Auth,
+    e: &amp_core::tools::ToolCallError,
+) -> String {
+    match e {
+        amp_core::tools::ToolCallError::Mcp(e) if auth.is_agent_token() && e.is_auth_required() => {
+            crate::conn::connect_message(url, Some(auth), e)
+        }
+        e => format!("who you are in AMP (amp_whoami): {e}"),
+    }
+}
+
+/// The part of [`whoami_error_text`]'s refused-agent-token text `serve` recognises.
+pub(crate) const AGENT_TOKEN_REFUSED_MARK: &str = "refused the token in AMP_AGENT_TOKEN";
 
 fn host_name() -> String {
     std::env::var("AMP_HARNESS_HOST_NAME")
@@ -322,8 +344,52 @@ pub async fn build(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Test-only: the `/remote` reason for a 401 while asking AMP who you are, with `auth`.
+    pub(crate) fn refused_whoami_text(auth: &Auth) -> String {
+        let e = amp_core::tools::ToolCallError::Mcp(amp_mcp::McpError::AuthRequired {
+            challenge: None,
+        });
+        whoami_error_text("https://amp.example/mcp", auth, &e)
+    }
+
+    pub(crate) fn agent_token_auth() -> Auth {
+        Auth::Static {
+            token: amp_mcp::StaticToken::new("aat_abcdef0123456789xxxxxxxxxxxxxxxxxxxx").unwrap(),
+            env: amp_mcp::ENV_AGENT_TOKEN.to_owned(),
+        }
+    }
+
+    /// #6345: AMP refusing the agent token gets whoami's words, never "AMP login required ...
+    /// set AMP_TOKEN"; other credentials and other failures keep the generic text.
+    #[test]
+    fn a_refused_agent_token_says_so() {
+        let text = refused_whoami_text(&agent_token_auth());
+        assert!(text.contains(AGENT_TOKEN_REFUSED_MARK), "{text}");
+        assert!(
+            text.contains("Set a new token in AMP_AGENT_TOKEN"),
+            "{text}"
+        );
+        assert!(!text.contains("AMP login required"), "{text}");
+        assert!(!text.contains("aat_abcdef0123"), "the token leaked: {text}");
+
+        let other = Auth::Static {
+            token: amp_mcp::StaticToken::new("amp_0123456789").unwrap(),
+            env: amp_mcp::ENV_TOKEN.to_owned(),
+        };
+        assert!(
+            refused_whoami_text(&other).starts_with("who you are in AMP (amp_whoami): "),
+            "{}",
+            refused_whoami_text(&other)
+        );
+        let closed = amp_core::tools::ToolCallError::Mcp(amp_mcp::McpError::Closed);
+        assert_eq!(
+            whoami_error_text("https://amp.example/mcp", &agent_token_auth(), &closed),
+            "who you are in AMP (amp_whoami): MCP connection is closed"
+        );
+    }
 
     /// M4: an MCP server's keychain secret and a secret read from a variable whose name doesn't
     /// look secret are both redacted.
