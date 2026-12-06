@@ -27,8 +27,8 @@
 # agent's `network_mode`/`depends_on`, set AMP_URL=https://amp.example.com in .env, and drop
 # AMP_HARNESS_REMOTE_INSECURE_LOOPBACK.
 #
-# Secrets: the agent token and model keys go in as compose `secrets:` (files mounted at
-# /run/secrets/<name>) and reach the entrypoint as *_FILE paths. Never put them under
+# Secrets: the agent token, model keys and (optionally) the git token go in as compose `secrets:`
+# (files mounted at /run/secrets/<name>) and reach the entrypoint as *_FILE paths. Never put them under
 # `environment:` or in .env: an env var stays in PID 1's (tini's) environment, and
 # /proc/1/environ is readable by every process of the agent user, the agent's own bash calls
 # included (#6288 finding). Compose secrets outside swarm are plain read-only bind mounts, so the
@@ -90,14 +90,18 @@ services:
       GIT_REF: ${GIT_REF:-}
       GIT_USER_NAME: ${GIT_USER_NAME:-}
       GIT_USER_EMAIL: ${GIT_USER_EMAIL:-}
-      # GH_TOKEN / GIT_TOKEN are deliberately left out: the entrypoint reads them only from the
-      # environment (the agent's git and gh calls need them there), so adding them here puts a
-      # live credential in /proc/1/environ. Add `GH_TOKEN: ${GH_TOKEN}` yourself, with a
-      # narrowly-scoped token, if the agent must push.
+      # --- optional: a git token so the agent can clone private repos and push (#6338) ----------
+      # Uncomment this line and the `gh_token` secret below (twice). git's credential helper reads
+      # the file at each call, so the token is in no process environment. Never use
+      # `GH_TOKEN: ${GH_TOKEN}` here: that puts a live credential in /proc/1/environ. Use a
+      # narrowly-scoped token (one repo, contents read/write). For a non-GitHub host use
+      # GIT_TOKEN_FILE (and GIT_USERNAME, e.g. oauth2 for GitLab) instead.
+      # GH_TOKEN_FILE: /run/secrets/gh_token
     secrets:
       - amp_agent_token
       - openrouter_api_key
       # - anthropic_api_key
+      # - gh_token
     volumes:
       # Sessions and the remote session record: a restart resumes them.
       - agent-state:/data/state
@@ -115,6 +119,8 @@ secrets:
     file: ./secrets/openrouter_api_key
   # anthropic_api_key:
   #   file: ./secrets/anthropic_api_key
+  # gh_token:
+  #   file: ./secrets/gh_token
 
 volumes:
   agent-state:

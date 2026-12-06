@@ -23,11 +23,13 @@
 # | ANTHROPIC_API_KEY        | yes‡ | (ANTHROPIC_API_KEY_FILE reads it from a file.) Model key for Anthropic. When it is the only key and AMP_HARNESS_PROFILE is unset, the `anthropic` profile is selected. |
 # | (config.toml)            | yes‡ | Instead of a key above: a config that names its own providers, via AMP_HARNESS_CONFIG_TOML or a mounted `$XDG_CONFIG_HOME/amp-harness/config.toml` (its keys in the variables it names). amp-harness then checks the keys itself at start. |
 # | AMP_WORKSPACE            | no   | The agent's working directory, serve's `--cwd` (default `/workspace`, a volume). |
-# | GIT_REPO_URL             | no   | Repo cloned into the workspace on first start (skipped when the workspace already has `.git`, e.g. after a restart). The workspace must otherwise be empty. Must not contain credentials: use GIT_TOKEN/GH_TOKEN. |
+# | GIT_REPO_URL             | no   | Repo cloned into the workspace on first start (skipped when the workspace already has `.git`, e.g. after a restart). The workspace must otherwise be empty. Must not contain credentials: use GIT_TOKEN_FILE/GH_TOKEN_FILE (or GIT_TOKEN/GH_TOKEN). |
 # | GIT_REF                  | no   | Branch or tag to clone (default: the remote's default branch). |
 # | GIT_CLONE_TIMEOUT        | no   | Seconds the clone may take (default 600). |
-# | GIT_TOKEN                | no   | HTTPS token for git. A credential helper reads it from the environment at each git call (nothing stored on disk); bash tool calls keep it, so agents can fetch and push. |
-# | GH_TOKEN                 | no   | GitHub token for `gh`; also the git credential when GIT_TOKEN is unset. |
+# | GIT_TOKEN_FILE           | no   | Path to a mounted file holding the HTTPS token for git. Preferred over GIT_TOKEN: the git credential helper reads the file at each git call, so the token is never in any process environment or copied anywhere. See "Git credentials" below. |
+# | GIT_TOKEN                | no   | HTTPS token for git, from the environment (readable in /proc/1/environ). The credential helper reads it at each git call (nothing stored on disk). |
+# | GH_TOKEN_FILE            | no   | Path to a mounted file holding a GitHub token: the git credential when neither GIT_TOKEN_FILE nor GIT_TOKEN is set (read at each git call, like GIT_TOKEN_FILE). `gh` does not read it: run `GH_TOKEN=$(<"$GH_TOKEN_FILE") gh ...`. |
+# | GH_TOKEN                 | no   | GitHub token for `gh`; also the git credential when no GIT_TOKEN[_FILE] is set. From the environment (readable in /proc/1/environ). |
 # | GIT_USERNAME             | no   | Username sent with the token (default `x-access-token`, which GitHub accepts; GitLab wants `oauth2`). |
 # | GIT_USER_NAME            | no   | `git config --global user.name` for the agent's commits. |
 # | GIT_USER_EMAIL           | no   | `git config --global user.email`. |
@@ -50,8 +52,20 @@
 # (amp-harness's own environment is not: the process is not dumpable). So pass AMP_AGENT_TOKEN and
 # the model keys as files (`*_FILE`, e.g. a `docker run -v ./token:/run/secrets/amp:ro` mount or a
 # Kubernetes secret volume): the entrypoint reads them into amp-harness's environment only. When
-# they come from the environment it says so (by name) on stderr. GIT_TOKEN / GH_TOKEN are meant for
-# the agent's git and gh calls and stay in their environment either way.
+# they come from the environment it says so (by name) on stderr.
+#
+# Git credentials (#6338): the agent is *meant* to have git access (it clones, fetches and pushes
+# from its bash tool calls), so the goal is not to hide the token from the agent but to keep it out
+# of every process environment, where any process of the agent user (and anything that dumps or
+# logs an environment) can read it. The intended path is the credential helper reading
+# GIT_TOKEN_FILE / GH_TOKEN_FILE at use time: the token then exists only in the mounted file and,
+# for the length of one `credential fill`, on the pipe from the helper to git. The agent can still
+# read the file (same uid) when it really needs the raw token, e.g. for `gh`. The file is never
+# copied, and the token is never exported by this script. Precedence, first set wins:
+# GIT_TOKEN_FILE, GIT_TOKEN, GH_TOKEN_FILE, GH_TOKEN (NAME and NAME_FILE together is an error).
+# The plain GIT_TOKEN / GH_TOKEN forms keep working, with a stderr note that they are readable in
+# /proc/1/environ. Under OpenShell (openshell/run.sh) GH_TOKEN is a provider placeholder
+# (`openshell:resolve:env:...`), not the token, so the env form is right there and gets no note.
 #
 # AMP_CREDENTIAL_STORE is forced to `file` (there is no keychain in a container); amp-harness keeps
 # any credentials it stores under XDG_CONFIG_HOME. The agent token is never one of them.
@@ -143,7 +157,7 @@ if [ -z "${AMP_PROJECT_ID:-}" ] && [ -z "${GIT_REPO_URL:-}" ] && ! [ -f "$worksp
 	missing "AMP_PROJECT_ID is not set and $workspace/.amp.json does not exist: set AMP_PROJECT_ID to the agent's AMP project id"
 fi
 if [ -n "${GIT_REPO_URL:-}" ] && [[ ${GIT_REPO_URL} =~ ^https?://[^/]*@ ]]; then
-	missing "GIT_REPO_URL must not contain credentials: pass the token as GIT_TOKEN or GH_TOKEN"
+	missing "GIT_REPO_URL must not contain credentials: pass the token as GIT_TOKEN_FILE or GH_TOKEN_FILE (or GIT_TOKEN / GH_TOKEN)"
 fi
 if [ -n "${AMP_CA_FILE:-}" ] && ! [ -r "$AMP_CA_FILE" ]; then
 	missing "AMP_CA_FILE ($AMP_CA_FILE) is not a readable file in the container: mount it"
@@ -195,15 +209,45 @@ if [ -z "${OPENROUTER_API_KEY:-}" ] && [ -n "${ANTHROPIC_API_KEY:-}" ] && [ -z "
 	log "only ANTHROPIC_API_KEY is set: using the anthropic model profile"
 fi
 
-# --- Git: credentials from the environment, identity, clone --------------------------------------
-# The helper runs at each git call and prints the token from that call's environment; nothing is
-# stored. `git config --global` writes ~/.gitconfig (the image's home, not a volume).
-if [ -n "${GIT_TOKEN:-}" ] || [ -n "${GH_TOKEN:-}" ]; then
+# --- Git: credentials (files or environment), identity, clone ------------------------------------
+# The helper runs at each git call (under git's /bin/sh) and prints the token from the first of
+# GIT_TOKEN_FILE, GIT_TOKEN, GH_TOKEN_FILE, GH_TOKEN set in that call's environment. A *_FILE is read
+# right then, into a shell variable that is never exported, so the token is in no process's
+# environment and on no disk but the mount; the *_FILE variables (paths, not secrets) stay exported
+# for the helper. Nothing is stored. `git config --global` writes ~/.gitconfig (the image's home,
+# not a volume).
+git_sources=()
+for name in GIT_TOKEN GH_TOKEN; do
+	file_var=${name}_FILE
+	f=${!file_var:-}
+	if [ -n "$f" ]; then
+		if [ -n "${!name:-}" ]; then
+			die "both $name and $file_var are set: use one"
+		elif [[ $f != /* ]]; then
+			die "$file_var must be an absolute path (git runs the credential helper in other directories)"
+		elif ! [ -f "$f" ] || ! [ -r "$f" ]; then
+			die "$file_var ($f) is not a readable file in the container"
+		elif ! [ -s "$f" ]; then
+			die "$file_var ($f) is empty"
+		fi
+		# shellcheck disable=SC2163 # exports the variable named by file_var, as intended
+		export "$file_var"
+		git_sources+=("$file_var")
+	elif [ -n "${!name:-}" ]; then
+		git_sources+=("$name")
+		case "${!name}" in
+		openshell:resolve:env:*) ;; # an OpenShell provider placeholder, not the token
+		*) log "note: $name came from the container environment, where processes in the container can read it (/proc/1/environ); mount it as a file and set $file_var instead" ;;
+		esac
+	fi
+done
+if [ "${#git_sources[@]}" -gt 0 ]; then
 	# shellcheck disable=SC2016 # expanded by git's shell at call time, not here
 	git config --global credential.helper \
-		'!f() { [ "$1" = get ] || exit 0; t="${GIT_TOKEN:-$GH_TOKEN}"; [ -n "$t" ] || exit 0; echo "username=${GIT_USERNAME:-x-access-token}"; echo "password=$t"; }; f'
-	log "git: HTTPS credentials come from GIT_TOKEN/GH_TOKEN"
+		'!f() { [ "$1" = get ] || exit 0; if [ -n "${GIT_TOKEN_FILE:-}" ]; then t=$(tr -d "\r\n" <"$GIT_TOKEN_FILE"); elif [ -n "${GIT_TOKEN:-}" ]; then t=$GIT_TOKEN; elif [ -n "${GH_TOKEN_FILE:-}" ]; then t=$(tr -d "\r\n" <"$GH_TOKEN_FILE"); else t=${GH_TOKEN:-}; fi; [ -n "$t" ] || exit 0; echo "username=${GIT_USERNAME:-x-access-token}"; echo "password=$t"; }; f'
+	log "git: HTTPS credentials come from ${git_sources[0]}"
 fi
+unset git_sources
 [ -n "${GIT_USER_NAME:-}" ] && git config --global user.name "$GIT_USER_NAME"
 [ -n "${GIT_USER_EMAIL:-}" ] && git config --global user.email "$GIT_USER_EMAIL"
 
@@ -218,7 +262,7 @@ if [ -n "${GIT_REPO_URL:-}" ]; then
 		clone=(git clone --quiet)
 		[ -n "${GIT_REF:-}" ] && clone+=(--branch "$GIT_REF")
 		if ! timeout "${GIT_CLONE_TIMEOUT:-600}" "${clone[@]}" -- "$GIT_REPO_URL" "$workspace"; then
-			die "git clone of GIT_REPO_URL failed (check the URL, GIT_REF and GIT_TOKEN/GH_TOKEN)"
+			die "git clone of GIT_REPO_URL failed (check the URL, GIT_REF and GIT_TOKEN[_FILE]/GH_TOKEN[_FILE])"
 		fi
 	fi
 fi
