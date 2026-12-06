@@ -265,6 +265,9 @@ func (h *RestHandler) register(mux *deniedMux) {
 	mux.HandleFunc("/api/users", h.users)
 	mux.HandleFunc("/api/users/", h.userSub)
 	mux.HandleFunc("/api/tokens/", h.tokenSub)
+	// Agent tokens (agent_tokens.go, remote-control protocol 8.4.5, AMP #6261):
+	// the person's own harness credentials, web UI only.
+	h.registerAgentTokens(mux)
 	mux.HandleFunc("/api/agents", h.agents)
 	mux.HandleFunc("/api/audit", h.audit)
 	mux.HandleFunc("/api/audit/verify", h.auditVerify)

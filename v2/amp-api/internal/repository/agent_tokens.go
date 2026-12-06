@@ -205,3 +205,11 @@ func (r *Repo) RevokeAgentToken(ctx context.Context, userID, id int) (revoked bo
 func (r *Repo) EndAgentTokenRemoteSessions(ctx context.Context, tokenID int, reason string) ([]domain.RemoteSession, error) {
 	return r.endRemoteSessions(ctx, `agent_token_id = $2`, reason, tokenID)
 }
+
+// DeleteAgentToken removes userID's agent token id outright. It is only for
+// undoing a create whose fail-closed audit entry couldn't be written (the
+// secret was never shown); every other way a token stops is revocation.
+func (r *Repo) DeleteAgentToken(ctx context.Context, userID, id int) error {
+	_, err := r.db.Exec(ctx, `DELETE FROM api_tokens WHERE id = $1 AND user_id = $2 AND scope = 'agent'`, id, userID)
+	return err
+}

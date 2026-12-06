@@ -37,6 +37,9 @@ const (
 	// RemoteEndUnproven: no envelope was accepted within RemoteUnprovenAfter
 	// of registration (protocol 8.2, #6305).
 	RemoteEndUnproven = "unproven"
+	// RemoteEndTokenRevoked: the agent token the session registered or last
+	// refreshed with was revoked (protocol 8.4.4, #6251).
+	RemoteEndTokenRevoked = "token_revoked"
 )
 
 // A session has no time limit by default (#2424, user decision 2026-10-26:
@@ -228,4 +231,7 @@ const (
 	RemoteCodeSessionEnded     = "session_ended"
 	RemoteCodeTooManySessions  = "too_many_sessions"
 	RemoteCodeAuditUnavailable = "audit_unavailable"
+	// RemoteCodeTokenLimit: the person already holds 20 live agent tokens
+	// (protocol 8.4.1, 9.1).
+	RemoteCodeTokenLimit = "token_limit"
 )
