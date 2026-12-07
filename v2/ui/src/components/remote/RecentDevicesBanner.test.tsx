@@ -2,7 +2,7 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { RecentDevicesBanner, RecentDevicesList } from './RecentDevicesBanner'
 import { approvedThroughAmp } from '../../remote/approvedDevices'
 import type { DeviceRequestDetail } from '../../api/client'
@@ -32,7 +32,7 @@ const server = setupServer(
   }),
 )
 beforeAll(() => server.listen())
-afterEach(() => { cleanup(); server.resetHandlers(); list = []; query = ''; revoked.length = 0; sessionStorage.clear() })
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); server.resetHandlers(); list = []; query = ''; revoked.length = 0; sessionStorage.clear() })
 afterAll(() => server.close())
 
 describe('approvedThroughAmp', () => {
@@ -60,7 +60,56 @@ describe('approvedThroughAmp', () => {
   })
 })
 
+/** Pretend the viewport is phone-width (below `sm`) or wider. */
+const viewport = (phone: boolean) => vi.stubGlobal('matchMedia', (q: string) => ({
+  matches: phone && q.includes('max-width'), media: q, onchange: null,
+  addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+}))
+
+const six = () => Array.from({ length: 6 }, (_, i) => req({
+  request_id: `dr_${i}`, device_id: `dev-${i}`, device_name: `Phone ${i}`, decided_at_ms: Date.now() - (i + 1) * HOUR,
+}))
+
 describe('RecentDevicesBanner', () => {
+  it('on a phone shows the newest device with Revoke and a "Show N more" toggle for the rest', async () => {
+    viewport(true)
+    list = six()
+    render(<RecentDevicesBanner />)
+    const banner = await screen.findByTestId('recent-devices-banner')
+    expect(within(banner).getByRole('heading')).toHaveTextContent('6 devices approved in AMP in the last 24 h')
+    expect(within(banner).getAllByTestId('recent-device')).toHaveLength(1)
+    expect(within(banner).getByTestId('recent-device')).toHaveTextContent('Phone 0')
+    expect(within(banner).getByRole('button', { name: 'Revoke Phone 0' })).toBeInTheDocument()
+    const toggle = within(banner).getByRole('button', { name: 'Show 5 more' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(toggle).toHaveAttribute('aria-controls', 'recent-devices-rows')
+    await userEvent.click(toggle)
+    expect(within(banner).getAllByTestId('recent-device')).toHaveLength(6)
+    expect(within(banner).getByRole('button', { name: 'Revoke Phone 5' })).toBeInTheDocument()
+    expect(within(banner).getByRole('button', { name: 'Show fewer' })).toHaveAttribute('aria-expanded', 'true')
+    await userEvent.click(within(banner).getByRole('button', { name: 'Show fewer' }))
+    expect(within(banner).getAllByTestId('recent-device')).toHaveLength(1)
+  })
+
+  it('on a phone, dismissing the newest device brings up the next one', async () => {
+    viewport(true)
+    list = six().slice(0, 2)
+    render(<RecentDevicesBanner />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Dismiss Phone 0' }))
+    expect(screen.getByTestId('recent-device')).toHaveTextContent('Phone 1')
+    expect(screen.queryByRole('button', { name: /more/ })).toBeNull()
+  })
+
+  it('on a wide screen lists every device, with no toggle', async () => {
+    viewport(false)
+    list = six()
+    render(<RecentDevicesBanner />)
+    const banner = await screen.findByTestId('recent-devices-banner')
+    expect(within(banner).getAllByTestId('recent-device')).toHaveLength(6)
+    expect(within(banner).queryByRole('button', { name: /more/ })).toBeNull()
+  })
+
+
   it('lists devices approved through AMP in the last 24 hours, reading every state', async () => {
     list = [req(), req({ request_id: 'dr_old', device_id: 'dev-old', device_name: 'Old laptop', decided_at_ms: Date.now() - 3 * 24 * HOUR })]
     render(<RecentDevicesBanner />)
@@ -106,6 +155,8 @@ describe('RecentDevicesBanner', () => {
     const row = await screen.findByTestId('recent-device')
     expect(within(row).getByText('Revoked')).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: 'Revoke Chrome on Android' })).toBeNull()
+    // Same visible label as a live row's (it read "Close" before AMP #6364).
+    expect(within(row).getByRole('button', { name: 'Dismiss Chrome on Android' })).toHaveTextContent(/^Dismiss$/)
     await userEvent.click(within(row).getByRole('button', { name: 'Dismiss Chrome on Android' }))
     expect(screen.queryByTestId('recent-devices-banner')).toBeNull()
     expect(revoked).toEqual([])

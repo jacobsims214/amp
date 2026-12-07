@@ -17,7 +17,7 @@
  * session ends, and a revoke made here shows before the next read of the list.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { ShieldAlert, ShieldOff, X } from 'lucide-react'
+import { ChevronDown, ShieldAlert, ShieldOff, X } from 'lucide-react'
 import { api, type HttpError } from '../../api/client'
 import { useVisibleInterval } from '../../hooks/useVisibleInterval'
 import { ago } from '../../remote/toolText'
@@ -48,6 +48,26 @@ function readMarks(): Record<string, Mark> {
 function writeMarks(m: Record<string, Mark>) {
   try { sessionStorage.setItem(STORE_KEY, JSON.stringify(m)) } catch { /* storage unavailable: this page only */ }
   window.dispatchEvent(new Event(MARKS_EVENT))
+}
+
+/** Below Tailwind's `sm`: the banner shows only the newest device until it is expanded (AMP #6364). */
+const PHONE = '(max-width: 639.98px)'
+/** How many devices the banner shows on a phone before "Show N more". */
+export const PHONE_BANNER_ROWS = 1
+
+/** Whether the viewport is phone-width. False where matchMedia is missing. */
+function usePhoneWidth() {
+  const get = () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(PHONE).matches
+  const [phone, setPhone] = useState(get)
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return
+    const m = window.matchMedia(PHONE)
+    const on = () => setPhone(m.matches)
+    on()
+    m.addEventListener?.('change', on)
+    return () => m.removeEventListener?.('change', on)
+  }, [])
+  return phone
 }
 
 const REVOKE_NOTE = 'Revoking unpins the device on laptops that are online now; a laptop that is offline drops it when it reconnects.'
@@ -130,24 +150,35 @@ const RevokedTag = () => <span className="text-[12px] font-semibold text-ink-2">
 /**
  * The strip at the top of every AMP page: devices approved through AMP in the last 24 hours, each
  * with Revoke and Dismiss. Renders nothing when there are none (or all were dismissed).
+ *
+ * On a phone it stays short (AMP #6364): one summary line, the newest device with its Revoke, and
+ * "Show N more" for the rest, so the page underneath is still on screen.
  */
 export function RecentDevicesBanner({ enabled = true }: { enabled?: boolean }) {
   const s = useApprovedDevices(BANNER_WINDOW_MS, enabled)
+  const phone = usePhoneWidth()
+  const [expanded, setExpanded] = useState(false)
   if (!enabled) return null
   // A device revoked here stays in view with its outcome until dismissed.
   const shown = s.devices.filter(d => !s.marks[d.device_id]?.dismissed
     && (!s.marks[d.device_id]?.revoked || s.outcomes[d.device_id]))
   if (!shown.length) return null
+  const capped = phone && !expanded && shown.length > PHONE_BANNER_ROWS
+  const rows = capped ? shown.slice(0, PHONE_BANNER_ROWS) : shown
+  const more = shown.length - PHONE_BANNER_ROWS
+  const heading = shown.length === 1
+    ? (phone ? 'A device was approved in AMP in the last 24 h' : 'A device was approved through AMP in the last 24 hours')
+    : (phone ? `${shown.length} devices approved in AMP in the last 24 h` : `${shown.length} devices were approved through AMP in the last 24 hours`)
   return (
     <section aria-labelledby="recent-devices-heading" data-testid="recent-devices-banner"
-      className="shrink-0 bg-surface border-b border-line shadow-[inset_0_3px_0_var(--accent)] px-3 sm:px-7 py-2.5">
-      <div className="grid gap-2 max-w-[1100px]">
+      className="shrink-0 bg-surface border-b border-line shadow-[inset_0_3px_0_var(--accent)] px-3 sm:px-7 py-2 sm:py-2.5">
+      <div className="grid gap-1.5 sm:gap-2 max-w-[1100px]">
         <h2 id="recent-devices-heading" className="m-0 flex items-center gap-2 text-[13.5px] font-semibold text-ink">
           <ShieldAlert size={15} className="shrink-0" aria-hidden="true" />
-          {shown.length === 1 ? 'A device was approved through AMP in the last 24 hours' : `${shown.length} devices were approved through AMP in the last 24 hours`}
+          {heading}
         </h2>
-        <ul className="m-0 p-0 list-none grid gap-2">
-          {shown.map(d => {
+        <ul id="recent-devices-rows" className="m-0 p-0 list-none grid gap-2">
+          {rows.map(d => {
             const o = s.outcomes[d.device_id]
             const revoked = o?.kind === 'revoked' || d.revoked_at_ms != null
             return (
@@ -160,7 +191,7 @@ export function RecentDevicesBanner({ enabled = true }: { enabled?: boolean }) {
                       : <RevokeButton d={d} busy={s.busy === d.device_id} onClick={() => { void s.revoke(d) }} />}
                     <button type="button" className="amp-btn amp-btn-sm amp-btn-ghost" onClick={() => s.dismiss(d.device_id)}
                       aria-label={`Dismiss ${d.name}`} title="Hide it for this browser session">
-                      <X size={12} aria-hidden="true" />{revoked ? 'Close' : 'Dismiss'}
+                      <X size={12} aria-hidden="true" />Dismiss
                     </button>
                   </span>
                 </div>
@@ -169,7 +200,16 @@ export function RecentDevicesBanner({ enabled = true }: { enabled?: boolean }) {
             )
           })}
         </ul>
-        <p className="m-0 text-[12px] text-ink-3">Not yours? Revoke it. {REVOKE_NOTE}</p>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {phone && more > 0 && (
+            <button type="button" className="amp-btn amp-btn-sm amp-btn-ghost min-h-[40px] -ml-2"
+              aria-expanded={expanded} aria-controls="recent-devices-rows" onClick={() => setExpanded(e => !e)}>
+              <ChevronDown size={12} aria-hidden="true" className={expanded ? 'rotate-180' : undefined} />
+              {expanded ? 'Show fewer' : `Show ${more} more`}
+            </button>
+          )}
+          <p className="m-0 text-[12px] text-ink-3">Not yours? Revoke it.{capped ? '' : ` ${REVOKE_NOTE}`}</p>
+        </div>
       </div>
     </section>
   )
