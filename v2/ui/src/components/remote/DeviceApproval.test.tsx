@@ -51,6 +51,16 @@ describe('DeviceApprovalCards', () => {
     expect(within(card).getByRole('button', { name: 'Deny' })).toBeEnabled()
   })
 
+  it('wraps the laptop name at word or hyphen boundaries, not mid-word', async () => {
+    list = [pending({ harness: { harness_id: 'h1', host: 't6295-serve-label', label: '' } })]
+    render(<DeviceApprovalCards />)
+    const host = await screen.findByTestId('device-host')
+    expect(host).toHaveTextContent('t6295-serve-label')
+    // overflow-wrap:anywhere keeps normal break points and only splits a token longer than the line.
+    expect(host).toHaveClass('wrap-anywhere')
+    expect(host).not.toHaveClass('break-all')
+  })
+
   it('leaves the user agent line out when the request has none', async () => {
     list = [pending({ user_agent: '' })]
     render(<DeviceApprovalCards />)

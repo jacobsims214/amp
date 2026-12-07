@@ -84,9 +84,11 @@ function RequestCard({ r, now, bar, onDecided }: {
         ? 'shrink-0 bg-surface border-b border-line shadow-[inset_0_3px_0_var(--accent)] px-safe-3 sm:px-safe-5 py-3'
         : 'bg-surface border border-line shadow-[inset_0_3px_0_var(--accent)] px-3 sm:px-4 py-3'}>
       <div className={`grid gap-2 ${bar ? 'max-w-[860px] mx-auto' : ''}`}>
+        {/* wrap-anywhere, not break-all: a label like t6295-serve-label wraps at its hyphen, and only
+            an unbroken token longer than the line is split mid-word (AMP #6365). */}
         <h2 id={headingId} className="m-0 text-[15px] font-semibold text-ink flex items-center gap-2 min-w-0">
           <Smartphone size={16} className="shrink-0" aria-hidden="true" />
-          <span className="min-w-0">A new device wants to control <span className="break-all">{host}</span></span>
+          <span className="min-w-0">A new device wants to control <span className="wrap-anywhere" data-testid="device-host">{host}</span></span>
         </h2>
         <p className="m-0 text-[12.5px] text-ink-2">
           {name}
