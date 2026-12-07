@@ -163,14 +163,14 @@ relay:
     # the database.
     existingSecret: amp-relay-cluster-token
 
-# The /harness/ Envoy route (protocol.md 13.1 step 4). OFF until the images
-# with #6251 (amp-api with migration 066, amp-relay, UI) are live in prod:
-# ArgoCD applies this chart at merge, but the images only change when
-# global.imageTag is bumped by hand. Flip to true only after that bump has
-# rolled out. Rollback: set it back to false first, then roll the tag back.
+# The /harness/ Envoy route (protocol.md 13.1 step 4). ON since 2026-12-07:
+# the images with #6251 (amp-api with migration 066, amp-relay, UI) are live
+# in prod (sha-3c8981b, migrations 066-072 applied, relay ready; health check
+# AMP #6375). ArgoCD applies this chart at merge. Rollback: set it back to
+# false first, then roll global.imageTag back if needed.
 remoteControl:
   harnessRoutes:
-    enabled: false
+    enabled: true
 
 ui:
   tag: ""
