@@ -409,6 +409,35 @@ Make the agent token in the local env's UI (sign in at `http://localhost:18480` 
 `admin@amp.local` / `password`, then Settings › Remote control › Agent tokens). A dummy OpenRouter
 key is enough for the agent to come online; it needs a real one to answer.
 
+## Homelab Kubernetes (ArgoCD)
+
+Two always-online agents run on the homelab cluster in namespace `amp-agents`: `amp-agent-amp-v2`
+(AMP project 2, jacobsims214/amp) and `amp-agent-avware-website` (project 49,
+Lifestyle-Aviation-Systems/avware_website). Each is one release of the Helm chart
+[`v2/deploy/helm/amp-agent`](../deploy/helm/amp-agent/README.md), deployed by a hand-registered
+ArgoCD Application in [`v2/deploy/argocd/`](../deploy/argocd/), and uses `avware-general` on the
+Avware AI Gateway.
+
+Each agent needs a hand-made Secret with the keys `agent-token`, `git-token` and `gateway-key`.
+Create it from files or stdin, never from inline values:
+
+```sh
+<command that prints only the gateway key> | kubectl -n amp-agents create secret generic amp-agent-amp-v2 \
+  --from-file=agent-token=<file> --from-file=git-token=<file> --from-file=gateway-key=/dev/stdin
+kubectl apply -f v2/deploy/argocd/amp-agent-amp-v2.yaml
+```
+
+The full runbook is in the AMP KB, project 2: **`how-to/homelab-agent-containers.md`**. It covers:
+
+- creating the Secrets
+- registering the Applications (they track `main`)
+- approving each agent's browser in AMP (Sessions / My work) and sending the first prompt
+- upgrading the image tag
+- rotating the agent, gateway and GitHub tokens
+- rollback
+- the nightly 00:00–04:00 ET `avware-general` outage
+- troubleshooting: exit 64 is a config error, and not-ready during an AMP outage is expected
+
 ## Published images
 
 CI ([`agent-container.yml`](../../.github/workflows/agent-container.yml)) builds `linux/amd64` and
