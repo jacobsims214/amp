@@ -13,9 +13,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/simstech/amp-api/internal/authz"
@@ -302,15 +304,24 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 		writeErr(w, sessionEnded(nil))
 		return
 	}
-	if len(live.viewers) >= MaxViewers {
+	// A full session replaces the caller's own oldest viewer (#6413): a tab
+	// that stopped reading without closing its stream (a relay or harness
+	// hop, a sleeping laptop) keeps succeeding at keepalives, so without
+	// this its slots are held until the session ends. Another person's
+	// viewers are never replaced; with none of the caller's, it's a 429.
+	victim, err := live.viewerSlot(p.UserID)
+	if err != nil {
 		live.mu.Unlock()
-		writeErr(w, errf(429, "too_many_viewers", "this session already has %d viewers", MaxViewers).with("retry_after_s", 10))
+		writeErr(w, err)
 		return
 	}
 	if ok, wait := live.attaches.take(now); !ok {
 		live.mu.Unlock()
 		writeErr(w, errf(429, "rate_limited", "too many attaches; wait a moment").with("retry_after_s", retryAfter(wait)))
 		return
+	}
+	if victim != nil {
+		live.replaceViewer(victim) // the harness hears the count once st is in
 	}
 	live.updatePresence(now, rl.cfg.OfflineAfter)
 	live.evict(now)
@@ -345,17 +356,31 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 	if hasStart && start > live.acceptedThrough {
 		st.want = start // still ahead of the buffer: a gap can only show on the next event
 	}
-	live.viewers[st] = struct{}{}
+	live.addViewer(st, p.UserID)
 	live.tellHarnessViewers()
 	live.mu.Unlock()
 
+	if victim != nil {
+		rl.svc.RecordRemote(ctx, p, sess, service.RemoteAudit{Action: domain.AuditRemoteDetach, Op: "replaced"})
+	}
 	rl.svc.RecordRemote(ctx, p, sess, service.RemoteAudit{Action: domain.AuditRemoteAttach, Op: "attach"})
 	if _, err := rl.repo.TouchRemoteActivity(ctx, sess.ID); err != nil {
 		slog.Warn("recording remote activity failed", "session", sess.ID, "err", err)
 	}
 
+	rl.serveViewer(ctx, w, live, st, initial)
+}
+
+// serveViewer writes a viewer's stream: the retry hint, initial, then st's
+// frames until the stream is closed (replaced, ended), the client goes, or
+// its lifetime runs out (#6415). A lifetime end is a plain end of the
+// response, not a relay frame, so the browser reconnects and resumes from its
+// last seq. Whichever way it ends, st's viewer slot is freed.
+func (rl *Relay) serveViewer(ctx context.Context, w http.ResponseWriter, live *Live, st *stream, initial []frame) {
+	life := time.NewTimer(rl.viewerLifetime())
+	defer life.Stop()
 	out := rl.startSSE(w)
-	ok = out.raw("retry: 3000\n\n") == nil
+	ok := out.raw("retry: 3000\n\n") == nil
 	for _, f := range initial {
 		if !ok {
 			break
@@ -363,7 +388,7 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 		ok = out.write(f) == nil
 	}
 	if ok {
-		rl.pump(ctx, out, st)
+		rl.pump(ctx, out, st, life.C)
 	}
 
 	live.mu.Lock()
@@ -374,6 +399,16 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 	live.mu.Unlock()
 	st.close()
 	st.drain()
+}
+
+// viewerLifetime is one viewer stream's lifetime: ViewerLifetime less a
+// random part of ViewerLifetimeJitter.
+func (rl *Relay) viewerLifetime() time.Duration {
+	d, j := rl.cfg.ViewerLifetime, rl.cfg.ViewerLifetimeJitter
+	if j > 0 && j < d {
+		d -= rand.N(j)
+	}
+	return d
 }
 
 // pinLookup reads the relay's record of a device (remote_devices) for the

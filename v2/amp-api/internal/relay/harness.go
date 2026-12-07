@@ -435,7 +435,7 @@ func (rl *Relay) commandStream(w http.ResponseWriter, r *http.Request, sess *dom
 	live.mu.Unlock()
 	slog.Info("remote harness connected", "session", sess.ID)
 
-	rl.pump(ctx, rl.startSSE(w), st)
+	rl.pump(ctx, rl.startSSE(w), st, nil)
 
 	live.mu.Lock()
 	if live.harness == st {

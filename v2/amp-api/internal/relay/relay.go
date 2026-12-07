@@ -86,6 +86,17 @@ type Config struct {
 	// WriteTimeout bounds one write to a stream (30 s), so a client that
 	// stops reading can't hold its handler and queue forever.
 	WriteTimeout time.Duration
+	// ViewerLifetime caps how long one browser event stream stays open (20
+	// min, #6415). At the end the relay just closes the stream (no frame);
+	// the browser reconnects at once and resumes from its last seq. Without
+	// it, a stream a proxy or a relay switchover left half-open keeps
+	// succeeding at keepalives and holds its viewer slot for as long as the
+	// session lives.
+	ViewerLifetime time.Duration
+	// ViewerLifetimeJitter takes up to this much off each stream's lifetime
+	// at random (ViewerLifetime/10), so tabs opened together don't all
+	// reconnect together. Negative: none.
+	ViewerLifetimeJitter time.Duration
 }
 
 func (c *Config) defaults() {
@@ -121,6 +132,12 @@ func (c *Config) defaults() {
 	}
 	if c.WriteTimeout <= 0 {
 		c.WriteTimeout = 30 * time.Second
+	}
+	if c.ViewerLifetime <= 0 {
+		c.ViewerLifetime = 20 * time.Minute
+	}
+	if c.ViewerLifetimeJitter == 0 {
+		c.ViewerLifetimeJitter = c.ViewerLifetime / 10
 	}
 	if c.Cluster != nil && c.Node == "" {
 		c.Node = c.Cluster.ID()
@@ -457,8 +474,10 @@ func (s *sse) raw(text string) error {
 }
 
 // pump writes the stream's frames and a keepalive comment every interval
-// until the stream closes or the request goes away.
-func (rl *Relay) pump(ctx context.Context, out *sse, st *stream) {
+// until the stream closes, the request goes away or end fires (nil: never).
+// At end it returns at once: what's still queued has a seq and is replayed
+// when the client reconnects.
+func (rl *Relay) pump(ctx context.Context, out *sse, st *stream, end <-chan time.Time) {
 	ka := time.NewTicker(rl.cfg.Keepalive)
 	defer ka.Stop()
 	for {
@@ -485,6 +504,8 @@ func (rl *Relay) pump(ctx context.Context, out *sse, st *stream) {
 					return
 				}
 			}
+		case <-end:
+			return
 		case <-ctx.Done():
 			return
 		}
