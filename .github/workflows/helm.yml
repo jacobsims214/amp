@@ -6,6 +6,8 @@ name: Helm chart
 # hooks test checks envoy.inboundHooks: /api/hooks/ routed before /api with
 # ext_authz off, its timeout, and off means behind the login (AMP #2479).
 # Every rendered Envoy config is checked with `envoy --mode validate`.
+# The amp-agent chart (v2/deploy/helm/amp-agent) is linted and its security
+# shape pinned: no secret in env, *_FILE in the Secret mount (AMP #6392).
 
 on:
   pull_request:
@@ -36,6 +38,7 @@ jobs:
         run: |
           helm lint v2/deploy/helm/amp
           helm lint v2/deploy/helm/amp -f v2/deploy/helm/amp/values-production.yaml
+          helm lint --strict v2/deploy/helm/amp-agent -f v2/deploy/helm/amp-agent/values-example.yaml
       - name: PyYAML
         run: python3 -m pip install --user pyyaml
       - name: relay on/off template tests + envoy validate
@@ -48,3 +51,5 @@ jobs:
         run: python3 v2/deploy/helm/test_receipts_store_chart.py
       - name: production keeps no secret values in git (AMP #6381) template tests
         run: python3 v2/deploy/helm/test_prod_secrets_chart.py
+      - name: amp-agent chart (AMP #6391/#6392) security-shape template tests + mutation self-test
+        run: python3 v2/deploy/helm/test_amp_agent_chart.py --self-test

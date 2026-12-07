@@ -1,0 +1,16 @@
+# Example values (AMP #6391): the amp-v2 agent on the homelab cluster, avware-general via the
+# Avware AI Gateway. Contains no secret values: those live in the hand-made Secret `amp-agent-amp-v2`
+# (keys agent-token, git-token, gateway-key).
+image:
+  tag: "0.6.0"
+amp:
+  url: https://amp.simstech.cloud
+  projectId: 2
+  label: homelab-amp-v2
+git:
+  repoUrl: https://github.com/jacobsims214/amp.git
+  ref: main
+  userName: AMP Agent (homelab)
+  userEmail: amp-agent@simstech.cloud
+secret:
+  name: amp-agent-amp-v2
