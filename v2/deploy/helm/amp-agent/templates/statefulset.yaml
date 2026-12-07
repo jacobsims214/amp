@@ -27,7 +27,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        checksum/harness-config: {{ include "amp-agent.providerToml" . | sha256sum }}
+        # The whole harness ConfigMap (AMP_HARNESS_MODEL and the provider TOML): envFrom is read only
+        # at container start, so any change to it must roll the pod.
+        checksum/harness-config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

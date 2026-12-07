@@ -95,9 +95,10 @@ auth_command = {{ toJson (list "cat" $keyFile) }}
 {{- else if not (or $v.secret.keys.openrouterKey $v.secret.keys.anthropicKey) -}}
 {{- fail "amp-agent: provider.enabled is false: set secret.keys.openrouterKey or secret.keys.anthropicKey" -}}
 {{- end -}}
-{{- $forbidden := list "AMP_AGENT_TOKEN" "OPENROUTER_API_KEY" "ANTHROPIC_API_KEY" "GIT_TOKEN" "GH_TOKEN" "AMP_HARNESS_PROFILE" "AMP_HARNESS_DUMPABLE" "AMP_HARNESS_CONFIG_TOML" "AMP_HARNESS_MODEL" -}}
+{{- $forbidden := list "AMP_AGENT_TOKEN" "OPENROUTER_API_KEY" "ANTHROPIC_API_KEY" "GIT_TOKEN" "GH_TOKEN" "AMP_HARNESS_PROFILE" "AMP_HARNESS_DUMPABLE" "AMP_HARNESS_CONFIG_TOML" "AMP_HARNESS_MODEL" "AMP_HARNESS_TRUST_REPO" -}}
 {{- range $v.extraEnv -}}
 {{- if hasKey . "valueFrom" }}{{ fail (printf "amp-agent: extraEnv %s uses valueFrom; secrets must be mounted files (*_FILE), never env" .name) }}{{ end -}}
+{{- if eq .name "AMP_HARNESS_TRUST_REPO" }}{{ fail "amp-agent: extraEnv must not set AMP_HARNESS_TRUST_REPO (it would let a repo's role settings override the provider.model lock)" }}{{ end -}}
 {{- if has .name $forbidden }}{{ fail (printf "amp-agent: extraEnv must not set %s" .name) }}{{ end -}}
 {{- if regexMatch "(?i)(_KEY|_TOKEN|_SECRET|_PASSWORD)$" .name }}{{ fail (printf "amp-agent: extraEnv %s looks like a secret; mount it as a file instead" .name) }}{{ end -}}
 {{- end -}}

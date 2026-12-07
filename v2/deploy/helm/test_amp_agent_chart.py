@@ -20,6 +20,7 @@ This test pins down, for the default example values and a few variants:
 - The harness ConfigMap sets AMP_HARNESS_MODEL, and its TOML parses and has no
   [models], [roles.*] or [server] table.
 - The render guards refuse secrets in extraEnv.
+- A provider.model change alone changes the pod's harness-config checksum.
 
 `--self-test` copies the chart, moves the agent token into env via
 secretKeyRef in the copy's template, and asserts the checks above catch it
@@ -249,6 +250,22 @@ def test_variants():
     expect_ok("extraEnv", render("--set", "extraEnv[0].name=RUST_LOG", "--set", "extraEnv[0].value=info"))
 
 
+def harness_checksum(docs):
+    return of_kind(docs, "StatefulSet")[0]["spec"]["template"]["metadata"]["annotations"].get("checksum/harness-config")
+
+
+def model_change_rolls_pod(chart=CHART):
+    """Two renders differing only in provider.model (both declared) must differ in the pod checksum (AMP #6400)."""
+    alt = ("--set", "provider.models.avware-alt.context_window=131072")
+    a = harness_checksum(render(*alt, chart=chart))
+    b = harness_checksum(render(*alt, "--set", "provider.model=avware-alt", chart=chart))
+    return a is not None and a != b
+
+
+def test_checksum():
+    check(model_change_rolls_pod(), "checksum/harness-config does not change when only provider.model changes")
+
+
 def test_guards():
     cases = [
         (("--set", "extraEnv[0].name=FOO", "--set", "extraEnv[0].valueFrom.secretKeyRef.name=s",
@@ -257,6 +274,8 @@ def test_guards():
         (("--set", "extraEnv[0].name=GH_TOKEN", "--set", "extraEnv[0].value=x"), "must not set GH_TOKEN"),
         (("--set", "extraEnv[0].name=MY_API_KEY", "--set", "extraEnv[0].value=x"), "looks like a secret"),
         (("--set", "extraEnv[0].name=AMP_HARNESS_MODEL", "--set", "extraEnv[0].value=x"), "must not set AMP_HARNESS_MODEL"),
+        (("--set", "extraEnv[0].name=AMP_HARNESS_TRUST_REPO", "--set", "extraEnv[0].value=1"),
+         "must not set AMP_HARNESS_TRUST_REPO"),
         (("--set", "image.tag=latest"), "not latest"),
         (("--set", "secret.name="), "secret.name is required"),
         (("--set", "amp.url=http://amp.example"), "must be https"),
@@ -319,10 +338,18 @@ def self_test():
         errs = invariant_failures(render(chart=chart))
         check(any("not a subdirectory" in e for e in errs), f"self-test: AMP_WORKSPACE at the mount root not detected; got {errs}")
 
+        # The old checksum: providerToml only, blind to AMP_HARNESS_MODEL (AMP #6400).
+        ck = '{{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}'
+        assert ck in src, "self-test: checksum annotation not found in statefulset.yaml"
+        with open(sts_path, "w") as f:
+            f.write(src.replace(ck, '{{ include "amp-agent.providerToml" . | sha256sum }}', 1))
+        check(not model_change_rolls_pod(chart), "self-test: providerToml-only checksum not detected")
+
 
 def main():
     test_example_render()
     test_variants()
+    test_checksum()
     test_guards()
     if "--self-test" in sys.argv[1:]:
         self_test()
