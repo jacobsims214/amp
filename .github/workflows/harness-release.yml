@@ -81,26 +81,41 @@ jobs:
   # --uninstall, --preset passthrough, no-TTY output, and the setup handoff on a pseudo-terminal
   # (scripts/pty-run.py, python3 from the runner image). Linux also runs install.sh inside distro
   # containers: Debian slim (no curl/wget), Ubuntu with wget only, glibc 2.31 and Alpine (refused).
+  #
+  # Linux leg: required. `build` needs it, so a red Linux installer test stops package/publish.
   install-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: install-test (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: shellcheck
-        if: runner.os == 'Linux'
         run: shellcheck -s sh v2/harness/install.sh v2/harness/scripts/package.sh v2/harness/scripts/render-formula.sh v2/harness/scripts/test-install.sh v2/harness/scripts/test-install-distros.sh
       - name: installer tests
         run: |
           python3 --version
           v2/harness/scripts/test-install.sh
       - name: installer on Linux distributions (docker)
-        if: runner.os == 'Linux'
         run: v2/harness/scripts/test-install-distros.sh
 
+  # macOS leg: non-blocking (#6403). GitHub's macOS arm64 runner shortages have cancelled this job
+  # before it ever got a runner, and as a leg of the required matrix that skipped build/package/
+  # publish (harness-v0.6.0). It is now its own job that nothing `needs`: a real failure still shows
+  # red on the run and the PR, but it cannot skip or stop the release chain. Its result is not
+  # checked by `gate` either. timeout-minutes counts from runner pickup, not queue time.
+  # The darwin *builds* (build matrix below) are still required.
+  install-test-macos:
+    name: install-test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: installer tests
+        run: |
+          python3 --version
+          v2/harness/scripts/test-install.sh
+
+  # Needs only the Linux installer test; install-test-macos is deliberately left out (#6403).
   build:
     needs: install-test
     strategy:
@@ -222,7 +237,8 @@ jobs:
   # harness-v* tags only: the tagged commit must have passed `Harness` and `Harness smoke`. Waits
   # for runs in progress, dispatches a workflow that has no run on GITHUB_SHA, and fails closed:
   # a failed/cancelled run, a timeout, or repeated API errors fail the job and so block `publish`.
-  # Runs alongside install-test/build; only publish waits on it.
+  # Runs alongside install-test/build; only publish waits on it. install-test-macos is not part
+  # of the gate or of publish's needs (#6403).
   gate:
     if: startsWith(github.ref, 'refs/tags/harness-v')
     runs-on: ubuntu-latest
