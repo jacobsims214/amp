@@ -12,8 +12,8 @@ boundary is its Envoy.
 The remote control harness API (/harness/, AMP #6251, #6313) is the same
 kind of route: bearer tokens checked by amp-api, so ext_authz is off. It goes
 to amp-api's MCP listener and only renders with
-remoteControl.harnessRoutes.enabled, which values-production.yaml keeps off
-until the images that serve it are live (protocol.md 13.1 step 4).
+remoteControl.harnessRoutes.enabled, which values-production.yaml turns on
+now that the images that serve it are live (protocol.md 13.1 step 4, #6377).
 
 Usage (needs helm, PyYAML, and the valkey subchart in deploy/helm/amp/charts):
 
@@ -135,12 +135,13 @@ def main():
         "relay-on": test(["--set", "relay.enabled=true"], "relay-on"),
         "timeout": None,
         "off": test(["--set", "envoy.inboundHooks.enabled=false"], "off", enabled=False),
-        # #6313: the /harness/ route is off in production until the images
-        # are live, and off whenever the switch is.
+        # #6313/#6377: the /harness/ route is on in production now that the
+        # images are live, and off whenever the switch is (the rollback).
         "harness-off": test(["--set", "remoteControl.harnessRoutes.enabled=false"], "harness-off", harness=False),
-        "production": test(["-f", os.path.join(CHART, "values-production.yaml")], "production", harness=False),
-        "production-harness-on": test(["-f", os.path.join(CHART, "values-production.yaml"),
-                                       "--set", "remoteControl.harnessRoutes.enabled=true"], "production-harness-on"),
+        "production": test(["-f", os.path.join(CHART, "values-production.yaml")], "production"),
+        "production-harness-off": test(["-f", os.path.join(CHART, "values-production.yaml"),
+                                        "--set", "remoteControl.harnessRoutes.enabled=false"],
+                                       "production-harness-off", harness=False),
     }
     _, docs = render("--set", "envoy.inboundHooks.timeout=30s")
     _, listeners = amp_routes(envoy_config(docs))
