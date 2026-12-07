@@ -452,7 +452,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
           (audit F6 — the inset used to live only on the status line). */}
       <Composer disabled={composerDisabled} disabledReason={disabledReason} busy={busy} queued={state.queue.length}
         online={online && canSign} onSend={sendPrompt} onStop={stop} safeArea={keyboard !== null}
-        commands={commands} onSlash={sendSlash} onLocal={showLocal} host={host} historyLoading={waitingForHistory}
+        commands={commands} onSlash={sendSlash} onLocal={showLocal} host={sessionName(named)} historyLoading={waitingForHistory}
         attach={attach} />
       {!keyboard && (
         <div className="pb-[env(safe-area-inset-bottom)] bg-surface-2">

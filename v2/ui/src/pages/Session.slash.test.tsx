@@ -45,6 +45,27 @@ describe('Session page: slash commands against the fake harness (#6267)', () => 
     expect(await screen.findByText('/usage (from Chrome on macOS)')).toBeInTheDocument()
   })
 
+  it('heads the menu with the session label, not the host, when one is set (#6362)', async () => {
+    const relay = new MockRelay({ seed: true, slash: true, stepMs: 150, label: 't6295-serve-label' })
+    renderWith(relay)
+    const user = userEvent.setup()
+    const box = await screen.findByLabelText('Message')
+    await waitFor(() => expect(box).toBeEnabled())
+    await user.type(box, '/')
+    expect(await screen.findByText('Runs on t6295-serve-label')).toBeInTheDocument()
+    expect(screen.queryByText('Runs on jacobs-mbp')).not.toBeInTheDocument()
+  })
+
+  it('falls back to the host in the menu heading when the label is empty (#6362)', async () => {
+    const relay = new MockRelay({ seed: true, slash: true, stepMs: 150, label: '' })
+    renderWith(relay)
+    const user = userEvent.setup()
+    const box = await screen.findByLabelText('Message')
+    await waitFor(() => expect(box).toBeEnabled())
+    await user.type(box, '/')
+    expect(await screen.findByText('Runs on jacobs-mbp')).toBeInTheDocument()
+  })
+
   it('sends plain text as a prompt, unchanged', async () => {
     const relay = new MockRelay({ seed: true, slash: true, stepMs: 150 })
     renderWith(relay)

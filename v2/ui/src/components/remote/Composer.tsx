@@ -205,7 +205,7 @@ export interface ComposerProps {
   onSlash?: (body: SlashBody, text: string) => void
   /** Shows output this page made itself (`/help`). */
   onLocal?: (text: string, output: string) => void
-  /** The laptop's name, for the menu's "Runs on …" label. */
+  /** The session's display name (`sessionName`: its label, else the host), for the menu's "Runs on …" heading (#6362). */
   host?: string | null
   /** The latest history page is still coming: the box works meanwhile (mockup "Loading history"). */
   historyLoading?: boolean
