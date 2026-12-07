@@ -1799,6 +1799,14 @@ a different credential that they accept.
   shape is redacted (`redact.rs`). Passing the token in a file instead doesn't close this (the same user can read the
   file); the fix is to make the harness non-dumpable on Linux (`prctl(PR_SET_DUMPABLE, 0)` at start), which hides
   `/proc/<pid>/environ` from processes without `CAP_SYS_PTRACE`.
+  For readers that do have `CAP_SYS_PTRACE` (root in a `--pid=container:` sidecar), the harness also scrubs the
+  initial environment block on Linux/glibc (#6356): `/proc/<pid>/environ` is read live from the process's original
+  env strings, so before removing the token `take_agent_token` zeroes every variable's value bytes in place (through
+  glibc's `environ`) and sets each variable again, which leaves glibc a heap copy. The process's environment is
+  unchanged; `/proc/<pid>/environ` shows only `NAME=` entries, so neither the token nor `AMP_TOKEN` nor a model key
+  is there. Such a reader can still read the process's memory, where the token necessarily lives; that is accepted
+  (Docker drops `CAP_SYS_PTRACE`; never add it to the agent container). Not done on non-glibc Linux (musl) or other
+  systems.
 
 #### 8.4.4 Revocation and expiry
 

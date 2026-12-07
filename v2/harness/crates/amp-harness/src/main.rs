@@ -230,8 +230,50 @@ impl ServerArgs {
 /// 8.4.3, #6278), so no child process can inherit it, even one started past the secret-env
 /// filters. Must run before the tokio runtime (or any other thread) exists: `remove_var` is only
 /// sound while this process is single-threaded.
+///
+/// Linux (glibc) also scrubs the initial environment block (#6356). `/proc/<pid>/environ` is read
+/// live from the process's original env strings, and `remove_var` only unlinks a pointer, so a
+/// root + CAP_SYS_PTRACE reader (past [`harden_process`]) would still see AMP_AGENT_TOKEN, model
+/// keys and AMP_TOKEN there. So every variable's value bytes are zeroed in place and the variable
+/// is set again, which makes glibc keep a heap copy instead: the process's environment is
+/// unchanged, but `/proc/<pid>/environ` shows only `NAME=` with no values.
 #[allow(unsafe_code)]
 fn take_agent_token() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // Every name glibc's setenv accepts again, first occurrence only (what getenv returns).
+        let mut saved: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            let name = k.as_bytes();
+            if !name.is_empty() && !name.contains(&b'=') && !saved.iter().any(|(s, _)| *s == k) {
+                saved.push((k, v));
+            }
+        }
+        // SAFETY: called first thing in `main`, before the tokio runtime, any thread or any child
+        // process is started, so nothing reads or writes the environment concurrently. `environ`
+        // is glibc's NULL-terminated array of NUL-terminated strings; each write stays inside one
+        // string (after its first `=`, before its NUL), so every string stays a valid C string.
+        unsafe {
+            let mut entry = nix::libc::environ;
+            while !entry.is_null() && !(*entry).is_null() {
+                let s = *entry;
+                let bytes = std::slice::from_raw_parts_mut(s.cast::<u8>(), nix::libc::strlen(s));
+                // Same split as std's parser: a name never starts at a leading '='. Entries whose
+                // name couldn't be set again (see `saved`) are left alone.
+                if bytes.first().is_some_and(|&b| b != b'=')
+                    && let Some(eq) = bytes.iter().position(|&b| b == b'=')
+                    && saved.iter().any(|(k, _)| k.as_bytes() == &bytes[..eq])
+                {
+                    bytes[eq + 1..].fill(0);
+                }
+                entry = entry.add(1);
+            }
+            for (k, v) in &saved {
+                std::env::set_var(k, v);
+            }
+        }
+    }
     let value = std::env::var(amp_mcp::ENV_AGENT_TOKEN).ok();
     if std::env::var_os(amp_mcp::ENV_AGENT_TOKEN).is_some() {
         // SAFETY: called first thing in `main`, before the tokio runtime, any thread or any

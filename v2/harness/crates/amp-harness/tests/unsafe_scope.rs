@@ -1,6 +1,6 @@
 //! The workspace sets `unsafe_code = "deny"`, not `forbid`, for one reason only: amp-harness
 //! `main.rs::take_agent_token` removes AMP_AGENT_TOKEN from the environment (protocol.md 8.4.3,
-//! #6278). amp-core, amp-mcp and amp-tui forbid it at their crate roots, but amp-harness can't (it's
+//! #6278) and, on Linux/glibc, zeroes the values in the initial environ block (#6356). amp-core, amp-mcp and amp-tui forbid it at their crate roots, but amp-harness can't (it's
 //! a bin crate, and a root `forbid` would reject that one `allow`). This test pins the exception:
 //! exactly one `allow`/`expect` of `unsafe_code` in any `.rs` file under `crates/`, and it sits in
 //! amp-harness `src/main.rs` (#6330).
