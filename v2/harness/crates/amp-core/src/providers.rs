@@ -594,6 +594,8 @@ pub struct ConfiguredProvider {
     base_url: String,
     api: ProviderApi,
     query: BTreeMap<String, String>,
+    /// First backoff of a stream-cut retry ([`STREAM_RETRY_BASE`]; tests shorten it).
+    stream_retry_base: Duration,
 }
 
 impl ConfiguredProvider {
@@ -613,7 +615,14 @@ impl ConfiguredProvider {
             base_url: config.base_url.clone(),
             api: config.api,
             query: config.query.clone(),
+            stream_retry_base: STREAM_RETRY_BASE,
         }
+    }
+
+    /// The first stream-cut retry backoff (doubled each retry). For tests.
+    pub fn with_stream_retry_base(mut self, base: Duration) -> Self {
+        self.stream_retry_base = base;
+        self
     }
 
     pub fn timeouts(&self) -> Timeouts {
@@ -809,25 +818,181 @@ impl Provider for ConfiguredProvider {
             messages,
             tools: ctx.tools.clone(),
         };
+        let attempt = Attempt {
+            sender: self.sender(),
+            tokens: self.tokens.clone(),
+            text_tool_calls: self.text_tool_calls,
+            model: model.clone(),
+            ctx,
+            opts,
+        };
+        retry_stream_cuts(attempt, self.stream_retry_base)
+    }
+}
+
+/// One complete request: send (with token auth when configured), stall guard, tool-call scrub.
+/// Each stream-cut retry runs a new one, so the scrub's state starts fresh too.
+struct Attempt {
+    sender: Sender,
+    tokens: Option<Arc<crate::provider_auth::TokenSource>>,
+    text_tool_calls: bool,
+    model: Model,
+    ctx: Context,
+    opts: SimpleStreamOptions,
+}
+
+impl Attempt {
+    async fn run(&self) -> AssistantMessageEventStream {
         let guarded = match &self.tokens {
             Some(tokens) => {
                 send_with_tokens(
-                    self.sender(),
+                    self.sender.clone(),
                     Arc::clone(tokens),
-                    model.clone(),
-                    ctx.clone(),
-                    opts,
+                    self.model.clone(),
+                    self.ctx.clone(),
+                    self.opts.clone(),
                 )
                 .await
             }
-            None => self.sender().send(model, &ctx, &opts).await,
+            None => self.sender.send(&self.model, &self.ctx, &self.opts).await,
         };
         if self.text_tool_calls {
-            crate::text_tool_calls::scrub_stream(guarded, ctx.tools.clone())
+            crate::text_tool_calls::scrub_stream(guarded, self.ctx.tools.clone())
         } else {
             crate::text_tool_calls::repair_stream(guarded)
         }
     }
+}
+
+/// How many times a request whose stream was cut mid-response is sent again (#6420).
+pub const STREAM_RETRIES: u32 = 3;
+/// The first stream-cut backoff; each retry doubles it (1 s, 2 s, 4 s), plus up to 25% jitter.
+pub const STREAM_RETRY_BASE: Duration = Duration::from_secs(1);
+
+/// Whether a stream's error is a transport failure in the middle of the response (#6420): the
+/// connection was reset or closed (TLS close_notify missing, EOF, h2 GOAWAY / RST_STREAM) while
+/// rpi read the SSE body, the stream ended before its final event, or it went idle past
+/// `stream_idle_timeout_secs`. Such a turn ran no tool call (tools run after the stream ends), so
+/// sending the same request again is safe.
+///
+/// Never an `http error …`: rpi already retried the request up to its response headers, and a
+/// 4xx is the request's own fault. Content errors (a body that doesn't parse) are not transport
+/// failures and are not retried either.
+pub fn is_stream_cut(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.starts_with("http error") || lower.starts_with("auth error") {
+        return false;
+    }
+    const CUT: &[&str] = &[
+        // rpi's SseEventStream: any error reading the body (reset, EOF, close_notify, h2 GOAWAY).
+        "error reading sse body",
+        // The body ended cleanly but before the last event.
+        "stream ended before message_stop",
+        "stream ended without finish_reason",
+        // Our stall guard, mid-stream only (`header_timeout_secs` is rpi's to retry).
+        "stream_idle_timeout_secs",
+        // The same failures as other layers word them.
+        "connection reset",
+        "connection closed before message completed",
+        "unexpected-eof",
+        "unexpected eof",
+        "close_notify",
+        "goaway",
+        "rst_stream",
+        "broken pipe",
+    ];
+    CUT.iter().any(|p| lower.contains(p))
+}
+
+/// The backoff before stream-cut retry `n` (1-based): `base * 2^(n-1)` plus up to 25% jitter.
+fn stream_retry_delay(base: Duration, n: u32) -> Duration {
+    let delay = base.saturating_mul(1u32 << n.saturating_sub(1).min(16));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default();
+    let jitter_ms = (delay.as_millis() as u64 / 4).max(1);
+    delay + Duration::from_millis(u64::from(nanos) % jitter_ms)
+}
+
+/// Run `attempt`, and when its stream is cut mid-response ([`is_stream_cut`]) send it again, up
+/// to [`STREAM_RETRIES`] times, with backoff; then the last error goes out as before (#6420).
+///
+/// The consumer sees one message: the retry's `Start` is dropped (rpi-agent keeps one slot for
+/// it), and before the retry's events one update with an empty partial says the cut attempt's
+/// output is gone, so snapshot viewers (the TUI) clear it and [`crate::chat_event::ChatMapper`]
+/// ends that message instead of appending the retry's text to it.
+fn retry_stream_cuts(attempt: Attempt, base: Duration) -> AssistantMessageEventStream {
+    let (mut producer, consumer) = create_assistant_message_event_stream();
+    tokio::spawn(async move {
+        let signal = attempt.opts.signal.clone();
+        let mut retries = 0u32;
+        let mut started = false;
+        loop {
+            let mut stream = attempt.run().await;
+            let mut cut = None;
+            while let Some(event) = stream.next().await {
+                if let AssistantMessageEvent::Error { error, .. } = &event
+                    && retries < STREAM_RETRIES
+                    && !signal.is_cancelled()
+                    && error.stop_reason == StopReason::Error
+                    && error.error_message.as_deref().is_some_and(is_stream_cut)
+                {
+                    cut = Some(event);
+                    break;
+                }
+                if matches!(event, AssistantMessageEvent::Start { .. }) {
+                    if started {
+                        continue;
+                    }
+                    started = true;
+                }
+                let terminal = event.is_terminal();
+                if !producer.push(event) || terminal {
+                    return;
+                }
+            }
+            let Some(cut) = cut else { return };
+            retries += 1;
+            let delay = stream_retry_delay(base, retries);
+            if let AssistantMessageEvent::Error { error, .. } = &cut {
+                let why =
+                    crate::provider_error::redact(error.error_message.as_deref().unwrap_or(""));
+                tracing::warn!(
+                    provider = %attempt.sender.id,
+                    model = %attempt.model.id,
+                    retry = retries,
+                    max_retries = STREAM_RETRIES,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %why,
+                    "model stream cut mid-response; sending the request again"
+                );
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = signal.cancelled() => {
+                    producer.push(cut);
+                    return;
+                }
+            }
+            if started {
+                let empty = AssistantMessage::empty(
+                    attempt.model.api.clone(),
+                    &attempt.sender.id,
+                    attempt.model.id.clone(),
+                    now_ms(),
+                );
+                let reset = AssistantMessageEvent::TextStart {
+                    content_index: 0,
+                    partial: Arc::new(empty),
+                };
+                if !producer.push(reset) {
+                    return;
+                }
+            }
+        }
+    });
+    consumer
 }
 
 /// The history to send without the tool calls no provider accepts (#2203): an assistant tool call
