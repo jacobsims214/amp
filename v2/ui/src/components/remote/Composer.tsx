@@ -357,6 +357,8 @@ export function Composer({ disabled, disabledReason, busy, queued = 0, online, o
 
   const clear = () => { setText(''); setProblem(null); setOffer(null) }
   const sendPrompt = (t: string) => {
+    // A held box (offline, reconnecting…) sends nothing and keeps its draft (#6366).
+    if (disabled) return
     const tray = chipsRef.current
     if (tray.some(c => c.status === 'failed')) { setProblem('Retry or remove the file that failed first.'); return }
     if (tray.some(c => c.status !== 'ready')) { setProblem('Wait for the files to finish uploading.'); return }
@@ -370,6 +372,7 @@ export function Composer({ disabled, disabledReason, busy, queued = 0, online, o
     clear()
   }
   const submit = () => {
+    if (disabled) return
     setOffer(null)
     const intent = commands && onSlash ? slashIntent(text, commands) : { kind: 'prompt' as const }
     switch (intent.kind) {

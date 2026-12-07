@@ -18,7 +18,7 @@
  * never as HTML.
  */
 import { useEffect, useId, useRef, useState } from 'react'
-import { Check, ChevronRight, ChevronUp, File as FileIcon, Image as ImageIcon, Loader2, Minus, ShieldAlert, TriangleAlert, X } from 'lucide-react'
+import { Check, ChevronRight, ChevronUp, File as FileIcon, Image as ImageIcon, Loader2, Minus, RotateCcw, ShieldAlert, TriangleAlert, X } from 'lucide-react'
 import { composing, useDialogFocus } from '../../hooks/useDialogFocus'
 import { SafeMarkdown } from './SafeMarkdown'
 import { formatCost, sessionTokens, type Block, type Outgoing, type Totals, type TranscriptItem } from '../../remote/session'
@@ -302,15 +302,25 @@ const OUT_LABEL: Record<Outgoing['state'], string> = {
   refused: 'Not sent', no_answer: 'No answer from the laptop', failed: 'Not sent',
 }
 
-/** Our own prompts that the transcript doesn't show yet. Queued ones live in the queue strip. */
-export function OutgoingRow({ out }: { out: Outgoing }) {
+/**
+ * Our own prompts that the transcript doesn't show yet. Queued ones live in the queue strip. A prompt
+ * that certainly never ran offers Send again (mockup 238 v1 "Send error", #6366); one the relay may
+ * have taken (no answer from the laptop, or a network failure still being checked) does not.
+ */
+export function OutgoingRow({ out, onResend }: { out: Outgoing; onResend?: (seq: number) => void }) {
   const bad = out.state === 'refused' || out.state === 'failed' || out.state === 'no_answer'
+  const again = !!onResend && !!out.resendable && (out.state === 'refused' || out.state === 'failed')
   return (
     <div className="flex flex-col items-end" data-testid="outgoing">
       {out.text && <div className={`max-w-[min(85%,680px)] px-3 py-2 ${out.op === 'slash' ? 'font-mono text-[13px]' : 'text-[14px]'} leading-6 whitespace-pre-wrap break-words border ${bad ? 'border-danger bg-surface text-ink' : 'border-line-str bg-surface-3 text-ink-2'}`}>{out.text}</div>}
-      <span className={`text-[11px] mt-1 ${bad ? 'text-danger-ink' : 'text-ink-3'}`}>
-        {out.op === 'stop' ? 'Stop: ' : out.op === 'detach' ? 'Disconnect: ' : ''}{bad && out.problem ? out.problem : OUT_LABEL[out.state]}
+      <span className={`text-[11px] mt-1 max-w-[min(85%,680px)] text-right ${bad ? 'text-danger-ink' : 'text-ink-3'}`} role={again ? 'alert' : undefined}>
+        {out.op === 'stop' ? 'Stop: ' : out.op === 'detach' ? 'Disconnect: ' : ''}{bad && out.problem ? out.problem : OUT_LABEL[out.state]}{again && ' Nothing ran.'}
       </span>
+      {again && (
+        <button type="button" className="amp-btn amp-btn-sm mt-1.5 min-h-9" onClick={() => onResend(out.seq)} data-testid="send-again">
+          <RotateCcw size={13} aria-hidden="true" />Send again
+        </button>
+      )}
     </div>
   )
 }

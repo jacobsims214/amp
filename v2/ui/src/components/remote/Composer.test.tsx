@@ -168,3 +168,25 @@ describe('Composer: plain text is unaffected (#6267)', () => {
     expect(screen.getByLabelText('Message')).toBeEnabled()
   })
 })
+
+describe('Composer: a held box keeps its draft (#6366, mockup 238 v1 "Reconnecting")', () => {
+  it('keeps the typed draft while disabled and sends it once enabled again', async () => {
+    const { user, box, onSend, rerender } = renderComposer({ commands: null })
+    await user.type(box, 'Also add a test for the ring expiry')
+    const held = 'Reconnecting to AMP… your draft is kept; send it once the link is back.'
+    rerender(<Composer disabled disabledReason={held} busy={false} online onSend={onSend} onStop={vi.fn()} />)
+    expect(box).toBeDisabled()
+    expect(box).toHaveValue('Also add a test for the ring expiry')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    expect(screen.getByTestId('composer-reason')).toHaveTextContent(held)
+    fireEvent.submit(box.closest('form')!)
+    // Submitting a held box sends nothing and keeps the draft.
+    expect(box).toHaveValue('Also add a test for the ring expiry')
+    rerender(<Composer disabled={false} disabledReason={null} busy={false} online onSend={onSend} onStop={vi.fn()} />)
+    expect(box).toHaveValue('Also add a test for the ring expiry')
+    await user.type(box, '{Enter}')
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(onSend).toHaveBeenCalledWith('Also add a test for the ring expiry')
+    expect(box).toHaveValue('')
+  })
+})

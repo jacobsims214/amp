@@ -14,7 +14,7 @@ import { MOCK_SESSION_ID, MockRelay, mockCrypto, mockTransport, workerScene } fr
 import parityStream from '../remote/mock/parityStream.json'
 import { loadVectors } from '../test/vectors'
 import type { Me } from '../types'
-import type { ChatEvent, SessionDetail, SessionStatus } from '../remote/types'
+import type { ChatEvent, CommandEnvelope, SessionDetail, SessionStatus } from '../remote/types'
 
 // The fake harness streams on real timers. 20s, above the suite's 15s: one test
 // here chains several 5s async-util waits and overran 10s on a loaded machine (AMP #6210).
@@ -314,6 +314,82 @@ describe('Session page', () => {
     expect(calls).toEqual([null, 3]) // hello was 1, the notice 2
     await screen.findByText('Laptop online')
     expect(screen.getAllByText('before the drop')).toHaveLength(1) // replayed events aren't drawn twice
+  })
+
+  it('while reconnecting the box is held with the draft kept, and sends once the link is back (#6366)', async () => {
+    const user = userEvent.setup()
+    const { relay, deps } = mockSession({ seed: false })
+    let drop: EventStreamHandlers | null = null
+    let holding = false
+    let release: (() => void) | null = null
+    const inner = deps.transport
+    const transport: RelayTransport = { ...inner, openEvents: (id, from, h) => {
+      drop = h
+      if (holding) { release = () => { inner.openEvents(id, from, h) }; return () => {} }
+      return inner.openEvents(id, from, h)
+    } }
+    renderSession({ ...deps, transport })
+    await screen.findByText('Laptop online')
+    const box = screen.getByLabelText('Message')
+    await user.type(box, 'Also add a test for the ring expiry')
+    holding = true
+    act(() => drop!.onClose())
+    await screen.findByText('Reconnecting…')
+    expect(box).toBeDisabled()
+    expect(box).toHaveValue('Also add a test for the ring expiry')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    expect(screen.getByTestId('composer-reason')).toHaveTextContent('your draft is kept')
+    await waitFor(() => expect(release).not.toBeNull(), { timeout: 3000 })
+    expect(relay.received).toHaveLength(0)
+    act(() => release!())
+    await screen.findByText('Laptop online')
+    await waitFor(() => expect(box).toBeEnabled())
+    expect(box).toHaveValue('Also add a test for the ring expiry')
+    await user.type(box, '{Enter}')
+    await waitFor(() => expect(relay.received.map(c => c.op)).toEqual(['prompt']))
+    expect(relay.received[0].body).toMatchObject({ text: 'Also add a test for the ring expiry' })
+  })
+
+  it('a send that never reached the relay offers Send again: the same text, once, as a fresh signed command (#6366)', async () => {
+    const user = userEvent.setup()
+    const { relay, deps } = mockSession({ seed: false })
+    const posted: CommandEnvelope[] = []
+    const inner = deps.transport
+    renderSession({ ...deps, transport: { ...inner, postCommand: async (id, env) => { posted.push(env); return inner.postCommand(id, env) } } })
+    await screen.findByText('Laptop online')
+    relay.online = false // the relay refuses it (409 harness_offline): it never ran
+    await user.type(screen.getByLabelText('Message'), 'push it and open the PR{Enter}')
+    const again = await screen.findByRole('button', { name: 'Send again' })
+    expect(screen.getByText(/Nothing ran\./)).toBeInTheDocument()
+    expect(screen.getByLabelText('Message')).toHaveValue('')
+    relay.online = true
+    await user.click(again)
+    await waitFor(() => expect(relay.received.map(c => c.op)).toEqual(['prompt']))
+    expect(screen.queryByRole('button', { name: 'Send again' })).toBeNull()
+    expect(posted).toHaveLength(2)
+    const [first, second] = posted
+    expect(second.body).toMatchObject({ text: 'push it and open the PR' })
+    expect(second.seq).toBeGreaterThan(first.seq)
+    expect(second.nonce).not.toEqual(first.nonce)
+    expect((second.body as { client_msg_id: string }).client_msg_id).not.toEqual((first.body as { client_msg_id: string }).client_msg_id)
+    await screen.findByText(/You said: "push it and open the PR"/, undefined, { timeout: 5000 })
+    expect(relay.received).toHaveLength(1)
+  })
+
+  it('a send whose answer was lost on the network never offers Send again once the laptop took it (#6366)', async () => {
+    const user = userEvent.setup()
+    const { relay, deps } = mockSession({ seed: false })
+    const inner = deps.transport
+    let lose = true
+    renderSession({ ...deps, transport: { ...inner, postCommand: async (id, env) => {
+      await inner.postCommand(id, env) // the relay took it…
+      if (lose) { lose = false; throw new TypeError('Failed to fetch') } // …but the reply never came back
+    } } })
+    await screen.findByText('Laptop online')
+    await user.type(screen.getByLabelText('Message'), 'run the tests{Enter}')
+    await screen.findByText(/You said: "run the tests"/, undefined, { timeout: 5000 })
+    expect(screen.queryByRole('button', { name: 'Send again' })).toBeNull()
+    expect(relay.received).toHaveLength(1)
   })
 
   it('Disconnect sends a signed detach, then ends the session', async () => {

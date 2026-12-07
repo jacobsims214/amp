@@ -53,6 +53,11 @@ export interface Outgoing {
   problem: string | null
   /** An `answer` (5.9.4): the question it answers, so its card shows sending / refused. */
   question_id?: string
+  /** A prompt that certainly never ran (refused, or never accepted by the relay): it offers Send again (#6366). */
+  resendable?: boolean
+  /** A prompt whose POST failed on the network: the relay may have taken it. It becomes resendable only
+   *  after the event stream has been live for the ack timeout with no answer for its seq (#6366). */
+  unsure?: boolean
 }
 
 /** A question this device answered and the harness took (`ack` done), until the question closes. */
@@ -154,6 +159,8 @@ export type SessionAction =
   | { type: 'outgoing'; out: Outgoing }
   | { type: 'outgoing_update'; seq: number; patch: Partial<Outgoing> }
   | { type: 'outgoing_timeout'; seq: number }
+  /** A row given up for Send again (#6366): the resend is a new row under a new seq. */
+  | { type: 'outgoing_remove'; seq: number }
   | { type: 'ended'; reason: string }
   /** The harness's seq went back (5.7 step 8, #6304): `seq` is the resetting hello's, applied next. */
   | { type: 'seq_reset'; seq: number; ts: number }
@@ -423,7 +430,7 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
         ? [{ kind: 'command' as const, key: nextKey('c'), text: out.text ?? `/${b.op}`, output: b.output, at: env.ts }] : []
       if (out?.op === 'answer' && out.question_id && b.result === 'done') return applyAnswered(base, out, env.ts, b.ref.seq)
       return { ...base, items: printed.length ? [...base.items, ...printed] : base.items, outgoing: base.outgoing.map(o => o.seq === b.ref.seq
-        ? { ...o, state: b.result, prompt_id: b.prompt_id ?? o.prompt_id, problem: null } : o)
+        ? { ...o, state: b.result, prompt_id: b.prompt_id ?? o.prompt_id, problem: null, resendable: false, unsure: false } : o)
         // stop/detach results need no placeholder once answered
         .filter(o => !(o.seq === b.ref.seq && o.op !== 'prompt')) }
     }
@@ -441,8 +448,9 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
       const cmd = base.outgoing.find(o => o.seq === b.ref!.seq && o.op === 'slash')
       if (cmd) return { ...base, outgoing: base.outgoing.filter(o => o !== cmd),
         items: [...base.items, { kind: 'command', key: nextKey('c'), text: cmd.text ?? '/', output: '', at: env.ts, problem }] }
+      // A refused command never ran (5.2), so a refused prompt can be sent again (#6366).
       return { ...base, outgoing: base.outgoing.map(o => o.seq === b.ref!.seq
-        ? { ...o, state: 'refused', problem } : o) }
+        ? { ...o, state: 'refused', problem, resendable: o.op === 'prompt', unsure: false } : o) }
     }
     case 'bye':
       return { ...base, ended: { reason: (env.body as ByeBody).reason ?? 'harness_ended' } }
@@ -551,6 +559,8 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
     case 'outgoing_update':
       return { ...s, outgoing: s.outgoing.map(o => o.seq === a.seq ? { ...o, ...a.patch } : o)
         .filter(o => !(o.seq === a.seq && a.patch.state === 'done' && o.op !== 'prompt')) }
+    case 'outgoing_remove':
+      return { ...s, outgoing: s.outgoing.filter(o => o.seq !== a.seq) }
     case 'outgoing_timeout':
       return { ...s, outgoing: s.outgoing.map(o => o.seq === a.seq && (o.state === 'sending' || o.state === 'forwarded')
         ? { ...o, state: 'no_answer', problem: 'No answer from the laptop.' } : o) }

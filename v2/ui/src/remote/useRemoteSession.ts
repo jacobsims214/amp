@@ -195,23 +195,58 @@ export function useRemoteSession(sessionId: string) {
     lastSent.current = seq
     const client_msg_id = op === 'prompt' ? (body as { client_msg_id: string }).client_msg_id : null
     const base = { seq, op, client_msg_id, text, prompt_id: null, ...(question_id ? { question_id } : {}) }
+    sent.current.set(seq, { op, body, retried: false })
     if (stateRef.current.online === false) {
-      // Never queued for later (R-M8): refuse straight away.
-      dispatch({ type: 'outgoing', out: { ...base, state: 'refused', problem: refusalText('harness_offline') } })
+      // Never queued for later (R-M8): refuse straight away. Nothing went out, so it can be sent again.
+      dispatch({ type: 'outgoing', out: { ...base, state: 'refused', problem: refusalText('harness_offline'), resendable: op === 'prompt' } })
       return
     }
     dispatch({ type: 'outgoing', out: { ...base, state: 'sending', problem: null } })
-    sent.current.set(seq, { op, body, retried: false })
     try {
       await post(seq, op, body)
     } catch (e) {
+      // Send again must never run a prompt twice (#6366). Signing failed, or the relay answered with
+      // an error: the relay never took it. A network failure (or a gateway timeout) leaves that open:
+      // the POST may have arrived. Such a row waits for the stream to show no answer before it offers
+      // Send again (see below); a late ack moves it on instead.
+      const unsure = op === 'prompt' && !(typeof navigator !== 'undefined' && navigator.onLine === false)
+        && (e instanceof RelayError ? e.status === 504 || e.status === 0 : !(e instanceof NotPairedError || e instanceof KeyGateError || e instanceof CommandInputError))
       const problem = e instanceof NotPairedError ? 'This browser isn\'t paired with the laptop yet.'
         : e instanceof KeyGateError ? e.message
         : e instanceof RelayError ? refusalText(e.code, e.message)
+        : unsure ? 'Couldn\'t reach AMP, so it may not have arrived. Checking once the link is back…'
         : 'Couldn\'t reach AMP. Check your connection.'
-      dispatch({ type: 'outgoing_update', seq, patch: { state: 'failed', problem } })
+      dispatch({ type: 'outgoing_update', seq, patch: { state: 'failed', problem, resendable: op === 'prompt' && !unsure, unsure } })
     }
   }, [post])
+
+  /**
+   * Send again on a prompt that certainly never ran (#6366): a new signed command, so a fresh seq, ts
+   * and nonce (5.3), and a new client_msg_id for its new row. The old row goes. One go per row.
+   */
+  const resend = useCallback((seq: number) => {
+    const out = stateRef.current.outgoing.find(o => o.seq === seq)
+    const orig = sent.current.get(seq)
+    if (!out || !orig || orig.op !== 'prompt' || !out.resendable || (out.state !== 'failed' && out.state !== 'refused')) return
+    sent.current.delete(seq)
+    dispatch({ type: 'outgoing_remove', seq })
+    void sendCommand('prompt', { ...(orig.body as PromptBody), client_msg_id: newClientMsgId() }, out.text)
+  }, [sendCommand])
+
+  // A prompt whose POST failed on the network may still have reached the relay. Once the stream has
+  // been live for the ack timeout (it replays from from_seq, so an answer would have come by then)
+  // and nothing moved the row, it never ran: it can be sent again.
+  const unsureSeqs = state.outgoing.filter(o => o.unsure && o.state === 'failed').map(o => o.seq).join(',')
+  useEffect(() => {
+    if (!unsureSeqs || state.connection !== 'live') return
+    const t = setTimeout(() => {
+      for (const seq of unsureSeqs.split(',').map(Number)) {
+        if (!stateRef.current.outgoing.some(o => o.seq === seq && o.unsure && o.state === 'failed')) continue
+        dispatch({ type: 'outgoing_update', seq, patch: { unsure: false, resendable: true, problem: 'Not sent: the laptop never got it.' } })
+      }
+    }, ACK_TIMEOUT_MS)
+    return () => clearTimeout(t)
+  }, [unsureSeqs, state.connection])
 
   const attachOn = opAdvertised(state.hello, 'attach')
   /** A prompt; `attachments` (ready uploads) only reach a harness that advertises `attach` (5.9.5). */
@@ -485,5 +520,5 @@ export function useRemoteSession(sessionId: string) {
   const held = holdsReplayedTail(state, canRequestHistory)
   const shown = useMemo(() => held ? { ...state, items: [] } : state, [held, state])
 
-  return { phase, state: shown, sendPrompt, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
+  return { phase, state: shown, sendPrompt, resend, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
 }

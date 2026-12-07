@@ -238,7 +238,7 @@ export function SessionByHarness() {
 }
 
 function SessionView({ sessionId }: { sessionId: string }) {
-  const { phase, state, sendPrompt, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
+  const { phase, state, sendPrompt, resend, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   // Mirrors `stick` for the render: the jump-to-latest pill shows while the reader is away from the bottom.
@@ -350,7 +350,9 @@ function SessionView({ sessionId }: { sessionId: string }) {
     : state.versionMismatch ? 'Update AMP to talk to this laptop.'
     : !canSign ? 'This browser can\'t sign messages yet. Pair it from the laptop.'
     : state.online === false ? 'The laptop is offline. Messages aren\'t queued while it\'s away.'
-    : state.online === null ? 'Connecting…' : null
+    : state.online === null ? 'Connecting…'
+    // The mockup's "Reconnecting": the box is held, its draft kept, until the link is back (#6366).
+    : state.connection === 'reconnecting' ? 'Reconnecting to AMP… your draft is kept; send it once the link is back.' : null
   const composerDisabled = disabledReason !== null
   // An answer shows on its question's card, not as an outgoing row.
   const visibleOutgoing = state.outgoing.filter(o => o.state !== 'queued' && o.op !== 'answer')
@@ -416,7 +418,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
               : <TranscriptRow key={r.item.key} item={r.item} now={now} myDeviceId={phase.deviceId} />
             return r === liveRow ? [<Divider key={`live-${key}`} live>Live</Divider>, row] : row
           })}
-          {visibleOutgoing.map(o => <OutgoingRow key={`${o.op}-${o.seq}`} out={o} />)}
+          {visibleOutgoing.map(o => <OutgoingRow key={`${o.op}-${o.seq}`} out={o} onResend={resend} />)}
           {planYours > 0 && <PlanApprovalCard count={planYours} projectId={projectId} />}
           {questions.map(q => (
             <AnswerCard key={`${q.question_id}-${q.asked_at_ms ?? ''}`} question={q} projectId={projectId} now={now}
