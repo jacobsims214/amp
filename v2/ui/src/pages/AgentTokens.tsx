@@ -205,7 +205,7 @@ export function AgentTokens() {
         meta={<>Credentials for harnesses that run on their own, such as a container or a daemon. Set one as <code className="font-mono">{ENV_VAR}</code>; it acts as you for remote control.</>}
         actions={<button type="button" className="amp-btn amp-btn-sm amp-btn-ghost" onClick={load} aria-label="Refresh"><RefreshCw size={12} />Refresh</button>} />
 
-      <div className="px-3 sm:px-7 py-4 sm:py-5 grid gap-4 max-w-[1100px]">
+      <div className="px-3 sm:px-7 py-4 sm:py-5 grid grid-cols-[minmax(0,1fr)] gap-4 max-w-[1100px]" data-testid="agent-tokens-body">
         {note && <p className="m-0 border-l-[3px] border-success bg-surface px-3 py-2 text-[13px] text-ink-2" role="status">{note}</p>}
         {error && <p className="m-0 border-l-[3px] border-danger bg-surface px-3 py-2 text-[13px] text-danger-ink" role="alert">{error}</p>}
 

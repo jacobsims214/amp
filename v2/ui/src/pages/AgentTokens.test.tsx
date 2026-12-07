@@ -118,3 +118,19 @@ describe('Agent tokens', () => {
     expect(await screen.findByText(/only be managed here in the AMP web app/)).toBeInTheDocument()
   })
 })
+
+describe('Agent tokens at phone width (AMP #6359)', () => {
+  // jsdom has no layout, so this pins the classes that keep a wide table from widening
+  // the page: the page grid's one column is minmax(0,1fr) (a plain `grid` track is
+  // `auto`, so a Panel took its table's min-content width and <main> scrolled
+  // sideways at 390px), and each table scrolls inside its own overflow-x-auto box.
+  it('keeps the page grid to the screen and scrolls each table in its own box', async () => {
+    store = [tok({ id: 1 }), tok({ id: 2, name: 'old box', revoked_at_ms: Date.now() - DAY })]
+    open()
+    const live = await screen.findByRole('table', { name: 'Live agent tokens' })
+    const ended = screen.getByRole('table', { name: 'Revoked or expired agent tokens' })
+    for (const table of [live, ended]) expect(table.parentElement).toHaveClass('overflow-x-auto')
+    expect(screen.getByTestId('agent-tokens-body')).toHaveClass('grid', 'grid-cols-[minmax(0,1fr)]')
+    expect(screen.getByTestId('agent-tokens-body')).toContainElement(live)
+  })
+})
