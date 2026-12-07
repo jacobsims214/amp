@@ -261,6 +261,25 @@ describe('Session page', () => {
     expect(screen.getByRole('button', { name: 'Stop the agent' })).toBeEnabled()
   })
 
+  it('the AMP tools badge goes unknown while the laptop is offline and comes back live (#6361)', async () => {
+    const { relay, deps } = mockSession({ status: { amp_connection: { state: 'connected', latency_ms: 40 } } })
+    renderSession(deps)
+    await screen.findByText('Laptop online')
+    expect(await screen.findByRole('img', { name: 'AMP tools connected' })).not.toHaveAttribute('data-stale')
+    act(() => relay.setOnline(false))
+    await screen.findByText('Laptop offline')
+    const stale = screen.getByTestId('amp-connection')
+    expect(stale).toHaveAccessibleName('AMP tools: unknown while the laptop is offline')
+    expect(stale).toHaveAttribute('data-stale', 'true')
+    expect(stale.querySelector('.text-success-ink, .bg-current')).toBeNull()
+    expect(screen.queryByRole('img', { name: /connected/ })).not.toBeInTheDocument()
+    act(() => relay.setOnline(true))
+    await screen.findByText('Laptop online')
+    const live = screen.getByRole('img', { name: 'AMP tools connected' })
+    expect(live).not.toHaveAttribute('data-stale')
+    expect(live.querySelector('.text-success-ink')).not.toBeNull()
+  })
+
   it('a relay refusal (409 harness_offline) shows on the message, never queued', async () => {
     const user = userEvent.setup()
     const { relay, deps } = mockSession()

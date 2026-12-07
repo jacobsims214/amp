@@ -385,7 +385,8 @@ function SessionView({ sessionId }: { sessionId: string }) {
     <Frame title={sessionName(named)} keyboard={keyboard} sub={<HeaderFacts status={status} host={sessionHostAside(named)} os={state.hello?.harness.os ?? detail.os} />}
       ticket={hasTicket && !keyboard ? <TicketChip status={status} /> : undefined}
       right={<>
-        <AmpConnectionBadge status={status} />
+        {/* Stale once the laptop is gone or this page is reconnecting (#6361): never a green dot beside `Laptop offline`. */}
+        <AmpConnectionBadge status={status} stale={state.connection === 'reconnecting' ? 'reconnecting' : (ended || state.online !== true) ? 'offline' : null} />
         <PresenceBadge online={ended ? false : state.online} connection={state.connection} />
         {/* Two ways to disconnect, one per layout: the button belongs to the desktop header (from
             `sm` up), the ⋯ menu to the phone, where the header has to stay one row. */}

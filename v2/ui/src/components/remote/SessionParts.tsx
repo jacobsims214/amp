@@ -695,10 +695,27 @@ export function TicketChip({ status }: { status: SessionStatus | null }) {
  * beside it is already the polite live region for the connection, and a second one driven by every
  * `status` poll would announce the AMP link on top of it. The name is always exposed, so a reader
  * that explores the header still hears it on a phone; the words stay in the DOM on desktop, where
- * they are visible as before. */
-export function AmpConnectionBadge({ status }: { status: SessionStatus | null }) {
+ * they are visible as before.
+ *
+ * `stale` (#6361): the value is the last one the laptop sent, so once the laptop is offline (or
+ * this page is reconnecting) it describes a connection nobody can vouch for. A green `connected`
+ * beside `Laptop offline` was a claim the page could not back. While stale the badge keeps its
+ * place (the header doesn't jump) but shows a muted dot and `unknown`, and its name says why; the
+ * live value comes back as soon as the laptop is online again. */
+export function AmpConnectionBadge({ status, stale = null }: { status: SessionStatus | null; stale?: 'offline' | 'reconnecting' | null }) {
   const c = ampConnectionWord(status?.amp_connection)
   if (!c) return null
+  if (stale) {
+    const why = stale === 'reconnecting' ? 'while this page reconnects' : 'while the laptop is offline'
+    return (
+      <span className="inline-flex items-center gap-1.5 text-[11.5px] whitespace-nowrap text-ink-3" data-testid="amp-connection" data-stale="true" role="img"
+        title={`The laptop's own connection to AMP (its AMP tools): unknown ${why}`} aria-label={`AMP tools: unknown ${why}`}>
+        <span className="amp-label !text-[9.5px]">AMP</span>
+        <span className="w-1.5 h-1.5 rounded-full border border-current" aria-hidden="true" />
+        <span className="hidden sm:inline">unknown</span>
+      </span>
+    )
+  }
   const cls = c.tone === 'ok' ? 'text-success-ink' : c.tone === 'warn' ? 'text-warning-ink' : 'text-danger-ink'
   return (
     <span className="inline-flex items-center gap-1.5 text-[11.5px] whitespace-nowrap text-ink-2" data-testid="amp-connection" role="img"
