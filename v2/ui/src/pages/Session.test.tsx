@@ -360,6 +360,74 @@ describe('Session page', () => {
     expect(screen.getAllByText('before the drop')).toHaveLength(1) // replayed events aren't drawn twice
   })
 
+  it('a 429 too_many_viewers says the session is open in too many tabs and stops retrying until Retry (#6414)', async () => {
+    const user = userEvent.setup()
+    const { deps } = mockSession({ seed: false })
+    let refuse = true
+    let opens = 0
+    const inner = deps.transport
+    const transport: RelayTransport = { ...inner, openEvents: (id, from, h) => {
+      opens++
+      if (refuse) {
+        queueMicrotask(() => h.onClose(new RelayError(429, 'too_many_viewers', 'this session already has 3 viewers', 10)))
+        return () => {}
+      }
+      return inner.openEvents(id, from, h)
+    } }
+    renderSession({ ...deps, transport })
+    expect(await screen.findByTestId('stream-pause')).toHaveTextContent('This session is open in too many tabs')
+    expect(screen.getByLabelText('Message')).toBeDisabled()
+    // The backoff would have retried by now (first try after ~1 s, the next ~2 s later): nothing went out.
+    await new Promise(r => setTimeout(r, 2_500))
+    expect(opens).toBe(1)
+    refuse = false
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await screen.findByText('Laptop online')
+    expect(opens).toBe(2)
+    expect(screen.queryByTestId('stream-pause')).toBeNull()
+  })
+
+  it('a reconnect closes the previous stream before it opens the next one (#6414)', async () => {
+    const { deps } = mockSession({ seed: false })
+    const log: string[] = []
+    let drop: EventStreamHandlers | null = null
+    const inner = deps.transport
+    const transport: RelayTransport = { ...inner, openEvents: (id, from, h) => {
+      const n = log.filter(e => e.startsWith('open')).length + 1
+      log.push(`open${n}`)
+      drop = h
+      const close = inner.openEvents(id, from, h)
+      return () => { log.push(`close${n}`); close() }
+    } }
+    renderSession({ ...deps, transport })
+    await screen.findByText('Laptop online')
+    // The stream reports a close while its fetch is still held open (a relay/harness hop the
+    // browser never saw end): the reconnect must not leave it holding a second viewer slot.
+    act(() => drop!.onClose())
+    await waitFor(() => expect(log).toContain('open2'), { timeout: 3000 })
+    expect(log.slice(0, 3)).toEqual(['open1', 'close1', 'open2'])
+    await screen.findByText('Laptop online')
+  })
+
+  it('replaced by another tab: says so, does not reconnect, and "Use here" takes it back (#6414)', async () => {
+    const user = userEvent.setup()
+    const { deps } = mockSession({ seed: false })
+    let opens = 0
+    let stream: EventStreamHandlers | null = null
+    const inner = deps.transport
+    const transport: RelayTransport = { ...inner, openEvents: (id, from, h) => { opens++; stream = h; return inner.openEvents(id, from, h) } }
+    renderSession({ ...deps, transport })
+    await screen.findByText('Laptop online')
+    act(() => { stream!.onRelay({ type: 'replaced' }); stream!.onClose() })
+    expect(await screen.findByTestId('stream-pause')).toHaveTextContent('Opened in another tab')
+    expect(screen.queryByText(/Reconnecting to AMP/)).toBeNull()
+    await new Promise(r => setTimeout(r, 2_500))
+    expect(opens).toBe(1)
+    await user.click(screen.getByRole('button', { name: 'Use here' }))
+    await waitFor(() => expect(opens).toBe(2))
+    await waitFor(() => expect(screen.queryByTestId('stream-pause')).toBeNull())
+  })
+
   it('while reconnecting the box is held with the draft kept, and sends once the link is back (#6366)', async () => {
     const user = userEvent.setup()
     const { relay, deps } = mockSession({ seed: false })

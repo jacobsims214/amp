@@ -243,7 +243,7 @@ export function SessionByHarness() {
 }
 
 function SessionView({ sessionId }: { sessionId: string }) {
-  const { phase, state, sendPrompt, resend, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
+  const { phase, state, sendPrompt, resend, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, streamPause, reattach, canSign, historyOn, loadOlder, retryHistory } = useRemoteSession(sessionId)
   const scroller = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   // Mirrors `stick` for the render: the jump-to-latest pill shows while the reader is away from the bottom.
@@ -352,6 +352,8 @@ function SessionView({ sessionId }: { sessionId: string }) {
   const online = state.online === true && !state.ended
   const ended = state.ended
   const disabledReason = ended ? endReasonText(ended.reason, state.hello?.idle_timeout_s)
+    : streamPause === 'replaced' ? 'Opened in another tab. Use it here to send from this tab.'
+    : streamPause === 'too_many_viewers' ? 'This session is open in too many tabs.'
     : state.versionMismatch ? 'Update AMP to talk to this laptop.'
     : !canSign ? 'This browser can\'t sign messages yet. Pair it from the laptop.'
     : state.online === false ? 'The laptop is offline. Messages aren\'t queued while it\'s away.'
@@ -405,7 +407,17 @@ function SessionView({ sessionId }: { sessionId: string }) {
       {ended && <Banner tone="info">{endReasonText(ended.reason, state.hello?.idle_timeout_s)} The laptop session keeps running locally.</Banner>}
       {state.versionMismatch && <Banner tone="danger">This laptop runs a newer harness; update AMP. Nothing more from it is shown.</Banner>}
       {!ended && state.online === false && <Banner tone="warn">Laptop offline. It may be asleep or off the network; this page catches up when it's back.</Banner>}
-      {!ended && state.connection === 'reconnecting' && state.online !== false && <Banner tone="info">Reconnecting to AMP… Nothing is lost: the page picks up where it left off.</Banner>}
+      {/* The stream stopped and waits for the person (#6414): retrying by itself would only fight
+          the other tab for the slot, or meet the same 429. */}
+      {!ended && streamPause === 'too_many_viewers' && <Banner tone="warn">
+        <span data-testid="stream-pause">This session is open in too many tabs. Close the ones you don't need, then retry.</span>{' '}
+        <button type="button" className="amp-btn amp-btn-sm ml-1" onClick={reattach}>Retry</button>
+      </Banner>}
+      {!ended && streamPause === 'replaced' && <Banner tone="info">
+        <span data-testid="stream-pause">Opened in another tab, so this one stopped following the session. Using it here takes over from the other tab.</span>{' '}
+        <button type="button" className="amp-btn amp-btn-sm ml-1" onClick={reattach}>Use here</button>
+      </Banner>}
+      {!ended && !streamPause && state.connection === 'reconnecting' && state.online !== false && <Banner tone="info">Reconnecting to AMP… Nothing is lost: the page picks up where it left off.</Banner>}
 
       {/* The one region that grows and shrinks: every dock row below is `shrink-0`, so the chat takes
           whatever the dock leaves (audit #3026 F2: the transcript was the row that lost every fight). */}
