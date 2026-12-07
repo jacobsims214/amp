@@ -117,11 +117,16 @@
   color-scheme: dark;
 }
 
+/* ─── Tailwind: `dark:` follows AMP's theme, not the device ─────────────────
+   applyTheme (src/lib/theme.ts) puts `.dark` on <html> for the resolved theme:
+   forced Dark/Light, or the OS scheme under 'System'. Without this line Tailwind
+   v4's `dark:` is a prefers-color-scheme media query and disagrees with the
+   tokens whenever AMP's setting differs from the OS (#6369). */
+@custom-variant dark (&:where(.dark, .dark *));
+
 /* ─── Tailwind: expose the tokens as utilities (bg-surface, text-ink-2, …) ── */
 @theme inline {
-  /* Dark mode is class-driven so the Zustand store can toggle it. */
   --color: initial;
-  --variant-dark: .dark;
 
   /* Square corners everywhere; rounded-full (avatars, dots) stays round. */
   --radius-xs: 1px;
