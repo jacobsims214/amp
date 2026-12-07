@@ -1,0 +1,212 @@
+{{- include "amp-agent.validate" . }}
+{{- $fullname := include "amp-agent.fullname" . }}
+{{- $secretDir := trimSuffix "/" .Values.secret.mountPath }}
+# One agent per release. StatefulSet with replicas 1: the old pod is gone before the new one starts
+# (no overlap on /data/state or the agent token), and the pod name, so the reported host, is stable.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "amp-agent.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Required by the API; the pod listens on nothing, so no Service is rendered.
+  serviceName: {{ $fullname }}
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "amp-agent.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "amp-agent.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/harness-config: {{ include "amp-agent.providerToml" . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      # The agent needs no Kubernetes API access.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Never share the PID namespace: tini must be PID 1, and no sidecar may read the harness.
+      shareProcessNamespace: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # No command: the image's tini + entrypoint run `serve` (CMD).
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            runAsNonRoot: true
+            readOnlyRootFilesystem: {{ .Values.readOnlyRootFilesystem }}
+            capabilities:
+              drop: ["ALL"]
+          env:
+            # Secrets: file paths only (the Secret volume below), never values.
+            - name: AMP_AGENT_TOKEN_FILE
+              value: {{ printf "%s/%s" $secretDir .Values.secret.keys.agentToken | quote }}
+            {{- if .Values.secret.keys.gitToken }}
+            - name: GIT_TOKEN_FILE
+              value: {{ printf "%s/%s" $secretDir .Values.secret.keys.gitToken | quote }}
+            {{- end }}
+            {{- if .Values.secret.keys.openrouterKey }}
+            - name: OPENROUTER_API_KEY_FILE
+              value: {{ printf "%s/%s" $secretDir .Values.secret.keys.openrouterKey | quote }}
+            {{- end }}
+            {{- if .Values.secret.keys.anthropicKey }}
+            - name: ANTHROPIC_API_KEY_FILE
+              value: {{ printf "%s/%s" $secretDir .Values.secret.keys.anthropicKey | quote }}
+            {{- end }}
+            - name: AMP_URL
+              value: {{ .Values.amp.url | quote }}
+            - name: AMP_PROJECT_ID
+              value: {{ .Values.amp.projectId | toString | quote }}
+            {{- with .Values.amp.webUrl }}
+            - name: AMP_WEB_URL
+              value: {{ . | quote }}
+            {{- end }}
+            - name: AMP_HARNESS_LABEL
+              value: {{ .Values.amp.label | default $fullname | quote }}
+            {{- with .Values.amp.role }}
+            - name: AMP_HARNESS_ROLE
+              value: {{ . | quote }}
+            {{- end }}
+            - name: AMP_HARNESS_STOP_TIMEOUT
+              value: {{ .Values.stopTimeoutSeconds | toString | quote }}
+            - name: AMP_WORKSPACE
+              value: /workspace
+            {{- with .Values.git.repoUrl }}
+            - name: GIT_REPO_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.git.ref }}
+            - name: GIT_REF
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.git.username }}
+            - name: GIT_USERNAME
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.git.userName }}
+            - name: GIT_USER_NAME
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.git.userEmail }}
+            - name: GIT_USER_EMAIL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if .Values.provider.enabled }}
+          # Non-secret provider config (ConfigMap). AMP_HARNESS_PROFILE is deliberately unset.
+          envFrom:
+            - configMapRef:
+                name: {{ $fullname }}-harness
+          {{- end }}
+          readinessProbe:
+            exec:
+              command: ["amp-harness", "serve", "--health"]
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          # No livenessProbe on purpose (see values.yaml).
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: state
+              mountPath: /data/state
+            - name: workspace
+              mountPath: /workspace
+              subPath: {{ .Values.persistence.workspace.subPath | quote }}
+            - name: config
+              mountPath: /data/config
+            - name: home
+              mountPath: /home/agent
+            - name: tmp
+              mountPath: /tmp
+            - name: secrets
+              mountPath: {{ $secretDir }}
+              readOnly: true
+      volumes:
+        - name: secrets
+          secret:
+            secretName: {{ .Values.secret.name }}
+            defaultMode: {{ .Values.secret.defaultMode }}
+        - name: config
+          emptyDir: {}
+        - name: home
+          {{- if .Values.scratch.homeSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ .Values.scratch.homeSizeLimit }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          {{- if .Values.scratch.tmpSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ .Values.scratch.tmpSizeLimit }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  # PVCs outlive the release (StatefulSet default + nfs-storage Retain): /data/state holds the
+  # harness key and approved browsers.
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+        labels:
+          {{- include "amp-agent.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        storageClassName: {{ .Values.persistence.storageClassName | quote }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.state.size }}
+    - metadata:
+        name: workspace
+        labels:
+          {{- include "amp-agent.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        storageClassName: {{ .Values.persistence.storageClassName | quote }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.workspace.size }}

@@ -1,0 +1,142 @@
+# amp-agent: one always-online agent container per Helm release (AMP #6391).
+#
+# Requirements this chart implements: KB how-to/agent-container-on-kubernetes-requirements.md.
+# Install one release per agent (per AMP project / agent token). Never scale it: the daemon's
+# state locking is in-process only, so two pods on the same state volume or token would race.
+#
+# Secrets are NEVER passed as environment variables (they would sit in tini's /proc/1/environ,
+# readable by the agent's own tool calls). Create the Secret by hand and name it in
+# `secret.name`; the chart mounts it read-only and points the *_FILE variables at the files.
+#
+#   kubectl -n <ns> create secret generic <name> \
+#     --from-file=agent-token=<file with the aat_ token> \
+#     --from-file=git-token=<file with the git/GitHub token> \
+#     --from-file=gateway-key=<file with the model gateway key>
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/jacobsims214/amp/agent
+  # Required. A pinned version (e.g. 0.6.0) or sha-<7>; never `latest`.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# AMP connection (non-secret).
+amp:
+  # AMP origin; `/mcp` is appended by the entrypoint. Must be https for remote control.
+  url: ""
+  # AMP project the agent works in (positive integer). Required.
+  projectId: ""
+  # Optional: AMP web UI origin when it differs from `url`.
+  webUrl: ""
+  # Name shown in AMP's Sessions list. Default: the release fullname.
+  label: ""
+  # Harness role (entrypoint default: manager).
+  role: ""
+
+# Git checkout of the agent's workspace (non-secret parts).
+git:
+  repoUrl: ""
+  # Branch or tag to clone (GIT_REF). Empty: the remote's default branch.
+  ref: ""
+  # Username sent with the token (entrypoint default x-access-token, fine for GitHub).
+  username: ""
+  userName: ""
+  userEmail: ""
+
+# The hand-made Secret, mounted read-only as files. Never rendered by this chart.
+secret:
+  # Required. Name of an existing Secret in the release namespace.
+  name: ""
+  mountPath: /run/secrets/amp-agent
+  # 0440 + fsGroup 1000: readable by the agent's group only.
+  defaultMode: 288 # 0440
+  keys:
+    # Required: the `aat_` agent token -> AMP_AGENT_TOKEN_FILE.
+    agentToken: agent-token
+    # Optional: git/GitHub token -> GIT_TOKEN_FILE (read per git call by the credential helper).
+    # Empty: no git credentials (public repos only).
+    gitToken: git-token
+    # Optional model keys -> OPENROUTER_API_KEY_FILE / ANTHROPIC_API_KEY_FILE. Needed only when
+    # provider.enabled is false (or as extra providers next to it).
+    openrouterKey: ""
+    anthropicKey: ""
+
+# Custom model provider rendered into AMP_HARNESS_CONFIG_TOML (ConfigMap), with
+# AMP_HARNESS_MODEL=<id>/<model> (inherit mode: every agent and subagent uses that model).
+# Field names follow ProviderSpec / ModelSpec in v2/harness/crates/amp-core/src/models.rs.
+provider:
+  enabled: true
+  id: avware
+  name: Avware AI Gateway
+  api: openai-completions
+  baseUrl: https://ai-gateway.cloud.avware.io/v1
+  # Secret key holding the raw gateway key; read with `auth = "command"` (`cat <file>`) so the key
+  # is never in any process environment.
+  keySecretKey: gateway-key
+  # The model every role runs on (must be one of `models`).
+  model: avware-general
+  # [providers.<id>.models."<name>"] tables. Allowed fields: name, reasoning, context_window,
+  # max_tokens, input (text|image), plus scalar/list fields of ModelSpec.
+  models:
+    avware-general:
+      context_window: 262144
+      max_tokens: 32768
+      input: ["text", "image"]
+      reasoning: true
+  # Extra top-level provider fields (scalars/lists only), e.g. request_timeout_secs: 600.
+  extra: {}
+
+# Harness stop budget (AMP_HARNESS_STOP_TIMEOUT); the image default is 7 s.
+stopTimeoutSeconds: 25
+# Must exceed stopTimeoutSeconds + ~2 s, and be >= 30.
+terminationGracePeriodSeconds: 35
+
+# Additional NON-secret environment variables (list of {name, value}). `valueFrom` and secret
+# variable names are refused at render time.
+extraEnv: []
+
+persistence:
+  storageClassName: nfs-storage
+  accessModes: ["ReadWriteOnce"]
+  state:
+    # /data/state: harness key, remote session, approved devices. Losing it means re-approval.
+    size: 1Gi
+  workspace:
+    # /workspace (mounted via subPath so the clone target starts empty, no lost+found).
+    size: 20Gi
+    subPath: workspace
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 4Gi
+  limits:
+    cpu: "2"
+    memory: 4Gi
+
+# Readiness only (`amp-harness serve --health`). No liveness probe on purpose: --health is
+# unhealthy during an AMP outage or token refusal, which a restart does not fix.
+readinessProbe:
+  initialDelaySeconds: 60
+  periodSeconds: 30
+  timeoutSeconds: 10
+  failureThreshold: 3
+
+# Untested with the agent image; the emptyDirs for /data/config, /home/agent and /tmp are
+# mounted either way. Agents that install tools outside $HOME would break with it on.
+readOnlyRootFilesystem: false
+
+# emptyDir size limits (empty: unlimited).
+scratch:
+  tmpSizeLimit: ""
+  homeSizeLimit: ""
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

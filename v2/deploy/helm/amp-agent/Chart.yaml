@@ -1,0 +1,10 @@
+apiVersion: v2
+name: amp-agent
+description: >-
+  One always-online AMP agent container (ghcr.io/jacobsims214/amp/agent,
+  `amp-harness serve`) per release: a single-replica StatefulSet with
+  persistent state and workspace volumes, secrets mounted as files only,
+  and an optional custom OpenAI-compatible model provider.
+type: application
+version: 0.1.0
+appVersion: "0.6.0"

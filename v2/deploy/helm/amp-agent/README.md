@@ -1,0 +1,55 @@
+# amp-agent chart
+
+Runs one always-online AMP agent container (`ghcr.io/jacobsims214/amp/agent`, `amp-harness serve`)
+per Helm release. Install one release per agent (per AMP project and agent token). AMP #6391; pod requirements are in
+KB `how-to/agent-container-on-kubernetes-requirements.md`.
+
+## What it renders
+
+- **StatefulSet, `replicas: 1`.** The old pod is gone before the new one starts, so two pods never share
+  `/data/state` or the agent token. No Service is rendered, because the pod only makes outbound connections.
+- **volumeClaimTemplates** on `nfs-storage`:
+  - `state` is mounted at `/data/state`. It holds the harness key, the remote session and the approved browsers.
+  - `workspace` is mounted at `/workspace` via `subPath` (the clone needs an empty directory).
+- **emptyDirs** for `/data/config`, `/home/agent` and `/tmp`.
+- **securityContext:**
+  - uid/gid 1000, `fsGroup` 1000, non-root.
+  - Drops ALL capabilities and blocks privilege escalation.
+  - RuntimeDefault seccomp.
+  - No service account token, and the pod never shares its PID namespace. This meets PSA `restricted`.
+- **Secret handling:**
+  - The hand-made Secret `secret.name` is mounted read-only at `secret.mountPath`, mode 0440.
+  - The container gets only `AMP_AGENT_TOKEN_FILE` and `GIT_TOKEN_FILE` (paths).
+  - No secret is ever an env value, a `secretKeyRef` or an `envFrom` secret. The templates refuse `valueFrom` and
+    secret-looking names in `extraEnv`.
+- **ConfigMap `<fullname>-harness`** with:
+  - `AMP_HARNESS_MODEL=<provider.id>/<provider.model>` (inherit mode: every agent and subagent uses it).
+  - `AMP_HARNESS_CONFIG_TOML` with `[providers.<id>]`. It uses `api = "openai-completions"` and
+    `auth = "command"` running `cat <mounted gateway-key>`, so the key is never in any environment.
+  - The model tables. There are no `[models]`, `[roles.*]` or `[server]` tables, and `AMP_HARNESS_PROFILE` is unset.
+- **Readiness `exec`** runs `amp-harness serve --health` (initial delay 60 s). There is **no liveness probe**.
+- **`terminationGracePeriodSeconds` 35**, with `AMP_HARNESS_STOP_TIMEOUT` 25.
+
+## Install
+
+```sh
+kubectl create namespace amp-agents
+kubectl -n amp-agents create secret generic amp-agent-amp-v2 \
+  --from-file=agent-token=./agent-token \
+  --from-file=git-token=./git-token \
+  --from-file=gateway-key=./gateway-key
+helm template amp-v2 v2/deploy/helm/amp-agent -n amp-agents -f v2/deploy/helm/amp-agent/values-example.yaml
+```
+
+The secret files are the `aat_` token from AMP › Settings › Remote control › Agent tokens, a GitHub token, and the
+raw Avware AI Gateway key. Don't put them in git.
+
+After the pod is ready (`linked`), open AMP › Sessions and approve the browser (KB doc, section 10).
+
+## Not verified without a cluster
+
+- Whether uid 1000 can write to the `workspace` subPath directory the kubelet creates on NFS. nfs-subdir volumes are
+  0777, and `fsGroup` isn't applied to NFS.
+- Whether `readOnlyRootFilesystem: true` works with the agent image. It is off by default.
+
+Check both on the first homelab deploy.

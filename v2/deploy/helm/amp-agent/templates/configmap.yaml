@@ -1,0 +1,14 @@
+{{- include "amp-agent.validate" . }}
+{{- if .Values.provider.enabled }}
+# Non-secret harness config: the custom provider table. The key itself stays in the Secret file.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "amp-agent.fullname" . }}-harness
+  labels:
+    {{- include "amp-agent.labels" . | nindent 4 }}
+data:
+  AMP_HARNESS_MODEL: {{ printf "%s/%s" .Values.provider.id .Values.provider.model | quote }}
+  AMP_HARNESS_CONFIG_TOML: |
+    {{- include "amp-agent.providerToml" . | nindent 4 }}
+{{- end }}
