@@ -1,0 +1,35 @@
+# Release `amp-agent-amp-v2` (AMP #6393): the always-online agent for AMP project 2 (AMP v2),
+# working in jacobsims214/amp. Deployed by v2/deploy/argocd/amp-agent-amp-v2.yaml into namespace
+# `amp-agents`. Every agent and subagent runs avware-general on the Avware AI Gateway.
+#
+# No secret values here. The hand-made Secret `amp-agent-amp-v2` (namespace amp-agents) must hold
+# these keys (names only):
+#   agent-token  - the AMP `aat_` agent token for project 2   -> AMP_AGENT_TOKEN_FILE
+#   git-token    - GitHub token with push to jacobsims214/amp -> GIT_TOKEN_FILE
+#   gateway-key  - Avware AI Gateway key                       -> read by the provider auth_command
+#
+#   kubectl -n amp-agents create secret generic amp-agent-amp-v2 \
+#     --from-file=agent-token=<file> --from-file=git-token=<file> --from-file=gateway-key=<file>
+image:
+  repository: ghcr.io/jacobsims214/amp/agent
+  tag: "0.6.0"
+amp:
+  url: https://amp.simstech.cloud
+  projectId: 2
+  label: homelab-amp-v2
+git:
+  repoUrl: https://github.com/jacobsims214/amp.git
+  ref: main
+  userName: AMP Agent (homelab)
+  userEmail: amp-agent@simstech.cloud
+secret:
+  name: amp-agent-amp-v2
+  keys:
+    agentToken: agent-token
+    gitToken: git-token
+provider:
+  enabled: true
+  id: avware
+  baseUrl: https://ai-gateway.cloud.avware.io/v1
+  keySecretKey: gateway-key
+  model: avware-general

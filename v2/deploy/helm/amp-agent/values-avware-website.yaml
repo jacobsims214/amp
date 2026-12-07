@@ -1,0 +1,37 @@
+# Release `amp-agent-avware-website` (AMP #6393): the always-online agent for AMP project 49
+# (AvWare Website), working in Lifestyle-Aviation-Systems/avware_website on branch `19` (that
+# repo's default branch). Deployed by v2/deploy/argocd/amp-agent-avware-website.yaml into namespace
+# `amp-agents`. Every agent and subagent runs avware-general on the Avware AI Gateway.
+#
+# No secret values here. The hand-made Secret `amp-agent-avware-website` (namespace amp-agents)
+# must hold these keys (names only):
+#   agent-token  - the AMP `aat_` agent token for project 49                        -> AMP_AGENT_TOKEN_FILE
+#   git-token    - GitHub token with push to Lifestyle-Aviation-Systems/avware_website -> GIT_TOKEN_FILE
+#   gateway-key  - Avware AI Gateway key                                            -> read by the provider auth_command
+#
+#   kubectl -n amp-agents create secret generic amp-agent-avware-website \
+#     --from-file=agent-token=<file> --from-file=git-token=<file> --from-file=gateway-key=<file>
+image:
+  repository: ghcr.io/jacobsims214/amp/agent
+  tag: "0.6.0"
+amp:
+  url: https://amp.simstech.cloud
+  projectId: 49
+  label: homelab-avware-website
+git:
+  repoUrl: https://github.com/Lifestyle-Aviation-Systems/avware_website.git
+  # Quoted: the branch is literally named "19", and GIT_REF must be a string.
+  ref: "19"
+  userName: AMP Agent (homelab)
+  userEmail: amp-agent@simstech.cloud
+secret:
+  name: amp-agent-avware-website
+  keys:
+    agentToken: agent-token
+    gitToken: git-token
+provider:
+  enabled: true
+  id: avware
+  baseUrl: https://ai-gateway.cloud.avware.io/v1
+  keySecretKey: gateway-key
+  model: avware-general
