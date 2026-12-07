@@ -1595,8 +1595,21 @@ fingerprint matches a pin or the link's `h`.
 
 #### `GET /api/sessions/:id/events?from_seq=N`: the event stream (SSE)
 
-Envoy route: `timeout: 0s`, `idle_timeout: 120s`, `max_stream_duration: 12h` (#2399). There are at most 3 concurrent streams per session (`429 too_many_viewers`) and
+Envoy route: `timeout: 0s`, `idle_timeout: 120s`, `max_stream_duration: 12h` (#2399). There are at most 3 concurrent streams per session and
 20 attaches a minute (`429 rate_limited`). Each attach is audited as `remote.attach`.
+
+**A full session (#6413).** When the session already has 3 streams, a new attach replaces the caller's own
+oldest stream: that stream gets `event: relay` with `{"type": "replaced", "reason": "newer_viewer"}` (no `id:`
+line) as its last frame and the relay closes it. The new stream is then admitted as usual. The replaced stream
+is audited as `remote.detach` with `op: "replaced"`. Only a caller with no stream on the session gets
+`429 too_many_viewers`. Because only the owner can open the stream (8.1), every stream on a session is the
+owner's, so in practice a full session always replaces. This is what frees the slots held by streams that
+nobody reads any more: after a relay or harness hop, a stream can be left open with its keepalives still
+succeeding, and it would otherwise hold its slot until the session ends. The cap is per session on the replica
+that holds it: every browser call is forwarded to the holder, so all of a session's streams are counted in one
+place. A UI that gets `replaced` MUST close its `EventSource` and MUST NOT reconnect by itself. If it reconnects,
+it replaces the oldest stream again and the tabs keep replacing each other. It shows "This session is open in
+another tab" with an action that attaches again.
 
 **Where the replay starts.** With `Last-Event-ID: L`, events with `seq ≥ L+1`. Otherwise with `from_seq=N`,
 events with `seq ≥ N`. With neither, from the oldest buffered event. `Last-Event-ID` wins when both are present.
@@ -1612,7 +1625,9 @@ Frames, in this order:
 5. Buffered events: `id: <seq>`, `event: envelope`, `data: <envelope>`
 6. Live events, in the same format
 7. `event: relay` with `{"type": "online"}` / `{"type": "offline"}` when presence changes, and with
-   `{"type": "ended", "reason": "…"}` just before the relay closes the stream for good
+   `{"type": "ended", "reason": "…"}` just before the relay closes the stream for good, or with
+   `{"type": "replaced", "reason": "newer_viewer"}` when a newer attach of the same person replaced this stream
+   (#6413, above; don't reconnect)
 8. A `: ka` comment every 20 s
 
 `relay` frames are **unsigned status from AMP**. The UI uses them for the online badge, the gap notice and the
@@ -2355,7 +2370,7 @@ harness_host, op}`. **No prompt text, tool output or secrets.**
 | `remote.pair` | Pair request forwarded | **Fail closed** (`503`) |
 | `remote.pair.reject` | A `pair_result` of `rejected`, `failed` or `locked` | Best effort |
 | `remote.device.revoke` | Revoke-all; per device (#6308, `DELETE /api/sessions/devices/:device_id`) | Best effort |
-| `remote.attach` / `remote.detach` | Event stream opened (only that) / Disconnect or `detach` | Best effort |
+| `remote.attach` / `remote.detach` | Event stream opened (only that) / Disconnect or `detach`, or an event stream replaced by a newer one (`op: "replaced"`, #6413) | Best effort |
 | `remote.prompt` | Forwarded prompt (`{len, sha256}`) | Best effort |
 | `remote.stop` | Forwarded stop | Best effort |
 | `remote.refused` | Relay refusal (sampled) | Best effort |

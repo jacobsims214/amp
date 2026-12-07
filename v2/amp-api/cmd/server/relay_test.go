@@ -962,13 +962,28 @@ func TestRelay_EndToEnd(t *testing.T) {
 	if f := v3.expect(t, "envelope"); f.ID != "3" {
 		t.Fatalf("from_seq=3 replay starts at %s", f.ID)
 	}
-	// A 4th viewer is refused.
-	if c := s.watch(t, ""); c.status != 429 || c.body["code"] != "too_many_viewers" {
-		t.Fatalf("4th viewer: %d %v", c.status, c.body)
+	// A 4th viewer of the same person replaces the oldest (#6413): that one
+	// gets relay replaced and its stream ends; the new one is admitted.
+	v4 := s.watch(t, "")
+	if v4.status != 200 {
+		t.Fatalf("4th viewer: %d %v", v4.status, v4.body)
+	}
+	if a := dataOf(t, v4.expect(t, "relay")); a["type"] != "attached" {
+		t.Fatalf("4th viewer attached: %v", a)
+	}
+	if r := dataOf(t, v.waitFor(t, "relay", `"replaced"`)); r["reason"] != relay.ReplacedReason {
+		t.Fatalf("replaced frame: %v", r)
+	}
+	v.closed(t)
+	if n := e.rl.Registry().Get(s.id).Viewers(); n != relay.MaxViewers {
+		t.Fatalf("viewers after the replace: %d", n)
+	}
+	if a := remoteAudit(t, e.w.s.repo, e.w.org.ID, domain.AuditRemoteDetach, s.id); len(a) != 1 || a[0].Details["op"] != "replaced" {
+		t.Fatalf("remote.detach for the replaced viewer: %+v", a)
 	}
 	// Live events reach every viewer.
 	s.mustPublish(t, s.event(t, "chat_event", nil, map[string]any{"type": "text_delta", "message_id": "m", "delta": "hi"}))
-	for _, c := range []*sseConn{v, v2, v3} {
+	for _, c := range []*sseConn{v2, v3, v4} {
 		if f := c.waitFor(t, "envelope", "text_delta"); f.ID != "4" {
 			t.Fatalf("live event id %s", f.ID)
 		}

@@ -302,15 +302,24 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 		writeErr(w, sessionEnded(nil))
 		return
 	}
-	if len(live.viewers) >= MaxViewers {
+	// A full session replaces the caller's own oldest viewer (#6413): a tab
+	// that stopped reading without closing its stream (a relay or harness
+	// hop, a sleeping laptop) keeps succeeding at keepalives, so without
+	// this its slots are held until the session ends. Another person's
+	// viewers are never replaced; with none of the caller's, it's a 429.
+	victim, err := live.viewerSlot(p.UserID)
+	if err != nil {
 		live.mu.Unlock()
-		writeErr(w, errf(429, "too_many_viewers", "this session already has %d viewers", MaxViewers).with("retry_after_s", 10))
+		writeErr(w, err)
 		return
 	}
 	if ok, wait := live.attaches.take(now); !ok {
 		live.mu.Unlock()
 		writeErr(w, errf(429, "rate_limited", "too many attaches; wait a moment").with("retry_after_s", retryAfter(wait)))
 		return
+	}
+	if victim != nil {
+		live.replaceViewer(victim) // the harness hears the count once st is in
 	}
 	live.updatePresence(now, rl.cfg.OfflineAfter)
 	live.evict(now)
@@ -345,10 +354,13 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 	if hasStart && start > live.acceptedThrough {
 		st.want = start // still ahead of the buffer: a gap can only show on the next event
 	}
-	live.viewers[st] = struct{}{}
+	live.addViewer(st, p.UserID)
 	live.tellHarnessViewers()
 	live.mu.Unlock()
 
+	if victim != nil {
+		rl.svc.RecordRemote(ctx, p, sess, service.RemoteAudit{Action: domain.AuditRemoteDetach, Op: "replaced"})
+	}
 	rl.svc.RecordRemote(ctx, p, sess, service.RemoteAudit{Action: domain.AuditRemoteAttach, Op: "attach"})
 	if _, err := rl.repo.TouchRemoteActivity(ctx, sess.ID); err != nil {
 		slog.Warn("recording remote activity failed", "session", sess.ID, "err", err)

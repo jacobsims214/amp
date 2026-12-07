@@ -163,6 +163,10 @@ type stream struct {
 	own    *byteBudget // nil: no byte bound
 	user   *byteBudget // the session owner's, on this replica; nil: none
 	shared *byteBudget // nil: no byte bound
+	// A viewer's: the person whose tab it is and its attach order on the
+	// session, so a full session replaces that person's oldest (#6413).
+	viewer   int
+	attachNo uint64
 }
 
 func newStream(n int) *stream { return &stream{ch: make(chan frame, n), done: make(chan struct{})} }
@@ -299,6 +303,7 @@ type Live struct {
 	heartbeat time.Time
 	online    bool // the presence last announced to viewers
 	viewers   map[*stream]struct{}
+	attachNo  uint64 // the last viewer attach order handed out (#6413)
 
 	ring            []bufferedEvent
 	ringBytes       int
@@ -419,6 +424,50 @@ func (l *Live) broadcast(f frame) {
 	if dropped {
 		l.tellHarnessViewers()
 	}
+}
+
+// ReplacedReason is the reason of the relay `replaced` frame (#6413).
+const ReplacedReason = "newer_viewer"
+
+// oldestViewerOf is user's longest-attached viewer, nil when they have none.
+// Call with mu held.
+func (l *Live) oldestViewerOf(user int) *stream {
+	var old *stream
+	for v := range l.viewers {
+		if v.viewer == user && (old == nil || v.attachNo < old.attachNo) {
+			old = v
+		}
+	}
+	return old
+}
+
+// viewerSlot decides a new viewer of user's (#6413): room under MaxViewers
+// (nil, nil); a full session, user's oldest viewer to replace; a full session
+// with none of user's, 429 too_many_viewers. Call with mu held.
+func (l *Live) viewerSlot(user int) (*stream, error) {
+	if len(l.viewers) < MaxViewers {
+		return nil, nil
+	}
+	if v := l.oldestViewerOf(user); v != nil {
+		return v, nil
+	}
+	return nil, errf(429, "too_many_viewers", "this session already has %d viewers", MaxViewers).with("retry_after_s", 10)
+}
+
+// replaceViewer closes v with a relay `replaced` frame and forgets it: its
+// tab was replaced by a newer one of the same person (#6413). The caller
+// tells the harness the new count. Call with mu held.
+func (l *Live) replaceViewer(v *stream) {
+	v.send(relayFrame(map[string]any{"type": "replaced", "reason": ReplacedReason}))
+	v.close()
+	delete(l.viewers, v)
+}
+
+// addViewer admits st as user's newest viewer. Call with mu held.
+func (l *Live) addViewer(st *stream, user int) {
+	l.attachNo++
+	st.viewer, st.attachNo = user, l.attachNo
+	l.viewers[st] = struct{}{}
 }
 
 // tellHarnessViewers sends the viewer count to the harness. Call with mu held.
