@@ -5,6 +5,42 @@ from AMP's server images, and follows [Semantic Versioning](https://semver.org/)
 tagged `harness-vX.Y.Z`. The versioning and compatibility policy is D14 in the AMP project 2 KB,
 `decisions/amp-harness-architecture.md`. How to cut a release: [RELEASING.md](RELEASING.md).
 
+## [0.6.0] - 2026-12-07
+
+Remote control v2: the harness runs as an always-online daemon, AMP's web UI becomes a full
+remote for it (history, slash commands, answers, attachments), new devices are approved from AMP,
+and agents can sign in with an agent token. A base agent container ships alongside. Delivered in
+PR #201 (AMP epic 258).
+
+### Added
+
+- `amp-harness serve` runs the manager chat headless as a daemon, remote by default, and keeps its
+  remote session across restarts. SIGTERM winds down within a bound, `serve --health` reports
+  status, record writes are durable and serialized, and a daemon opens no pairing link (#6259,
+  #6282, #6284, #6334, #6335, #6347).
+- History replay: on attach the harness sends the latest page of the transcript and serves older
+  pages on request, so the web session view shows full scrollback (#6245, #6258, #6262).
+- Input parity with the TUI from the web: the harness advertises and runs the remote-safe slash
+  commands, accepts ticket-question answers with their options, and receives attachments (paste,
+  drop, file picker) into its uploads directory, passing images to the model (#6249, #6266, #6269,
+  #6272, #6274, #6316, #6317, #6323, #6332, #6339).
+- Device approval: a new device can be approved in the AMP UI as well as from the TUI keyboard,
+  with harness-key proofs and recorded revocations (#6251, #6276, #6280, #6322, #6324, #6325,
+  #6346).
+- Agent tokens: the harness authenticates with an `aat_` token set by `AMP_AGENT_TOKEN`. A revoked
+  token says so and is retried slowly; tokens are redacted by shape and scrubbed from child
+  process environments (#6278, #6306, #6331, #6345, #6356).
+- Base agent container at `v2/agent-container` (Docker and NVIDIA OpenShell), configured by
+  environment variables, keeping the harness key in its state directory so it keeps its identity
+  when recreated, and refusing `AMP_HARNESS_DUMPABLE=1` when real secrets are set (#6287, #6288,
+  #6291, #6338, #6350, #6352).
+
+### Changed
+
+- Remote control speaks protocol v2 (relay forwarding with proven sessions); see
+  `v2/docs/remote-control/protocol.md`. Release order for the server side is in its section 13.1
+  (#6256, #6312, #6321).
+
 ## [0.5.0] - 2026-12-05
 
 Long sessions stay fast and quiet: the chat no longer fills with remote-control reconnect lines,
