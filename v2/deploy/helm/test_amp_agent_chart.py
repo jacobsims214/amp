@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Helm template tests: the amp-agent chart keeps its security shape (AMP #6392).
+
+The chart (v2/deploy/helm/amp-agent, AMP #6391) runs one always-online agent.
+Its agent runs arbitrary tool calls inside the pod, so anything in the
+container's environment (tini's /proc/1/environ) is readable by the agent.
+This test pins down, for the default example values and a few variants:
+
+- One StatefulSet with replicas 1 (the daemon's state lock is in-process only).
+- Pod runs as uid/gid 1000 with fsGroup 1000; the container drops ALL
+  capabilities and forbids privilege escalation.
+- No env entry is sourced from a Secret (valueFrom / secretKeyRef, envFrom
+  secretRef), and no env value or ConfigMap value looks like a secret literal.
+- Every *_FILE variable points inside the read-only Secret mount, and that
+  mount is backed by the named Secret.
+- A readiness probe is set and no liveness probe.
+- /workspace is mounted with a subPath.
+- The harness ConfigMap sets AMP_HARNESS_MODEL, and its TOML parses and has no
+  [models], [roles.*] or [server] table.
+- The render guards refuse secrets in extraEnv.
+
+`--self-test` copies the chart, moves the agent token into env via
+secretKeyRef in the copy's template, and asserts the checks above catch it
+(so the test cannot silently pass a secret-in-env regression).
+
+Usage (needs helm and PyYAML; Python 3.11+ for tomllib):
+
+    python3 v2/deploy/helm/test_amp_agent_chart.py [--self-test]
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import yaml
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CHART = os.path.join(HERE, "amp-agent")
+EXAMPLE_VALUES = os.path.join(CHART, "values-example.yaml")
+SECRET_MOUNT = "/run/secrets/amp-agent"
+SECRET_NAME = "amp-agent-amp-v2"
+
+# Values that look like credentials: AMP agent tokens, OpenAI/Anthropic/OpenRouter
+# keys, GitHub tokens, Slack tokens, AWS keys, PEM blocks, JWTs.
+SECRET_LITERAL = re.compile(
+    r"(aat_[A-Za-z0-9]|sk-[A-Za-z0-9_-]{8,}|sk-ant-|sk-or-|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_"
+    r"|xox[abposr]-|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|eyJ[A-Za-z0-9_-]{10,}\.eyJ)"
+)
+SECRET_NAME_RE = re.compile(r"(?i)(_KEY|_TOKEN|_SECRET|_PASSWORD|_PASS)$")
+
+failures = []
+
+
+def check(cond, msg):
+    if not cond:
+        failures.append(msg)
+        print("FAIL:", msg)
+
+
+def render(*args, chart=CHART):
+    out = subprocess.run(
+        ["helm", "template", "agent", chart, "-n", "amp-agents", "-f", EXAMPLE_VALUES, *args],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    return [d for d in yaml.safe_load_all(out) if d]
+
+
+def render_error(*args):
+    p = subprocess.run(
+        ["helm", "template", "agent", CHART, "-n", "amp-agents", "-f", EXAMPLE_VALUES, *args],
+        capture_output=True, text=True,
+    )
+    return None if p.returncode == 0 else p.stderr
+
+
+def of_kind(docs, kind):
+    return [d for d in docs if d.get("kind") == kind]
+
+
+def invariant_failures(docs, provider=True):
+    """Every invariant violated by a render, as messages (empty: all hold)."""
+    errs = []
+
+    def need(cond, msg):
+        if not cond:
+            errs.append(msg)
+
+    sts_list = of_kind(docs, "StatefulSet")
+    need(len(sts_list) == 1, f"want exactly 1 StatefulSet, got {len(sts_list)}")
+    need(not of_kind(docs, "Deployment"), "chart renders a Deployment; the agent must be a StatefulSet")
+    need(not of_kind(docs, "Secret"), "chart renders a Secret; secrets must be hand-made")
+    if not sts_list:
+        return errs
+    sts = sts_list[0]
+    spec = sts["spec"]
+    need(spec.get("replicas") == 1, f"StatefulSet replicas is {spec.get('replicas')}, want 1")
+
+    pod = spec["template"]["spec"]
+    psc = pod.get("securityContext") or {}
+    need(psc.get("runAsUser") == 1000, f"pod runAsUser is {psc.get('runAsUser')}, want 1000")
+    need(psc.get("runAsGroup") == 1000, f"pod runAsGroup is {psc.get('runAsGroup')}, want 1000")
+    need(psc.get("fsGroup") == 1000, f"pod fsGroup is {psc.get('fsGroup')}, want 1000")
+    need(psc.get("runAsNonRoot") is True, "pod runAsNonRoot is not true")
+    need(pod.get("automountServiceAccountToken") is False, "automountServiceAccountToken is not false")
+    need(not pod.get("shareProcessNamespace"), "shareProcessNamespace is on")
+
+    containers = pod.get("containers") or []
+    need(len(containers) == 1, f"want 1 container, got {len(containers)}")
+    need(not pod.get("initContainers"), "initContainers rendered (they would see the Secret mount and env)")
+    vols = {v["name"]: v for v in pod.get("volumes") or []}
+
+    for c in containers:
+        name = c["name"]
+        csc = c.get("securityContext") or {}
+        drop = ((csc.get("capabilities") or {}).get("drop")) or []
+        need("ALL" in drop, f"{name}: capabilities.drop is {drop}, want ALL")
+        need(not (csc.get("capabilities") or {}).get("add"), f"{name}: adds capabilities")
+        need(csc.get("allowPrivilegeEscalation") is False, f"{name}: allowPrivilegeEscalation is not false")
+        need(not csc.get("privileged"), f"{name}: privileged")
+        need("command" not in c, f"{name}: sets command (bypasses the image's tini + entrypoint)")
+
+        # No secret in the environment.
+        env = c.get("env") or []
+        for e in env:
+            if "valueFrom" in e:
+                vf = e["valueFrom"]
+                need("secretKeyRef" not in vf, f"{name}: env {e['name']} is sourced from a Secret (secretKeyRef)")
+                need(False, f"{name}: env {e['name']} uses valueFrom ({sorted(vf)}); only literal values allowed")
+            val = str(e.get("value", ""))
+            need(not SECRET_LITERAL.search(val), f"{name}: env {e['name']} holds a secret-looking literal")
+            need(not (SECRET_NAME_RE.search(e["name"]) and not e["name"].endswith("_FILE")),
+                 f"{name}: env {e['name']} is named like a secret")
+        for ef in c.get("envFrom") or []:
+            need("secretRef" not in ef, f"{name}: envFrom secretRef {(ef.get('secretRef') or {}).get('name')}")
+
+        # *_FILE vars point inside the Secret mount, which is read-only and backed by the Secret.
+        mounts = {m["mountPath"]: m for m in c.get("volumeMounts") or []}
+        sm = mounts.get(SECRET_MOUNT)
+        need(sm is not None, f"{name}: no volumeMount at {SECRET_MOUNT}")
+        if sm:
+            need(sm.get("readOnly") is True, f"{name}: Secret mount is not readOnly")
+            sv = vols.get(sm["name"]) or {}
+            need((sv.get("secret") or {}).get("secretName") == SECRET_NAME,
+                 f"{name}: {SECRET_MOUNT} is not backed by Secret {SECRET_NAME}: {sv}")
+            mode = (sv.get("secret") or {}).get("defaultMode")
+            need(mode is not None and mode & 0o007 == 0, f"{name}: Secret defaultMode {mode} is world-readable")
+        names = [e["name"] for e in env]
+        dups = sorted({n for n in names if names.count(n) > 1})
+        need(not dups, f"{name}: duplicate env names {dups}")
+        file_vars = [(e["name"], e.get("value", "")) for e in env if e["name"].endswith("_FILE")]
+        need("AMP_AGENT_TOKEN_FILE" in dict(file_vars), f"{name}: AMP_AGENT_TOKEN_FILE not set")
+        for var, path in file_vars:
+            need(str(path).startswith(SECRET_MOUNT + "/"), f"{name}: {var}={path} is outside {SECRET_MOUNT}")
+
+        # Probes.
+        rp = c.get("readinessProbe")
+        need(rp is not None, f"{name}: no readinessProbe")
+        if rp:
+            need((rp.get("exec") or {}).get("command") == ["amp-harness", "serve", "--health"],
+                 f"{name}: readinessProbe is not `amp-harness serve --health`: {rp}")
+        need("livenessProbe" not in c, f"{name}: livenessProbe set (restarts don't fix an AMP outage)")
+
+        # Workspace via subPath.
+        ws = mounts.get("/workspace")
+        need(ws is not None and bool(ws.get("subPath")), f"{name}: /workspace not mounted with a subPath: {ws}")
+        need(ws is None or ws["name"] == "workspace", f"{name}: /workspace not on the workspace PVC")
+
+    vct = {t["metadata"]["name"] for t in spec.get("volumeClaimTemplates") or []}
+    need({"state", "workspace"} <= vct, f"volumeClaimTemplates are {sorted(vct)}, want state and workspace")
+
+    # Harness ConfigMap.
+    cms = of_kind(docs, "ConfigMap")
+    if not provider:
+        need(not cms, "provider.enabled=false still renders the harness ConfigMap")
+        return errs
+    need(len(cms) == 1, f"want 1 ConfigMap, got {len(cms)}")
+    for cm in cms:
+        data = cm.get("data") or {}
+        for k, v in data.items():
+            need(not SECRET_LITERAL.search(str(v)), f"ConfigMap {k} holds a secret-looking literal")
+        model = data.get("AMP_HARNESS_MODEL", "")
+        need(bool(model) and "/" in model, f"AMP_HARNESS_MODEL is {model!r}, want <provider>/<model>")
+        toml_text = data.get("AMP_HARNESS_CONFIG_TOML", "")
+        need(bool(toml_text), "AMP_HARNESS_CONFIG_TOML missing")
+        need(not re.search(r"(?m)^\s*\[\s*roles[.\]]", toml_text), "TOML has a [roles.*] table")
+        need(not re.search(r"(?m)^\s*\[\s*(models|server)\s*\]", toml_text), "TOML has a [models] or [server] table")
+        if tomllib is not None and toml_text:
+            try:
+                cfg = tomllib.loads(toml_text)
+            except tomllib.TOMLDecodeError as e:
+                need(False, f"AMP_HARNESS_CONFIG_TOML does not parse: {e}")
+                cfg = {}
+            need(set(cfg) <= {"providers"}, f"TOML top-level tables are {sorted(cfg)}, want only providers")
+            pid, _, mname = model.partition("/")
+            prov = (cfg.get("providers") or {}).get(pid) or {}
+            need(mname in (prov.get("models") or {}), f"AMP_HARNESS_MODEL {model} not declared in the TOML")
+            need(prov.get("auth") == "command", f"provider auth is {prov.get('auth')!r}, want command")
+            ac = prov.get("auth_command") or []
+            need(len(ac) == 2 and ac[0] == "cat" and ac[1].startswith(SECRET_MOUNT + "/"),
+                 f"auth_command {ac} does not read a file in {SECRET_MOUNT}")
+        envfrom = [ef.get("configMapRef", {}).get("name") for c in containers for ef in c.get("envFrom") or []]
+        need(cm["metadata"]["name"] in envfrom, f"ConfigMap {cm['metadata']['name']} not loaded with envFrom")
+    return errs
+
+
+def expect_ok(label, docs, **kw):
+    for msg in invariant_failures(docs, **kw):
+        check(False, f"[{label}] {msg}")
+
+
+def test_example_render():
+    expect_ok("example", render())
+
+
+def test_variants():
+    # Optional model keys still go to *_FILE paths in the mount.
+    docs = render("--set", "secret.keys.openrouterKey=openrouter-key", "--set", "secret.keys.anthropicKey=anthropic-key")
+    expect_ok("model keys", docs)
+    env = {e["name"]: e.get("value") for e in of_kind(docs, "StatefulSet")[0]["spec"]["template"]["spec"]["containers"][0]["env"]}
+    check(env.get("OPENROUTER_API_KEY_FILE") == f"{SECRET_MOUNT}/openrouter-key", "OPENROUTER_API_KEY_FILE not set from openrouterKey")
+    check(env.get("ANTHROPIC_API_KEY_FILE") == f"{SECRET_MOUNT}/anthropic-key", "ANTHROPIC_API_KEY_FILE not set from anthropicKey")
+    # Provider off: no ConfigMap, still no secret in env.
+    expect_ok("provider off", render("--set", "provider.enabled=false", "--set", "secret.keys.openrouterKey=openrouter-key"),
+              provider=False)
+    # Benign extraEnv still allowed.
+    expect_ok("extraEnv", render("--set", "extraEnv[0].name=RUST_LOG", "--set", "extraEnv[0].value=info"))
+
+
+def test_guards():
+    cases = [
+        (("--set", "extraEnv[0].name=FOO", "--set", "extraEnv[0].valueFrom.secretKeyRef.name=s",
+          "--set", "extraEnv[0].valueFrom.secretKeyRef.key=k"), "uses valueFrom"),
+        (("--set", "extraEnv[0].name=AMP_AGENT_TOKEN", "--set", "extraEnv[0].value=x"), "must not set AMP_AGENT_TOKEN"),
+        (("--set", "extraEnv[0].name=GH_TOKEN", "--set", "extraEnv[0].value=x"), "must not set GH_TOKEN"),
+        (("--set", "extraEnv[0].name=MY_API_KEY", "--set", "extraEnv[0].value=x"), "looks like a secret"),
+        (("--set", "extraEnv[0].name=AMP_HARNESS_MODEL", "--set", "extraEnv[0].value=x"), "must not set AMP_HARNESS_MODEL"),
+        (("--set", "image.tag=latest"), "not latest"),
+        (("--set", "secret.name="), "secret.name is required"),
+        (("--set", "amp.url=http://amp.example"), "must be https"),
+    ]
+    for args, want in cases:
+        err = render_error(*args)
+        check(err is not None and want in err, f"render with {' '.join(args)} should fail with {want!r}, got {err!r}")
+
+
+def self_test():
+    """Mutate a copy of the chart so the agent token is an env var from a Secret;
+    the invariant checks must flag it. Also feed a secret-looking literal."""
+    with tempfile.TemporaryDirectory() as tmp:
+        chart = os.path.join(tmp, "amp-agent")
+        shutil.copytree(CHART, chart)
+        sts_path = os.path.join(chart, "templates", "statefulset.yaml")
+        with open(sts_path) as f:
+            src = f.read()
+        anchor = "          env:\n"
+        assert anchor in src, "self-test: env: anchor not found in statefulset.yaml"
+        injected = (anchor + "            - name: AMP_AGENT_TOKEN\n"
+                    "              valueFrom:\n"
+                    "                secretKeyRef:\n"
+                    "                  name: {{ .Values.secret.name }}\n"
+                    "                  key: agent-token\n")
+        with open(sts_path, "w") as f:
+            f.write(src.replace(anchor, injected, 1))
+        errs = invariant_failures(render(chart=chart))
+        check(any("secretKeyRef" in e for e in errs), f"self-test: secret moved to env not detected; got {errs}")
+
+        # Secret value as a plain literal in env.
+        with open(sts_path, "w") as f:
+            f.write(src.replace(anchor, anchor + "            - name: AMP_URL_X\n"
+                                "              value: \"aat_0123456789abcdef\"\n", 1))
+        errs = invariant_failures(render(chart=chart))
+        check(any("secret-looking literal" in e for e in errs), f"self-test: secret literal in env not detected; got {errs}")
+
+        # *_FILE outside the mount.
+        with open(sts_path, "w") as f:
+            f.write(src.replace(anchor, anchor + "            - name: GIT_TOKEN_FILE\n"
+                                "              value: /data/state/git-token\n", 1))
+        errs = invariant_failures(render(chart=chart))
+        check(any("outside" in e for e in errs), f"self-test: *_FILE outside the mount not detected; got {errs}")
+
+
+def main():
+    test_example_render()
+    test_variants()
+    test_guards()
+    if "--self-test" in sys.argv[1:]:
+        self_test()
+    if tomllib is None:
+        print("note: tomllib unavailable (Python < 3.11); TOML parse checks skipped")
+    if failures:
+        print(f"\n{len(failures)} failure(s)")
+        sys.exit(1)
+    print("amp-agent chart tests: all passed")
+
+
+if __name__ == "__main__":
+    main()
