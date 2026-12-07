@@ -196,6 +196,9 @@ pub enum NoticeLevel {
     Error,
 }
 
+/// The error a message cut by a stream retry ends with (#6420).
+pub const STREAM_CUT: &str = "the model's stream was cut mid-response; sending the request again";
+
 /// An assistant message's usage, integers only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatUsage {
@@ -555,6 +558,25 @@ impl ChatMapper {
                 message,
                 assistant_message_event,
             } => {
+                // #6420: the provider's stream was cut and the request is being sent again; an
+                // update with no content says what streamed so far is gone. End that message
+                // (viewers append deltas, so the retry's text must not land in it) and let the
+                // retry's first delta start a new one.
+                if message.content.is_empty() && self.streamed {
+                    if let Some(id) = self.current.take() {
+                        out.push(ChatEvent::MessageEnd {
+                            message_id: id,
+                            stop_reason: "error".to_owned(),
+                            error: Some(STREAM_CUT.to_owned()),
+                            model: message.model.clone(),
+                            provider: message.provider.clone(),
+                            usage: ChatUsage::default(),
+                            error_summary: Some(STREAM_CUT.to_owned()),
+                        });
+                    }
+                    self.streamed = false;
+                    return out;
+                }
                 let (delta, thinking) = match assistant_message_event {
                     AssistantMessageEvent::TextDelta { delta, .. } => (delta, false),
                     AssistantMessageEvent::ThinkingDelta { delta, .. } => (delta, true),

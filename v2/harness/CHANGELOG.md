@@ -5,6 +5,21 @@ from AMP's server images, and follows [Semantic Versioning](https://semver.org/)
 tagged `harness-vX.Y.Z`. The versioning and compatibility policy is D14 in the AMP project 2 KB,
 `decisions/amp-harness-architecture.md`. How to cut a release: [RELEASING.md](RELEASING.md).
 
+## [0.6.3] - 2026-12-07
+
+### Fixed
+
+- A model stream cut mid-response no longer kills the worker or the chat turn (#6420). When the
+  connection drops while the reply is streaming (reset, EOF / TLS close_notify missing, h2
+  GOAWAY / RST_STREAM, a body that ends before its final event, or `stream_idle_timeout_secs`
+  passing mid-stream), the provider sends the same request again, up to 3 times with 1 s / 2 s /
+  4 s backoff plus jitter. No tool from that turn has run yet. The cut attempt's partial output is
+  dropped: the TUI clears it, and the remote chat ends that message as cut and streams the retry
+  as a new one, so no text shows twice. Each retry is logged once, with no prompt content. HTTP
+  errors (4xx included) and content errors are not retried this way, and after 3 retries the
+  error ends the turn as before. Seen with the Avware gateway's load balancer, where one cut
+  ended every worker that shared the connection (#6419).
+
 ## [0.6.2] - 2026-12-07
 
 Re-release of 0.6.0's content (remote control v2) with the release-workflow fix. The
