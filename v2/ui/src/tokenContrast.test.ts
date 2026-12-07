@@ -43,7 +43,7 @@ describe('token contrast (WCAG AA small text)', () => {
     for (const g of GROUNDS) expect(ratio(light[ink], light[g]), `${ink} on ${g}`).toBeGreaterThanOrEqual(4.5)
   })
 
-  it.each(['ink', 'ink-2', 'ink-3', 'danger-ink', 'success-ink', 'warning-ink'])(
+  it.each(['ink', 'ink-2', 'ink-3', 'accent-ink', 'danger-ink', 'success-ink', 'warning-ink'])(
     'dark --%s clears 4.5:1 on every dark ground',
     (ink) => {
       for (const g of [...GROUNDS.map((k) => dark[k]), ...DARK_TINTS]) {
@@ -53,7 +53,7 @@ describe('token contrast (WCAG AA small text)', () => {
   )
 
   it('light *-ink tokens clear 4.5:1 on white surfaces', () => {
-    for (const ink of ['danger-ink', 'success-ink', 'warning-ink']) {
+    for (const ink of ['accent-ink', 'danger-ink', 'success-ink', 'warning-ink']) {
       for (const g of ['surface', 'surface-2']) {
         expect(ratio(light[ink], light[g]), `${ink} on ${g}`).toBeGreaterThanOrEqual(4.5)
       }

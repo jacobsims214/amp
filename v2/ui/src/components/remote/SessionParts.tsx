@@ -393,7 +393,7 @@ function WorkerRow({ w, now, full = false }: { w: WorkerInfo; now: number; full?
   const ticket = displayStateOf(w.ticket_state)
   const tone = WORKER_TONE[w.state] ?? 'border-line'
   const dot = ticket && <span title={`Ticket: ${STATE_LABEL[ticket]}`} className="inline-flex shrink-0"><StateDot state={ticket} size={7} /></span>
-  const id = <span className="amp-num font-semibold text-accent shrink-0">#{w.task_id}</span>
+  const id = <span className="amp-num font-semibold text-accent-ink shrink-0">#{w.task_id}</span>
   const state = <span className={`amp-num shrink-0 ${WORKER_STATE_INK[w.state] ?? 'text-ink-2'}`} data-testid="worker-state">· {workerState(w, now)}</span>
   if (full) return (
     <div data-testid="roster-row" data-state={w.state} data-ticket={w.task_id} title={workerLine(w, now, true)}

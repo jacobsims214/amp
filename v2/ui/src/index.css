@@ -26,6 +26,7 @@
   /* Action */
   --primary:     #16181B;   /* primary buttons, focus */
   --accent:      #C23D23;   /* selected marks, flags, alarm; darkened for AA on white text */
+  --accent-ink:  #C23D23;   /* the accent as small text: 5.0:1 on --surface-2 */
   --link:        #2C66B8;   /* links, info, selection tints */
 
   /* Signature bands */
@@ -85,6 +86,7 @@
 
   --primary:     #F0F1F3;
   --accent:      #C23D23;
+  --accent-ink:  #E8806A;   /* --accent is 3.2:1 on dark grounds: text uses this (#6367) */
   --link:        #7DA7EC;
 
   --band-1:      #C23D23;
@@ -148,6 +150,7 @@
   --color-on-ink: var(--on-ink);
   --color-primary: var(--primary);
   --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
   --color-link: var(--link);
   --color-band-1: var(--band-1);
   --color-band-2: var(--band-2);
