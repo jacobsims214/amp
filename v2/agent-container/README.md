@@ -153,7 +153,7 @@ file and give its path in a `*_FILE` variable:
 
 | Secret | File variable | How it is used |
 |--------|---------------|----------------|
-| Agent token | `AMP_AGENT_TOKEN_FILE` | The entrypoint reads it into an unexported variable and exports it only for the final `exec`, so only amp-harness gets it (not git, jq or the clone), which reads it once and removes it from its environment. amp-harness marks itself non-dumpable, so its own `/proc/<pid>/environ` is unreadable to other processes. |
+| Agent token | `AMP_AGENT_TOKEN_FILE` | The entrypoint reads it into an unexported variable and exports it only for the final `exec`, so only amp-harness gets it (not git, jq or the clone), which reads it once and removes it from its environment. On Linux amp-harness also marks itself non-dumpable, so other processes without `CAP_SYS_PTRACE` can't read its `/proc/<pid>/environ`, and (glibc, which this image uses) blanks every value in its original environment block in place, so its `/proc/<pid>/environ` shows only `NAME=` entries even to root with `CAP_SYS_PTRACE`. |
 | Model keys | `OPENROUTER_API_KEY_FILE`, `ANTHROPIC_API_KEY_FILE` | Same as the agent token. |
 | Git token | `GIT_TOKEN_FILE` or `GH_TOKEN_FILE` | Never read into any environment: git's credential helper reads the file at each git call. `gh` doesn't read `GH_TOKEN_FILE`; the agent runs `GH_TOKEN=$(<"$GH_TOKEN_FILE") gh ...`. |
 
@@ -170,8 +170,19 @@ environment picks it up); it does not hide it from a determined agent. For the g
 intended (the agent is meant to push); for the AMP token and model keys, the stronger boundary is
 [OpenShell mode](#openshell-mode), where the sandbox only ever holds placeholders.
 
-Don't add `SYS_PTRACE` or `--privileged` to this container: with `CAP_SYS_PTRACE` a process can read
-amp-harness's environment and memory despite the non-dumpable flag.
+What amp-harness does on Linux (none of it applies to tini's `/proc/1/environ`, so a secret passed
+as a plain environment variable stays readable there whatever amp-harness does; use `*_FILE`):
+
+| Layer | Effect | Limit |
+|-------|--------|-------|
+| Non-dumpable (`prctl(PR_SET_DUMPABLE, 0)` at start) | Other processes, including the agent's own bash calls (same user), can't read amp-harness's `/proc/<pid>/environ`, `mem` or `fd`. | A process with `CAP_SYS_PTRACE` still can. Skipped with `AMP_HARNESS_DUMPABLE=1` ([OpenShell mode](#openshell-mode) only). |
+| Environment block scrubbed in place (glibc) | `/proc/<pid>/environ` is read live from the process's original environment strings. amp-harness zeroes every value there and keeps its environment in heap copies, so even root with `CAP_SYS_PTRACE` sees only `NAME=` entries: no agent token, `AMP_TOKEN` or model key. | Not done on musl or non-Linux systems. |
+| Redaction | The daemon's log and the remote link redact every known secret and anything shaped like an agent token. | Covers output only. |
+
+Residual risk (accepted, see protocol.md 8.4.3): the agent token and model keys still live in
+amp-harness's memory, which a process with `CAP_SYS_PTRACE` can read. So don't add `SYS_PTRACE` or
+`--privileged` to this container (Docker drops `CAP_SYS_PTRACE` by default), and don't share its
+PID namespace with a privileged container (`--pid=container:...`).
 
 ## Environment variables
 
@@ -447,6 +458,12 @@ cache.
 - **Logs.** The entrypoint never prints a secret's value, only variable names. The daemon redacts
   known secrets (and anything shaped like an agent token) from its JSON log and never logs the
   pairing link.
+- **Process environment (Linux).** amp-harness is non-dumpable and, on glibc, blanks the values in
+  its original environment block, so `/proc/<pid>/environ` of amp-harness shows no secret, even to
+  root with `CAP_SYS_PTRACE` (see [Why secrets go in as files](#why-secrets-go-in-as-files)). Two
+  things remain: a secret passed as a plain environment variable is still in tini's
+  `/proc/1/environ` (use `*_FILE`), and the secrets live in amp-harness's memory, readable with
+  `CAP_SYS_PTRACE` (residual risk, protocol.md 8.4.3).
 - Don't run it with `--privileged` or `--cap-add SYS_PTRACE`, and don't put secrets in `.env` or
   `environment:`.
 
