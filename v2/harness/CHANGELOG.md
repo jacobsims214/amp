@@ -5,6 +5,19 @@ from AMP's server images, and follows [Semantic Versioning](https://semver.org/)
 tagged `harness-vX.Y.Z`. The versioning and compatibility policy is D14 in the AMP project 2 KB,
 `decisions/amp-harness-architecture.md`. How to cut a release: [RELEASING.md](RELEASING.md).
 
+## [0.6.2] - 2026-12-07
+
+Re-release of 0.6.0's content (remote control v2) with the release-workflow fix. The
+`harness-v0.6.0` and `harness-v0.6.1` tags never published binaries: 0.6.0's release run was
+skipped when the macOS install test was cancelled for lack of a runner, and the `harness-v0.6.1`
+tag failed the tag-vs-crate-version check because `Cargo.toml` still said 0.6.0. 0.6.2 is the
+first installable 0.6 release; there is no separate 0.6.1 release.
+
+### Fixed
+
+- Release workflow: the macOS install test is now a non-blocking job, so a cancelled or queued
+  macOS runner can no longer skip the build, package and publish jobs (#6403, PR #207).
+
 ## [0.6.0] - 2026-12-07
 
 Remote control v2: the harness runs as an always-online daemon, AMP's web UI becomes a full
