@@ -28,9 +28,18 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/component: agent
 {{- end -}}
 
-{{/* One TOML value from a Helm value: bool, integer, string or list of strings. */}}
+{{/* One TOML value from a Helm value: bool, integer, string, list of strings, or a flat map of
+     snake_case keys to strings (an inline table, e.g. ModelSpec.thinking_map). */}}
 {{- define "amp-agent.tomlValue" -}}
-{{- if kindIs "bool" . -}}
+{{- if kindIs "map" . -}}
+{{- $pairs := list -}}
+{{- range $k, $v := . -}}
+{{- if not (regexMatch "^[a-z][a-z0-9_]*$" $k) }}{{ fail (printf "amp-agent: invalid provider table key %q" $k) }}{{ end -}}
+{{- if not (kindIs "string" $v) }}{{ fail (printf "amp-agent: provider table %q value must be a string, got %s" $k (kindOf $v)) }}{{ end -}}
+{{- $pairs = append $pairs (printf "%s = %s" $k (toJson $v)) -}}
+{{- end -}}
+{{- printf "{ %s }" (join ", " $pairs) -}}
+{{- else if kindIs "bool" . -}}
 {{- . -}}
 {{- else if or (kindIs "float64" .) (kindIs "int" .) (kindIs "int64" .) -}}
 {{- int64 . -}}
