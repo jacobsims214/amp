@@ -21,6 +21,10 @@ This test pins down, for the default example values and a few variants:
   [models], [roles.*] or [server] table.
 - The render guards refuse secrets in extraEnv.
 - A provider.model change alone changes the pod's harness-config checksum.
+- For the deployed values (amp-v2, avware-website), the model every role runs
+  on has a thinking_map sending only a reasoning_effort the Avware gateway
+  accepts (none, low, high, xhigh), and medium (inherit mode's default level)
+  sends "high" (AMP #6408: the gateway 400s on "medium").
 
 `--self-test` copies the chart, moves the agent token into env via
 secretKeyRef in the copy's template, and asserts the checks above catch it
@@ -266,6 +270,45 @@ def test_checksum():
     check(model_change_rolls_pod(), "checksum/harness-config does not change when only provider.model changes")
 
 
+# The reasoning_effort values the Avware gateway accepts for avware-general (checked live 2026-12-07:
+# 200 for these; 400 for medium, minimal, max and off), and the harness's
+# thinking levels (models.toml). AMP #6408: an unmapped level is sent under its own name, so
+# medium (inherit mode's default for every role) went out as "medium" and every request 400'd.
+GATEWAY_EFFORTS = {"none", "low", "high", "xhigh"}
+THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+DEPLOYED_VALUES = ("values-amp-v2.yaml", "values-avware-website.yaml")
+
+
+def role_model_spec(docs):
+    cm = of_kind(docs, "ConfigMap")[0]["data"]
+    pid, _, mname = cm["AMP_HARNESS_MODEL"].partition("/")
+    cfg = tomllib.loads(cm["AMP_HARNESS_CONFIG_TOML"])
+    return cfg["providers"][pid]["models"][mname]
+
+
+def test_reasoning_effort():
+    if tomllib is None:
+        return
+    for vf in ("values-example.yaml",) + DEPLOYED_VALUES:
+        out = subprocess.run(
+            ["helm", "template", "agent", CHART, "-n", "amp-agents", "-f", os.path.join(CHART, vf)],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        spec = role_model_spec([d for d in yaml.safe_load_all(out) if d])
+        tm = spec.get("thinking_map") or {}
+        check(set(tm) == set(THINKING_LEVELS), f"[{vf}] thinking_map levels are {sorted(tm)}, want all of {THINKING_LEVELS}")
+        bad = {k: v for k, v in tm.items() if v not in GATEWAY_EFFORTS}
+        check(not bad, f"[{vf}] thinking_map sends reasoning_effort the gateway rejects: {bad}")
+        check(tm.get("medium") == "high", f"[{vf}] medium maps to {tm.get('medium')!r}, want 'high'")
+    # A thinking_map value must be a string, and its keys snake_case.
+    for args, want in [
+        (("--set", "provider.models.avware-general.thinking_map.medium=1"), "value must be a string"),
+        (("--set", "provider.models.avware-general.thinking_map.Medium=high"), "invalid provider table key"),
+    ]:
+        err = render_error(*args)
+        check(err is not None and want in err, f"render with {' '.join(args)} should fail with {want!r}, got {err!r}")
+
+
 def test_guards():
     cases = [
         (("--set", "extraEnv[0].name=FOO", "--set", "extraEnv[0].valueFrom.secretKeyRef.name=s",
@@ -350,6 +393,7 @@ def main():
     test_example_render()
     test_variants()
     test_checksum()
+    test_reasoning_effort()
     test_guards()
     if "--self-test" in sys.argv[1:]:
         self_test()

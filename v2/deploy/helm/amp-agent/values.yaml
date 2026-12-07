@@ -80,13 +80,28 @@ provider:
   # The model every role runs on (must be one of `models`).
   model: avware-general
   # [providers.<id>.models."<name>"] tables. Allowed fields: name, reasoning, context_window,
-  # max_tokens, input (text|image), plus scalar/list fields of ModelSpec.
+  # max_tokens, input (text|image), plus scalar/list fields of ModelSpec and flat string maps
+  # (thinking_map).
   models:
     avware-general:
       context_window: 262144
       max_tokens: 32768
       input: ["text", "image"]
       reasoning: true
+      # Harness thinking level -> the `reasoning_effort` the gateway gets (AMP #6408). Checked live
+      # 2026-12-07: avware-general returns 200 for none, low, high and xhigh, and 400 for medium,
+      # minimal, max and off. ("off" is in the backend's error text, but the gateway's own schema
+      # rejects it. "none" turns reasoning off.) Without this map, inherit mode's default level
+      # (medium) went out as "medium". Every level now maps to an accepted value, and medium,
+      # every role's default, sends "high".
+      thinking_map:
+        "off": none
+        minimal: low
+        low: low
+        medium: high
+        high: high
+        xhigh: xhigh
+        max: xhigh
   # Extra top-level provider fields (scalars/lists only), e.g. request_timeout_secs: 600.
   extra: {}
 
