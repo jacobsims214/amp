@@ -1611,6 +1611,14 @@ place. A UI that gets `replaced` MUST close its `EventSource` and MUST NOT recon
 it replaces the oldest stream again and the tabs keep replacing each other. It shows "This session is open in
 another tab" with an action that attaches again.
 
+**A stream's lifetime (#6415).** The relay ends each stream after at most 20 minutes (18 to 20, at random, so
+tabs opened together don't reconnect together; `RELAY_VIEWER_LIFETIME` sets the 20). The end is a plain end of
+the response: no `relay` frame, so not `replaced` and not `ended`. The stream's slot is freed at once. The UI
+reconnects as for any dropped stream (after about 1 s) and resumes with `from_seq` = its last applied seq + 1
+(an `EventSource` would send `Last-Event-ID`), so nothing is lost or shown twice: events queued but not yet
+written are still in the buffer and are replayed. This bounds how long a stream left half-open by a proxy or a
+relay switchover can hold a slot, even when no other tab attaches to replace it.
+
 **Where the replay starts.** With `Last-Event-ID: L`, events with `seq ≥ L+1`. Otherwise with `from_seq=N`,
 events with `seq ≥ N`. With neither, from the oldest buffered event. `Last-Event-ID` wins when both are present.
 
@@ -1628,7 +1636,7 @@ Frames, in this order:
    `{"type": "ended", "reason": "…"}` just before the relay closes the stream for good, or with
    `{"type": "replaced", "reason": "newer_viewer"}` when a newer attach of the same person replaced this stream
    (#6413, above; don't reconnect)
-8. A `: ka` comment every 20 s
+8. A `: ka` comment every 20 s, until the stream's lifetime ends it with no frame (above; reconnect and resume)
 
 `relay` frames are **unsigned status from AMP**. The UI uses them for the online badge, the gap notice and the
 end screen, and never as chat content or as a reason to trust anything. If the browser hears nothing for 60 s,

@@ -13,9 +13,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/simstech/amp-api/internal/authz"
@@ -366,8 +368,19 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 		slog.Warn("recording remote activity failed", "session", sess.ID, "err", err)
 	}
 
+	rl.serveViewer(ctx, w, live, st, initial)
+}
+
+// serveViewer writes a viewer's stream: the retry hint, initial, then st's
+// frames until the stream is closed (replaced, ended), the client goes, or
+// its lifetime runs out (#6415). A lifetime end is a plain end of the
+// response, not a relay frame, so the browser reconnects and resumes from its
+// last seq. Whichever way it ends, st's viewer slot is freed.
+func (rl *Relay) serveViewer(ctx context.Context, w http.ResponseWriter, live *Live, st *stream, initial []frame) {
+	life := time.NewTimer(rl.viewerLifetime())
+	defer life.Stop()
 	out := rl.startSSE(w)
-	ok = out.raw("retry: 3000\n\n") == nil
+	ok := out.raw("retry: 3000\n\n") == nil
 	for _, f := range initial {
 		if !ok {
 			break
@@ -375,7 +388,7 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 		ok = out.write(f) == nil
 	}
 	if ok {
-		rl.pump(ctx, out, st)
+		rl.pump(ctx, out, st, life.C)
 	}
 
 	live.mu.Lock()
@@ -386,6 +399,16 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 	live.mu.Unlock()
 	st.close()
 	st.drain()
+}
+
+// viewerLifetime is one viewer stream's lifetime: ViewerLifetime less a
+// random part of ViewerLifetimeJitter.
+func (rl *Relay) viewerLifetime() time.Duration {
+	d, j := rl.cfg.ViewerLifetime, rl.cfg.ViewerLifetimeJitter
+	if j > 0 && j < d {
+		d -= rand.N(j)
+	}
+	return d
 }
 
 // pinLookup reads the relay's record of a device (remote_devices) for the

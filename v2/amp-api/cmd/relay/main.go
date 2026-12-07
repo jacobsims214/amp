@@ -156,8 +156,18 @@ func run() error {
 	// Readiness keeps checking the schema after startup: a rollback of
 	// amp-api's migrations under a newer relay takes it out of service.
 	schema := &relay.SchemaGate{Version: schemaVersion, Applied: repo.MigrationApplied}
+	relayCfg := relay.Config{AppURL: appURL, Cluster: node}
+	// RELAY_VIEWER_LIFETIME caps one browser event stream (default 20m,
+	// #6415); the browser reconnects and resumes when it ends.
+	if v := os.Getenv("RELAY_VIEWER_LIFETIME"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("RELAY_VIEWER_LIFETIME %q: want a positive duration like 20m", v)
+		}
+		relayCfg.ViewerLifetime = d
+	}
 	srv := relayserver.New(svc, relayserver.Options{
-		Relay:       relay.Config{AppURL: appURL, Cluster: node},
+		Relay:       relayCfg,
 		HarnessAuth: harnessVerifier.Middleware,
 		BrowserAuth: browserVerifier.Middleware,
 		ClientIP:    reqctx.FromEnv(),
