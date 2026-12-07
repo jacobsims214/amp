@@ -38,14 +38,21 @@ function senderInto(relay: MockRelay, fail?: (env: CommandEnvelope) => RelayErro
   return { s, attempts }
 }
 
-/** Runs fake time forward until `p` settles (real I/O, like the SHA-256, gets turns in between), then
- *  lets the mock harness answer what it was sent. */
+/** Runs fake time forward until `p` settles, then lets the mock harness answer what it was sent.
+ *
+ *  The fake clock moves only when a timer is pending (the pacer's or the Retry-After pause, an abort
+ *  scheduled by the test), and then only to that timer's deadline. While real async work is in flight
+ *  (the SHA-256 of the file, signing, the relay's checks) it yields a real turn and leaves the clock
+ *  alone. So the measured elapsed time is exactly the sum of the waits the code asked for, however slow
+ *  the machine is (#6372: stepping 50 ms every turn turned a loaded CI runner's real work into ~22 s of
+ *  fake time and failed the 10 MiB test at 73.7 s). */
 async function settle<T>(p: Promise<T>): Promise<T> {
   let done = false
   p.then(() => { done = true }, () => { done = true })
-  for (let i = 0; i < 20_000 && !done; i++) {
-    await vi.advanceTimersByTimeAsync(50)
+  const deadline = performance.now() + 30_000 // real time: a hang fails here, not at vitest's timeout
+  while (!done && performance.now() < deadline) {
     await new Promise(r => setImmediate(r))
+    if (!done && vi.getTimerCount() > 0) await vi.advanceTimersToNextTimerAsync()
   }
   await vi.runOnlyPendingTimersAsync() // the mock harness answers each command on a 0 ms timer
   return p
