@@ -175,6 +175,56 @@ export function reopenCopy(offer: ReopenOffer): { label: string; hint: string } 
   }
 }
 
+// ---- The working chain: new → triaging → accepted → in_progress ----
+
+/**
+ * The team's plain forward steps, one per state (AMP #6398).
+ *
+ * `request_transitions_test.go`'s expectedLifecycle has exactly three plain
+ * team edges before delivery — new → triaging, triaging → accepted,
+ * accepted → in_progress — all at the team capability, all through the one
+ * generic `POST …/transition` route. Delivery (in_progress → delivered) is the
+ * Deliver panel's, and every other edge is a question, a close or a reopen with
+ * its own act, so none of them is offered here. Without these three the Deliver
+ * panel's "must be in progress" could never be satisfied from the page.
+ */
+const TEAM_FORWARD_EDGES: readonly { from: RequestStatus; to: RequestStatus; label: string; hint: string }[] = [
+  {
+    from: 'new', to: 'triaging', label: 'Start triage',
+    hint: 'Moves it to Triaging: the team is looking at it. The requester can no longer edit the brief.',
+  },
+  {
+    from: 'triaging', to: 'accepted', label: 'Accept the work',
+    hint: 'Moves it to Accepted: the team has agreed to do it.',
+  },
+  {
+    from: 'accepted', to: 'in_progress', label: 'Start work',
+    hint: 'Moves it to In progress. Deliver becomes available from there.',
+  },
+]
+
+export interface ForwardMove {
+  offered: boolean
+  /** The destination, when offered. */
+  to?: RequestStatus
+  label: string
+  hint: string
+  /** Why not, when the state has a forward step the caller may not take. */
+  reason: string
+}
+
+/**
+ * The one forward move legal from the request's state, or null when the state
+ * has none (needs_information waits for an answer; in_progress delivers; the
+ * closed and delivered states have their own acts).
+ */
+export function forwardMove(req: Pick<TeamRequest, 'state'>, standing: InboxStanding): ForwardMove | null {
+  const edge = TEAM_FORWARD_EDGES.find(e => e.from === req.state)
+  if (!edge) return null
+  if (!standing.member) return { offered: false, label: edge.label, hint: edge.hint, reason: notAMemberReason() }
+  return { offered: true, to: edge.to, label: edge.label, hint: edge.hint, reason: '' }
+}
+
 // ---- The six detail states, named ----
 
 /**

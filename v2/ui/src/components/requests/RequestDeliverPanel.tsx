@@ -58,7 +58,6 @@ type Failure = { title: string; message: string }
 
 export function RequestDeliverPanel(props: RequestDeliverPanelProps) {
   const { request, outcome, evidence, canDeliver, onDeliver, onAttachEvidence, hrefFor, requesterLabel } = props
-  const guard = deliverGuard(request, outcome)
   const [brief, setBrief] = useState('')
   const [noArtifact, setNoArtifact] = useState(false)
   const [busy, setBusy] = useState<'deliver' | 'attach' | null>(null)
@@ -68,6 +67,7 @@ export function RequestDeliverPanel(props: RequestDeliverPanelProps) {
   const [attachId, setAttachId] = useState('')
 
   const briefText = brief.trim()
+  const guard = deliverGuard(request, outcome, { briefTyped: briefText !== '', noArtifact })
   // The panel's own precondition, on top of the server's: a delivery needs a
   // sentence in the box it is looking at. The server's gate is still the
   // authority — this only keeps a person from pressing a button that would be

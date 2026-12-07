@@ -305,6 +305,22 @@ describe('delivery: the guard is the server’s, and its explanations are senten
     expect(g.reason).toContain('has not delivered it yet')
   })
 
+  it('with the panel’s draft, is ready at In progress from the typed brief and evidence (AMP #6398)', () => {
+    // The server never sets delivered_eligible before delivery, so the panel's
+    // own pending act is what makes Mark delivered reachable.
+    const ip = req({ state: 'in_progress' })
+    expect(deliverGuard(ip, outcome(), { briefTyped: true, noArtifact: true })).toMatchObject({ ready: true, block: 'none' })
+    expect(deliverGuard(ip, outcome({ total: 1 }), { briefTyped: true, noArtifact: false }).ready).toBe(true)
+    expect(deliverGuard(ip, outcome({ total: 1 }), { briefTyped: false, noArtifact: false }).block).toBe('brief')
+    expect(deliverGuard(ip, outcome(), { briefTyped: true, noArtifact: false }).block).toBe('evidence')
+    // Never from a state the delivery edge does not leave.
+    for (const state of ['new', 'triaging', 'accepted', 'needs_information'] as const) {
+      const g = deliverGuard(req({ state }), outcome({ total: 1 }), { briefTyped: true, noArtifact: false })
+      expect(g.ready, state).toBe(false)
+      expect(g.block, state).toBe('state')
+    }
+  })
+
   it('reads the outcome brief only when the team wrote one', () => {
     expect(outcomeBrief(req())).toBeNull()
     expect(outcomeBrief(req({ outcome_brief: '   ' }))).toBeNull()

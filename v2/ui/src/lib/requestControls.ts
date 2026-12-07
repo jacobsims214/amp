@@ -339,6 +339,12 @@ export interface DeliverGuard {
   delivered: boolean
 }
 
+/** What the Deliver panel holds for the act it is about to make: its typed brief and its no-artifact box. */
+export interface DeliverDraft {
+  briefTyped: boolean
+  noArtifact: boolean
+}
+
 /** States a request is delivered in. Both mean "the desk stated the outcome exists". */
 const DELIVERED_STATES: readonly RequestStatus[] = ['delivered', 'requester_accepted']
 
@@ -352,7 +358,11 @@ const DELIVERABLE_STATE: RequestStatus = 'in_progress'
  * rejected one is not "needs a brief" — telling the team to write a brief for a
  * request they declined would be the panel misunderstanding the lifecycle.
  */
-export function deliverGuard(req: Pick<TeamRequest, 'state' | 'outcome_brief'>, outcome: RequestOutcome): DeliverGuard {
+export function deliverGuard(
+  req: Pick<TeamRequest, 'state' | 'outcome_brief'>,
+  outcome: RequestOutcome,
+  draft?: DeliverDraft,
+): DeliverGuard {
   const delivered = DELIVERED_STATES.includes(req.state)
   if (delivered) {
     const eligible = outcome.delivered_eligible
@@ -376,6 +386,32 @@ export function deliverGuard(req: Pick<TeamRequest, 'state' | 'outcome_brief'>, 
   const serverReason = outcome.blocked_reason?.trim() ?? ''
   if (outcome.delivered_eligible && req.state === DELIVERABLE_STATE) {
     return { ready: true, block: 'none', reason: serverReason, delivered: false }
+  }
+  if (draft) {
+    // The panel's pending act (AMP #6398). The server only sets
+    // `delivered_eligible` on a request that is already delivered
+    // (request_outcome.go), so before delivery the facts that decide it are the
+    // ones this delivery will carry: the brief typed in the box (DeliverRequest
+    // probes the caller's brief, not the stored one) and evidence — a live
+    // delivered link or the explicit no-artifact record. The server re-checks
+    // every one of them on the write.
+    const evidenced = outcome.total > 0 || outcome.no_artifact || draft.noArtifact
+    const block: DeliverBlock = req.state !== DELIVERABLE_STATE
+      ? 'state'
+      : !draft.briefTyped
+        ? 'brief'
+        : !evidenced
+          ? 'evidence'
+          : 'none'
+    return block === 'none'
+      ? { ready: true, block, reason: '', delivered: false }
+      // The server's sentence while it still describes the panel (the state, or
+      // a brief nobody has typed yet); once a brief is typed it is stale, since
+      // it reads the stored brief, so this file's sentence takes over.
+      : {
+          ready: false, block, delivered: false,
+          reason: (block === 'state' || block === 'brief') && serverReason ? serverReason : deliverBlockReason(block),
+        }
   }
   const briefSet = outcome.outcome_brief_set || req.outcome_brief.trim() !== ''
   const hasEvidence = outcome.no_artifact || outcome.total > 0
