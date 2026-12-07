@@ -14,7 +14,9 @@ This test pins down, for the default example values and a few variants:
 - Every *_FILE variable points inside the read-only Secret mount, and that
   mount is backed by the named Secret.
 - A readiness probe is set and no liveness probe.
-- /workspace is mounted with a subPath.
+- The workspace PVC is mounted with no subPath, and AMP_WORKSPACE is a
+  subdirectory of its mountPath (so the entrypoint, uid 1000, creates the
+  checkout dir and git's ownership check passes; AMP #6399).
 - The harness ConfigMap sets AMP_HARNESS_MODEL, and its TOML parses and has no
   [models], [roles.*] or [server] table.
 - The render guards refuse secrets in extraEnv.
@@ -167,10 +169,19 @@ def invariant_failures(docs, provider=True):
                  f"{name}: readinessProbe is not `amp-harness serve --health`: {rp}")
         need("livenessProbe" not in c, f"{name}: livenessProbe set (restarts don't fix an AMP outage)")
 
-        # Workspace via subPath.
-        ws = mounts.get("/workspace")
-        need(ws is not None and bool(ws.get("subPath")), f"{name}: /workspace not mounted with a subPath: {ws}")
-        need(ws is None or ws["name"] == "workspace", f"{name}: /workspace not on the workspace PVC")
+        # Workspace PVC: no subPath (the kubelet would create it as root and git refuses a
+        # checkout it doesn't own), and AMP_WORKSPACE is a subdirectory of the mount, which the
+        # entrypoint creates as uid 1000.
+        ws_mounts = [m for m in c.get("volumeMounts") or [] if m["name"] == "workspace"]
+        need(len(ws_mounts) == 1, f"{name}: want 1 mount of the workspace PVC, got {ws_mounts}")
+        for ws in ws_mounts:
+            need("subPath" not in ws and "subPathExpr" not in ws,
+                 f"{name}: workspace PVC mounted with a subPath (kubelet-made, root-owned: git refuses it): {ws}")
+            root = ws["mountPath"].rstrip("/")
+            wsenv = str(dict((e["name"], e.get("value")) for e in env).get("AMP_WORKSPACE") or "")
+            rel = wsenv[len(root) + 1:] if wsenv.startswith(root + "/") else ""
+            need(bool(rel) and all(p not in ("", ".", "..") for p in rel.split("/")),
+                 f"{name}: AMP_WORKSPACE={wsenv!r} is not a subdirectory of the workspace mount {root}")
 
     vct = {t["metadata"]["name"] for t in spec.get("volumeClaimTemplates") or []}
     need({"state", "workspace"} <= vct, f"volumeClaimTemplates are {sorted(vct)}, want state and workspace")
@@ -229,6 +240,11 @@ def test_variants():
     # Provider off: no ConfigMap, still no secret in env.
     expect_ok("provider off", render("--set", "provider.enabled=false", "--set", "secret.keys.openrouterKey=openrouter-key"),
               provider=False)
+    # Custom workspace dir.
+    docs = render("--set", "persistence.workspace.dir=checkout")
+    expect_ok("workspace dir", docs)
+    env = {e["name"]: e.get("value") for e in of_kind(docs, "StatefulSet")[0]["spec"]["template"]["spec"]["containers"][0]["env"]}
+    check(env.get("AMP_WORKSPACE") == "/workspace/checkout", f"AMP_WORKSPACE is {env.get('AMP_WORKSPACE')!r}, want /workspace/checkout")
     # Benign extraEnv still allowed.
     expect_ok("extraEnv", render("--set", "extraEnv[0].name=RUST_LOG", "--set", "extraEnv[0].value=info"))
 
@@ -244,6 +260,10 @@ def test_guards():
         (("--set", "image.tag=latest"), "not latest"),
         (("--set", "secret.name="), "secret.name is required"),
         (("--set", "amp.url=http://amp.example"), "must be https"),
+        (("--set", "persistence.workspace.dir=.."), "persistence.workspace.dir must be one path segment"),
+        (("--set", "persistence.workspace.dir=a/b"), "persistence.workspace.dir must be one path segment"),
+        (("--set", "persistence.workspace.dir="), "persistence.workspace.dir must be one path segment"),
+        (("--set", "persistence.workspace.subPath=workspace"), "subPath was removed"),
     ]
     for args, want in cases:
         err = render_error(*args)
@@ -284,6 +304,20 @@ def self_test():
                                 "              value: /data/state/git-token\n", 1))
         errs = invariant_failures(render(chart=chart))
         check(any("outside" in e for e in errs), f"self-test: *_FILE outside the mount not detected; got {errs}")
+
+        # The old shape: workspace PVC via subPath, AMP_WORKSPACE at the mount root (AMP #6399).
+        ws_anchor = "              mountPath: /workspace\n"
+        assert ws_anchor in src, "self-test: workspace mount anchor not found in statefulset.yaml"
+        with open(sts_path, "w") as f:
+            f.write(src.replace(ws_anchor, ws_anchor + "              subPath: workspace\n", 1))
+        errs = invariant_failures(render(chart=chart))
+        check(any("with a subPath" in e for e in errs), f"self-test: workspace subPath not detected; got {errs}")
+        ws_env = '{{ printf "/workspace/%s" .Values.persistence.workspace.dir | quote }}'
+        assert ws_env in src, "self-test: AMP_WORKSPACE value not found in statefulset.yaml"
+        with open(sts_path, "w") as f:
+            f.write(src.replace(ws_env, "/workspace", 1))
+        errs = invariant_failures(render(chart=chart))
+        check(any("not a subdirectory" in e for e in errs), f"self-test: AMP_WORKSPACE at the mount root not detected; got {errs}")
 
 
 def main():

@@ -10,7 +10,10 @@ KB `how-to/agent-container-on-kubernetes-requirements.md`.
   `/data/state` or the agent token. No Service is rendered, because the pod only makes outbound connections.
 - **volumeClaimTemplates** on `nfs-storage`:
   - `state` is mounted at `/data/state`. It holds the harness key, the remote session and the approved browsers.
-  - `workspace` is mounted at `/workspace` via `subPath` (the clone needs an empty directory).
+  - `workspace` is mounted at `/workspace` with no `subPath`. The agent works in `/workspace/<persistence.workspace.dir>`
+    (default `repo`, `AMP_WORKSPACE`). The entrypoint creates that directory as uid 1000 and clones into it, so git's
+    ownership check passes, and the clone target starts empty (no `lost+found`). A `subPath` directory is created by
+    the kubelet as root, and git then refuses every command in it with "detected dubious ownership" (AMP #6399).
 - **emptyDirs** for `/data/config`, `/home/agent` and `/tmp`.
 - **securityContext:**
   - uid/gid 1000, `fsGroup` 1000, non-root.
@@ -48,8 +51,8 @@ After the pod is ready (`linked`), open AMP › Sessions and approve the browser
 
 ## Not verified without a cluster
 
-- Whether uid 1000 can write to the `workspace` subPath directory the kubelet creates on NFS. nfs-subdir volumes are
-  0777, and `fsGroup` isn't applied to NFS.
+- Whether uid 1000 can create `/workspace/repo` on the NFS volume root. nfs-subdir volumes are 0777, and `fsGroup`
+  isn't applied to NFS. (On a block volume `fsGroup` makes the root group-writable for gid 1000.)
 - Whether `readOnlyRootFilesystem: true` works with the agent image. It is off by default.
 
 Check both on the first homelab deploy.

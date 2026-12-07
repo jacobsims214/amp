@@ -84,6 +84,9 @@ auth_command = {{ toJson (list "cat" $keyFile) }}
 {{- if not $v.secret.keys.agentToken }}{{ fail "amp-agent: secret.keys.agentToken is required" }}{{ end -}}
 {{- if lt (int $v.terminationGracePeriodSeconds) 30 }}{{ fail "amp-agent: terminationGracePeriodSeconds must be >= 30" }}{{ end -}}
 {{- if le (int $v.terminationGracePeriodSeconds) (add (int $v.stopTimeoutSeconds) 2 | int) }}{{ fail "amp-agent: terminationGracePeriodSeconds must exceed stopTimeoutSeconds + 2" }}{{ end -}}
+{{- $wsDir := toString (($v.persistence.workspace | default dict).dir) -}}
+{{- if or (not (regexMatch "^[A-Za-z0-9._-]+$" $wsDir)) (eq $wsDir ".") (eq $wsDir "..") }}{{ fail "amp-agent: persistence.workspace.dir must be one path segment ([A-Za-z0-9._-]+, not . or ..): the agent's checkout under /workspace" }}{{ end -}}
+{{- if hasKey ($v.persistence.workspace | default dict) "subPath" }}{{ fail "amp-agent: persistence.workspace.subPath was removed (git refuses a kubelet-made subPath dir); use persistence.workspace.dir" }}{{ end -}}
 {{- if $v.provider.enabled -}}
 {{- if not (regexMatch "^[A-Za-z0-9._-]+$" $v.provider.id) }}{{ fail "amp-agent: provider.id must match [A-Za-z0-9._-]+" }}{{ end -}}
 {{- if not $v.provider.baseUrl }}{{ fail "amp-agent: provider.baseUrl is required" }}{{ end -}}

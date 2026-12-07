@@ -94,8 +94,11 @@ spec:
             {{- end }}
             - name: AMP_HARNESS_STOP_TIMEOUT
               value: {{ .Values.stopTimeoutSeconds | toString | quote }}
+            # A subdirectory of the workspace PVC, created by the entrypoint (uid 1000) with mkdir -p.
+            # Not the mount root: a kubelet-made subPath dir or a volume root is owned by root, and
+            # git then refuses every command in the checkout ("dubious ownership").
             - name: AMP_WORKSPACE
-              value: /workspace
+              value: {{ printf "/workspace/%s" .Values.persistence.workspace.dir | quote }}
             {{- with .Values.git.repoUrl }}
             - name: GIT_REPO_URL
               value: {{ . | quote }}
@@ -140,9 +143,9 @@ spec:
           volumeMounts:
             - name: state
               mountPath: /data/state
+            # No subPath on purpose (see AMP_WORKSPACE above).
             - name: workspace
               mountPath: /workspace
-              subPath: {{ .Values.persistence.workspace.subPath | quote }}
             - name: config
               mountPath: /data/config
             - name: home

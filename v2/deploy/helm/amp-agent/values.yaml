@@ -106,9 +106,13 @@ persistence:
     # /data/state: harness key, remote session, approved devices. Losing it means re-approval.
     size: 1Gi
   workspace:
-    # /workspace (mounted via subPath so the clone target starts empty, no lost+found).
+    # The PVC is mounted at /workspace with NO subPath. The agent works in /workspace/<dir>
+    # (AMP_WORKSPACE), which the entrypoint creates as uid 1000 and clones into. So git's
+    # ownership check passes, and the clone target starts empty (no lost+found). A subPath
+    # dir is made by the kubelet as root, and git then refuses it ("dubious ownership").
+    # One relative path segment ([A-Za-z0-9._-], not . or ..).
     size: 20Gi
-    subPath: workspace
+    dir: repo
 
 resources:
   requests:
