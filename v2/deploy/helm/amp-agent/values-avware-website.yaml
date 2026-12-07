@@ -13,7 +13,7 @@
 #     --from-file=agent-token=<file> --from-file=git-token=<file> --from-file=gateway-key=<file>
 image:
   repository: ghcr.io/jacobsims214/amp/agent
-  tag: "0.6.0"
+  tag: "0.6.2"
 amp:
   url: https://amp.simstech.cloud
   projectId: 49

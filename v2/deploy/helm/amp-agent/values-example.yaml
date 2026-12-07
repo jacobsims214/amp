@@ -2,7 +2,7 @@
 # Avware AI Gateway. Contains no secret values: those live in the hand-made Secret `amp-agent-amp-v2`
 # (keys agent-token, git-token, gateway-key).
 image:
-  tag: "0.6.0"
+  tag: "0.6.2"
 amp:
   url: https://amp.simstech.cloud
   projectId: 2
