@@ -1,0 +1,32 @@
+# ArgoCD Application for the always-online agent `amp-agent-turnstone` (AMP #6417), same shape as
+# amp-application.yaml: repoURL + chart path + a named values file, automated prune/selfHeal.
+#
+# NOT applied automatically. Before registering, create the Secret `amp-agent-turnstone` in namespace
+# amp-agents (keys agent-token, git-token, gateway-key; see the values file), then:
+#   kubectl apply -f v2/deploy/argocd/amp-agent-turnstone.yaml
+#
+# The image tag is pinned in values-turnstone.yaml (image.tag); bump it there.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: amp-agent-turnstone
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/jacobsims214/amp.git
+    targetRevision: main
+    path: v2/deploy/helm/amp-agent
+    helm:
+      releaseName: amp-agent-turnstone
+      valueFiles:
+        - values-turnstone.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: amp-agents
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

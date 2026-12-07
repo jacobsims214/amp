@@ -1,0 +1,36 @@
+# Release `amp-agent-content-pipeline` (AMP #6417): the always-online agent for AMP project 56
+# (content-pipeline), working in Lifestyle-Aviation-Systems/content-pipeline on branch `main`.
+# Deployed by v2/deploy/argocd/amp-agent-content-pipeline.yaml into namespace `amp-agents`. Every
+# agent and subagent runs avware-general on the Avware AI Gateway (thinking_map from chart defaults).
+#
+# No secret values here. The hand-made Secret `amp-agent-content-pipeline` (namespace amp-agents)
+# must hold these keys (names only):
+#   agent-token  - the AMP `aat_` agent token for project 56                          -> AMP_AGENT_TOKEN_FILE
+#   git-token    - GitHub token with push to Lifestyle-Aviation-Systems/content-pipeline -> GIT_TOKEN_FILE
+#   gateway-key  - Avware AI Gateway key                                              -> read by the provider auth_command
+#
+#   kubectl -n amp-agents create secret generic amp-agent-content-pipeline \
+#     --from-file=agent-token=<file> --from-file=git-token=<file> --from-file=gateway-key=<file>
+image:
+  repository: ghcr.io/jacobsims214/amp/agent
+  tag: "0.6.2"
+amp:
+  url: https://amp.simstech.cloud
+  projectId: 56
+  label: homelab-content-pipeline
+git:
+  repoUrl: https://github.com/Lifestyle-Aviation-Systems/content-pipeline.git
+  ref: main
+  userName: AMP Agent (homelab)
+  userEmail: amp-agent@simstech.cloud
+secret:
+  name: amp-agent-content-pipeline
+  keys:
+    agentToken: agent-token
+    gitToken: git-token
+provider:
+  enabled: true
+  id: avware
+  baseUrl: https://ai-gateway.cloud.avware.io/v1
+  keySecretKey: gateway-key
+  model: avware-general

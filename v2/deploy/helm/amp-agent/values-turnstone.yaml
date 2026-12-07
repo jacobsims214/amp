@@ -1,0 +1,36 @@
+# Release `amp-agent-turnstone` (AMP #6417): the always-online agent for AMP project 55
+# (turnstone), working in InfraManiacs/odoo_turnstone_integration on branch `main`. Deployed by
+# v2/deploy/argocd/amp-agent-turnstone.yaml into namespace `amp-agents`. Every agent and subagent
+# runs avware-general on the Avware AI Gateway (thinking_map from chart defaults).
+#
+# No secret values here. The hand-made Secret `amp-agent-turnstone` (namespace amp-agents) must
+# hold these keys (names only):
+#   agent-token  - the AMP `aat_` agent token for project 55                         -> AMP_AGENT_TOKEN_FILE
+#   git-token    - GitHub token with push to InfraManiacs/odoo_turnstone_integration -> GIT_TOKEN_FILE
+#   gateway-key  - Avware AI Gateway key                                             -> read by the provider auth_command
+#
+#   kubectl -n amp-agents create secret generic amp-agent-turnstone \
+#     --from-file=agent-token=<file> --from-file=git-token=<file> --from-file=gateway-key=<file>
+image:
+  repository: ghcr.io/jacobsims214/amp/agent
+  tag: "0.6.2"
+amp:
+  url: https://amp.simstech.cloud
+  projectId: 55
+  label: homelab-turnstone
+git:
+  repoUrl: https://github.com/InfraManiacs/odoo_turnstone_integration.git
+  ref: main
+  userName: AMP Agent (homelab)
+  userEmail: amp-agent@simstech.cloud
+secret:
+  name: amp-agent-turnstone
+  keys:
+    agentToken: agent-token
+    gitToken: git-token
+provider:
+  enabled: true
+  id: avware
+  baseUrl: https://ai-gateway.cloud.avware.io/v1
+  keySecretKey: gateway-key
+  model: avware-general
