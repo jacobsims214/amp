@@ -20,6 +20,7 @@ import { ProjectTree } from './ProjectTree'
 import { IdentityMenu } from './IdentityMenu'
 import { ThemeToggle } from './ThemeToggle'
 import { useThemeStore } from '../../lib/themeStore'
+import { RecentDevicesBanner } from '../remote/RecentDevicesBanner'
 
 // The frame around every page: one sidebar to get anywhere, the page beside
 // it. Projects are a tree (org > project > views) in the sidebar, so nothing
@@ -293,6 +294,8 @@ export function AppShell() {
                 {phoneWaiting} waiting on you</NavLink>
             )}
           </div>
+          {/* Devices approved through AMP in the last 24 hours, with Revoke (#6319). */}
+          {me?.kind !== 'agent' && <RecentDevicesBanner enabled={remoteAvailable(me, remote)} />}
           <Outlet />
         </main>
       </div>

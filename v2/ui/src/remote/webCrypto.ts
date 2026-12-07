@@ -5,7 +5,7 @@
 import { NotPairedError, type DeviceIdentity, type RemoteCrypto } from './crypto'
 import { idbStore, type RemoteStore, type StoredDevice } from './deviceStore'
 import {
-  b64uEncode, envelopeSigningInput, exportRawPublicKey, fingerprint, generateDeviceKey, keyMatchesId,
+  b64uEncode, deviceRequestSigningInput, envelopeSigningInput, exportRawPublicKey, fingerprint, generateDeviceKey, keyMatchesId,
   pairRequestSigningInput, signES256, verifyEnvelope,
 } from './protocol'
 import type { HarnessPin } from './types'
@@ -72,6 +72,12 @@ export function webRemoteCrypto(store: RemoteStore = idbStore(), now: () => numb
       const d = await signer()
       if (request.device_id !== d.device_id || request.device_pub !== d.device_pub) throw new Error('The pair request names another device.')
       return signES256(d.keyPair.privateKey, pairRequestSigningInput(request))
+    },
+
+    async signDeviceRequest(request) {
+      const d = await signer()
+      if (request.device_id !== d.device_id || request.device_pub !== d.device_pub) throw new Error('The device request names another device.')
+      return signES256(d.keyPair.privateKey, deviceRequestSigningInput(request))
     },
 
     async pinHarness(pin) {

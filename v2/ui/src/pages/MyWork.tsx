@@ -20,6 +20,7 @@ import { isHuman } from '../lib/human'
 import { needsLine } from '../lib/humanActions'
 import { expiresIn } from '../lib/artifacts'
 import { MySessionsPanel } from '../components/remote/MySessionsPanel'
+import { DeviceApprovalCards } from '../components/remote/DeviceApproval'
 import { remoteAvailable, useRemote } from '../remote/remote-context'
 import { projectLink } from '../lib/projectLink'
 import { describeDecideBy } from '../lib/decideBy'
@@ -330,6 +331,9 @@ export function MyWork() {
             </>}
           </SkeletonRegion>
         )}
+        {/* New devices waiting for your approval (protocol 7.8, mockup 238; #6320): first, since a phone is
+            waiting on it. Independent of the work read, and renders nothing while nothing is pending. */}
+        {!noWork && remoteAvailable(me, remote) && <DeviceApprovalCards />}
         {work && !authLoading && !error && !noWork && <>
           <div className="amp-panel amp-panel-top grid grid-cols-3 md:grid-cols-8" aria-label="Waiting on you, across your projects">
             <div className="col-span-3 md:col-span-1 px-4 py-3 grid gap-1.5 border-b md:border-b-0 border-line"

@@ -1,0 +1,42 @@
+# OpenShell provider profile: GitHub token for the agent's git and gh (#6291). Imported by
+# ../run.sh. Unlike OpenShell's stock providers/github.yaml (read-only, push denied), this one
+# allows push (git-receive-pack) and API writes: AMP agents push branches and open PRs.
+#
+# The image's git credential helper answers with ${GIT_TOKEN:-$GH_TOKEN} as the Basic-auth
+# password (user x-access-token); OpenShell decodes Basic auth, resolves the placeholder and
+# re-encodes it, so git works with the placeholder alone. gh sends it as a bearer token.
+id: amp-agent-github
+display_name: GitHub (amp agent, push allowed)
+description: GitHub git transport and API for the AMP agent's git and gh
+category: source_control
+credentials:
+  - name: api_token
+    description: GitHub token
+    env_vars: [GH_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [api_token]
+endpoints:
+  - host: github.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+      - allow: { method: POST, path: "/**/git-upload-pack" }
+      - allow: { method: POST, path: "/**/git-receive-pack" }
+  - host: api.github.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+  - host: api.github.com
+    port: 443
+    path: /graphql
+    protocol: graphql
+    access: read-write
+    enforcement: enforce
+binaries: [/usr/bin/git, /usr/lib/git-core/git-remote-http, /usr/bin/gh]

@@ -30,6 +30,16 @@ const (
 	RemoteEndIdle        = "idle"
 	RemoteEndExpired     = "expired"
 	RemoteEndKilled      = "killed"
+	// RemoteEndSuperseded: a newer daemon session of the same harness and
+	// project proved the harness key (its first envelope was accepted,
+	// protocol 12.6, #6305).
+	RemoteEndSuperseded = "superseded"
+	// RemoteEndUnproven: no envelope was accepted within RemoteUnprovenAfter
+	// of registration (protocol 8.2, #6305).
+	RemoteEndUnproven = "unproven"
+	// RemoteEndTokenRevoked: the agent token the session registered or last
+	// refreshed with was revoked (protocol 8.4.4, #6251).
+	RemoteEndTokenRevoked = "token_revoked"
 )
 
 // A session has no time limit by default (#2424, user decision 2026-10-26:
@@ -55,6 +65,17 @@ type RemoteStatusMeta struct {
 
 // RemoteMaxLiveSessions is how many live sessions one user may have.
 const RemoteMaxLiveSessions = 5
+
+// RemoteUnprovenAfter is how long a registered session may go without an
+// accepted envelope before it ends with reason unproven (protocol 8.2, #6305).
+const RemoteUnprovenAfter = 120 * time.Second
+
+// Registration modes (protocol 8.2, 12.6): a TUI's /remote, or the headless
+// daemon that keeps its session across restarts.
+const (
+	RemoteModeInteractive = "interactive"
+	RemoteModeDaemon      = "daemon"
+)
 
 // RemoteSession is one `/remote` on a laptop: a row in remote_sessions.
 type RemoteSession struct {
@@ -87,6 +108,32 @@ type RemoteSession struct {
 	// ConnectTokenExpiresAt is when the current connect token stops working.
 	// The token's hash is never read back out of the store.
 	ConnectTokenExpiresAt *time.Time `json:"-"`
+	// Mode is RemoteModeInteractive or RemoteModeDaemon, Label the display
+	// label sent at registration (protocol 12.6, #6251).
+	Mode  string `json:"mode"`
+	Label string `json:"label"` // "" when unset
+	// ProvenAt is when the relay accepted the session's first envelope,
+	// verified with the registered harness key (#6305); nil until then.
+	ProvenAt *time.Time `json:"proven_at,omitempty"`
+	// AgentTokenID is the agent token of the latest register or refresh
+	// (protocol 8.4.3); nil when that was an OAuth token.
+	AgentTokenID *int `json:"-"`
+}
+
+// Credentials a session's latest register or refresh used (protocol 8.3,
+// GET /api/sessions `auth`).
+const (
+	RemoteAuthOAuth      = "oauth"
+	RemoteAuthAgentToken = "agent_token"
+)
+
+// Auth is RemoteAuthAgentToken when the latest register or refresh used an
+// agent token, else RemoteAuthOAuth.
+func (s *RemoteSession) Auth() string {
+	if s.AgentTokenID != nil {
+		return RemoteAuthAgentToken
+	}
+	return RemoteAuthOAuth
 }
 
 // Active reports whether the session hasn't ended.
@@ -112,7 +159,17 @@ type RemotePolicy struct {
 	IdleTimeoutMin   int  `json:"idle_timeout_min"`
 	MaxLifetimeHours int  `json:"max_lifetime_hours"`
 	DevicePinDays    int  `json:"device_pin_days"`
+	// DeviceApproval is how a new device may be approved (#6251, 7.8):
+	// RemoteDeviceApprovalAMP (the owner in the AMP web UI, or the harness's
+	// keyboard) or RemoteDeviceApprovalKeyboard (link pairing only).
+	DeviceApproval string `json:"device_approval"`
 }
+
+// RemotePolicy.DeviceApproval values.
+const (
+	RemoteDeviceApprovalAMP      = "amp"
+	RemoteDeviceApprovalKeyboard = "keyboard"
+)
 
 // Defaults and bounds of RemotePolicy. The idle limit and the lifetime are
 // off (0) by default; an admin may set 5..240 minutes and 1..720 hours.
@@ -130,7 +187,8 @@ const (
 // and with no time limits once turned on.
 func DefaultRemotePolicy() RemotePolicy {
 	return RemotePolicy{Enabled: false, IdleTimeoutMin: RemoteIdleTimeoutDefault,
-		MaxLifetimeHours: RemoteMaxLifetimeDefault, DevicePinDays: RemoteDevicePinDefault}
+		MaxLifetimeHours: RemoteMaxLifetimeDefault, DevicePinDays: RemoteDevicePinDefault,
+		DeviceApproval: RemoteDeviceApprovalAMP}
 }
 
 // IdleTimeout is the idle limit, 0 when there is none.
@@ -183,6 +241,13 @@ const (
 	AuditRemoteRefused      = "remote.refused"
 	AuditRemotePolicySet    = "remote.policy.set"
 	AuditRemoteKill         = "remote.kill"
+	// #6249 (protocol 5.9, 6.6.6, 12.4): forwarded slash, answer and history
+	// commands, and a forwarded attach start (AMP #6314: remote.upload with
+	// {size}, never the name; remote.attach is only an event stream opened).
+	AuditRemoteSlash   = "remote.slash"
+	AuditRemoteAnswer  = "remote.answer"
+	AuditRemoteHistory = "remote.history"
+	AuditRemoteUpload  = "remote.upload"
 )
 
 // Error codes of the remote control API (protocol 9.1), sent as the "code"
@@ -198,4 +263,22 @@ const (
 	RemoteCodeSessionEnded     = "session_ended"
 	RemoteCodeTooManySessions  = "too_many_sessions"
 	RemoteCodeAuditUnavailable = "audit_unavailable"
+	// RemoteCodeTokenLimit: the person already holds 20 live agent tokens
+	// (protocol 8.4.1, 9.1).
+	RemoteCodeTokenLimit = "token_limit"
+	// Device approval (#6251, protocol 8.5, 9.1).
+	RemoteCodeUnsupportedAlg   = "unsupported_alg"
+	RemoteCodeWrongHarness     = "wrong_harness"
+	RemoteCodeBadSignature     = "bad_signature"
+	RemoteCodeStaleTS          = "stale_ts"
+	RemoteCodeReplayedNonce    = "replayed_nonce"
+	RemoteCodeTooLarge         = "too_large"
+	RemoteCodeRateLimited      = "rate_limited"
+	RemoteCodeHarnessOwned     = "harness_owned_elsewhere"
+	RemoteCodeHarnessUnknown   = "harness_unknown"
+	RemoteCodeDuplicateRequest = "duplicate_request"
+	RemoteCodeApprovalDisabled = "amp_approval_disabled"
+	RemoteCodeAlreadyDecided   = "already_decided"
+	RemoteCodeRequestExpired   = "request_expired"
+	RemoteCodeReauthRequired   = "reauth_required"
 )

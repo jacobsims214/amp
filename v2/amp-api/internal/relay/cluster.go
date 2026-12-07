@@ -38,6 +38,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -134,6 +135,9 @@ func (rl *Relay) holder(ctx context.Context, id string) (string, error) {
 		}
 		if took {
 			slog.Info("remote session taken over", "session", id, "from", h.NodeID)
+			if h.NodeID != "" {
+				rl.tookOver(id)
+			}
 			return "", nil
 		}
 	}
@@ -298,6 +302,7 @@ func (rl *Relay) InternalHandler() http.Handler {
 	ctl := http.NewServeMux()
 	ctl.HandleFunc("POST "+internalPrefix+"/ctl/end", rl.ctlEnd)
 	ctl.HandleFunc("POST "+internalPrefix+"/ctl/device-revoked", rl.ctlDeviceRevoked)
+	ctl.HandleFunc("POST "+internalPrefix+"/ctl/device-request", rl.ctlDeviceRequest)
 	ctl.HandleFunc("GET "+internalPrefix+"/ctl/presence", rl.ctlPresence)
 	legs := http.NewServeMux()
 	legs.Handle("/relay/v1/", rl.HarnessHandler())
@@ -350,22 +355,55 @@ func (rl *Relay) ctlEnd(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ctlDeviceRevoked tells the session's harness that every device is revoked.
+// ctlDeviceRevoked tells the session's harness that every device is revoked,
+// or with device_id (#6308) that one device is.
 func (rl *Relay) ctlDeviceRevoked(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ID string `json:"id"`
+		ID       string `json:"id"`
+		DeviceID string `json:"device_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
 		writeErr(w, errf(400, CodeMalformed, "bad body"))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"delivered": rl.deviceRevokedHere(req.ID)})
+	writeJSON(w, http.StatusOK, map[string]bool{"delivered": rl.deviceRevokedHere(req.ID, req.DeviceID)})
+}
+
+// ctlDeviceRequest is amp-api's device request hint (protocol 7.8.3, AMP
+// #6268): the session's harness gets `event: device_request` with
+// {"request_id"}. Unsigned and carrying nothing else: the harness only
+// fetches its requests from amp-api and never acts on the frame itself.
+func (rl *Relay) ctlDeviceRequest(w http.ResponseWriter, r *http.Request) {
+	var req relayctl.DeviceRequestHint
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil || !requestIDRE.MatchString(req.RequestID) {
+		writeErr(w, errf(400, CodeMalformed, "bad body"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"delivered": rl.deviceRequestHere(req.ID, req.RequestID)})
+}
+
+// requestIDRE is a device request id: 16 bytes, b64u, 22 characters.
+var requestIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
+
+func (rl *Relay) deviceRequestHere(id, requestID string) bool {
+	live := rl.reg.Get(id)
+	if live == nil {
+		return false
+	}
+	data, _ := json.Marshal(map[string]string{"request_id": requestID})
+	live.mu.Lock()
+	defer live.mu.Unlock()
+	return live.harness != nil && live.harness.send(frame{event: "device_request", data: data})
 }
 
 // ctlPresence reports a held session's presence, viewer count and worker count.
 func (rl *Relay) ctlPresence(w http.ResponseWriter, r *http.Request) {
-	online, viewers, workers := rl.presenceHere(r.URL.Query().Get("id"))
-	writeJSON(w, http.StatusOK, map[string]any{"online": online, "viewers": viewers, "workers_running": workers})
+	id := r.URL.Query().Get("id")
+	online, viewers, workers := rl.presenceHere(id)
+	// accepted_through (#6304) for a token refresh served on another replica:
+	// null when this holder doesn't know it.
+	writeJSON(w, http.StatusOK, map[string]any{"online": online, "viewers": viewers, "workers_running": workers,
+		"accepted_through": rl.acceptedThroughHere(id)})
 }
 
 // ctl makes a control call to the replica at addr; out, if set, receives the
@@ -383,31 +421,40 @@ func (rl *Relay) tellEnded(node string, notes []endNote) {
 	relayctl.TellEnded(context.Background(), rl.repo, rl.client, rl.cfg.Cluster.Token(), rl.cfg.Cluster.TTL(), node, notes)
 }
 
-// deviceRevoked sends device_revoked {all} to the session's harness, on
-// whichever replica holds it.
-func (rl *Relay) deviceRevoked(ctx context.Context, sess *domain.RemoteSession) {
+// deviceRevoked sends device_revoked to the session's harness, on whichever
+// replica holds it: {"all": true} when deviceID is "", else {"device_id"}
+// (#6308).
+func (rl *Relay) deviceRevoked(ctx context.Context, sess *domain.RemoteSession, deviceID string) {
 	addr, err := rl.holder(ctx, sess.ID)
 	if err != nil {
 		slog.Warn("finding a remote session's holder failed", "session", sess.ID, "err", err)
 		return
 	}
 	if addr == "" {
-		rl.deviceRevokedHere(sess.ID)
+		rl.deviceRevokedHere(sess.ID, deviceID)
 		return
 	}
-	if err := rl.ctl(ctx, addr, http.MethodPost, "device-revoked", map[string]string{"id": sess.ID}, nil); err != nil {
+	body := map[string]string{"id": sess.ID}
+	if deviceID != "" {
+		body["device_id"] = deviceID
+	}
+	if err := rl.ctl(ctx, addr, http.MethodPost, "device-revoked", body, nil); err != nil {
 		slog.Warn("sending device_revoked to the holder failed", "session", sess.ID, "err", err)
 	}
 }
 
-func (rl *Relay) deviceRevokedHere(id string) bool {
+func (rl *Relay) deviceRevokedHere(id, deviceID string) bool {
 	live := rl.reg.Get(id)
 	if live == nil {
 		return false
 	}
+	data := []byte(`{"all":true}`)
+	if deviceID != "" {
+		data, _ = json.Marshal(map[string]string{"device_id": deviceID})
+	}
 	live.mu.Lock()
 	defer live.mu.Unlock()
-	return live.harness != nil && live.harness.send(frame{event: "device_revoked", data: []byte(`{"all":true}`)})
+	return live.harness != nil && live.harness.send(frame{event: "device_revoked", data: data})
 }
 
 // presence is the session's harness presence, viewer count and worker count,

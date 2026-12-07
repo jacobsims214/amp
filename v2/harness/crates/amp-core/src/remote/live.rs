@@ -37,6 +37,10 @@ pub struct LiveEntry {
     /// The harness key the session was registered with.
     pub harness_id: String,
     pub started_at_ms: i64,
+    /// `daemon` for a headless daemon's session (12.5/12.6): never ended as left behind, since
+    /// the daemon resumes it after a restart. Absent (older records) or `interactive` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<super::envelope::HarnessMode>,
 }
 
 /// A running session's record: the lock lives as long as this value (and the process).
@@ -101,6 +105,13 @@ pub fn claim(dir: &Path, entry: &LiveEntry) -> Result<LiveRecord, String> {
     Ok(LiveRecord { path, _file: file })
 }
 
+/// Removes the record of `session_id` (a daemon dropping a session it won't resume).
+pub fn forget(dir: &Path, session_id: &str) {
+    if safe_name(session_id) {
+        let _ = std::fs::remove_file(dir.join(format!("{session_id}.json")));
+    }
+}
+
 /// The sessions for `api_base` whose process is gone (nobody holds their record's lock). Their
 /// records are removed: the caller records their ends. Records for other AMP origins, and ones a
 /// running chat holds, are left alone; an unreadable one is removed.
@@ -126,6 +137,8 @@ pub fn take_orphans(dir: &Path, api_base: &str) -> Vec<LiveEntry> {
             .and_then(|b| serde_json::from_slice::<LiveEntry>(&b).ok());
         match entry {
             Some(e) if e.api_base != api_base => continue,
+            // A daemon resumes its session itself (12.6): its record is never an orphan here.
+            Some(e) if e.mode == Some(super::envelope::HarnessMode::Daemon) => continue,
             Some(e) => out.push(e),
             None => tracing::warn!("remote: an unreadable live session record was removed"),
         }
@@ -147,6 +160,7 @@ mod tests {
             session_id: id.into(),
             harness_id: "h".into(),
             started_at_ms: 1,
+            mode: None,
         }
     }
 
@@ -213,6 +227,24 @@ mod tests {
         let d = dir("bad");
         assert!(claim(&d, &entry("../x", "b")).is_err());
         assert!(claim(&d, &entry("", "b")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 12.6: a daemon's record, unlocked after its process stopped, is left for the daemon to
+    /// resume; an interactive chat's is an orphan.
+    #[test]
+    fn a_daemon_record_is_never_an_orphan() {
+        let d = dir("daemon");
+        let mut e = entry("rs_daemon", "https://amp.example");
+        e.mode = Some(super::super::envelope::HarnessMode::Daemon);
+        claim(&d, &e).unwrap();
+        claim(&d, &entry("rs_chat", "https://amp.example")).unwrap();
+        let orphans = take_orphans(&d, "https://amp.example");
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].session_id, "rs_chat");
+        assert!(d.join("rs_daemon.json").exists());
+        forget(&d, "rs_daemon");
+        assert!(!d.join("rs_daemon.json").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

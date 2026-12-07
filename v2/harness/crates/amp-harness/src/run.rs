@@ -352,6 +352,7 @@ pub async fn run(args: RunArgs) -> Result<(), CliError> {
         dispatch: session::HEADLESS_DISPATCH,
         // AMP #4259: no person to ask, so every self-management write is denied.
         confirmer: None,
+        resume: None,
     });
     let session = tokio::select! {
         s = build => s?,

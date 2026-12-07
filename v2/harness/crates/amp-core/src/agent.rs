@@ -303,14 +303,35 @@ pub fn mcp_max_output_from(
     }
 }
 
-/// `[secrets] pass_to_bash`, trimmed, empty names dropped.
+/// `[secrets] pass_to_bash`, trimmed, empty names dropped. `AMP_AGENT_TOKEN` can't be passed
+/// (protocol.md 8.4.3, #6278): an entry naming it is dropped, and the harness says so once.
 fn pass_env_from(file: &HarnessConfigFile) -> BTreeSet<String> {
     file.secrets
         .pass_to_bash
         .iter()
         .map(|n| n.trim().to_owned())
         .filter(|n| !n.is_empty())
+        .filter(|n| {
+            let agent = n == amp_mcp::ENV_AGENT_TOKEN;
+            if agent {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!("{}", pass_to_bash_ignored_text());
+                });
+            }
+            !agent
+        })
         .collect()
+}
+
+/// The notice for a `[secrets] pass_to_bash` entry naming `AMP_AGENT_TOKEN` (names the variable,
+/// never its value).
+pub fn pass_to_bash_ignored_text() -> String {
+    format!(
+        "[secrets] pass_to_bash names {}: ignored. The agent token is for the harness only; bash \
+         and MCP servers never get it.",
+        amp_mcp::ENV_AGENT_TOKEN
+    )
 }
 
 /// The bash default timeout: [`ENV_BASH_TIMEOUT_SECS`], else `[tools] bash_timeout_secs`, else
@@ -407,7 +428,8 @@ pub fn mcp_protected_names(
         .collect()
 }
 
-/// The names [`Runtime::secret_env`] starts from: `AMP_TOKEN` and every provider's `key_env`.
+/// The names [`Runtime::secret_env`] starts from: `AMP_TOKEN`, `AMP_AGENT_TOKEN` and every
+/// provider's `key_env`.
 pub fn secret_env_names(models: &ModelsConfig) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = models
         .providers
@@ -422,6 +444,8 @@ pub fn secret_env_names(models: &ModelsConfig) -> BTreeSet<String> {
         }
     }
     names.insert(amp_mcp::ENV_TOKEN.to_owned());
+    // #6278 (8.4.3): the agent token never reaches bash or an MCP server either.
+    names.insert(amp_mcp::ENV_AGENT_TOKEN.to_owned());
     names
 }
 
@@ -1035,6 +1059,19 @@ impl Runtime {
             SessionKind::Existing { replay, .. } => Some(*replay),
             _ => None,
         };
+        // #6317: remote uploads are read-only to file tools, and only the chat reads its own
+        // (`<state>/uploads/<session file stem>`, the directory the remote link fills for it).
+        policy.set_uploads(
+            self.state_dir.join(crate::remote::uploads::UPLOADS_DIR),
+            role.primary
+                .then(|| {
+                    crate::remote::uploads::session_uploads_dir(
+                        &self.state_dir,
+                        session_file.as_deref()?,
+                    )
+                })
+                .flatten(),
+        );
 
         let repeat = crate::repeat::RepeatGuard::default();
         let options = AgentHarnessOptions {

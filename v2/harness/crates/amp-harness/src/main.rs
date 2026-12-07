@@ -5,6 +5,7 @@
 //! - M2-3: `config show` (providers and the provider/model each role resolves to).
 //! - M2-4: `run -p "..." [--json]`: a headless agent run (the manager by default).
 //! - M2-7: no subcommand opens the chat TUI with the manager (`amp_tui`).
+//! - AMP #6259: `serve`: the same chat headless, as a daemon driven by remote control.
 //! - M3-3: hidden `debug render-chrome` prints the chat's AMP header and status line.
 //!
 //! - M4-1: `init` and the first run of the chat (server, login, project, provider key).
@@ -44,6 +45,7 @@ mod reload;
 mod remote;
 mod roster;
 mod run;
+mod serve;
 mod server_cmd;
 mod session;
 mod setup;
@@ -136,6 +138,9 @@ enum Command {
     Tickets(tickets::TicketsCommand),
     /// Run an agent headless on one prompt (the manager by default).
     Run(run::RunArgs),
+    /// Run the manager chat as a headless daemon: no terminal, input only from remote control
+    /// (turned on at start), JSON-line logs on stdout. SIGTERM stops it.
+    Serve(serve::ServeArgs),
     /// Providers, models and the model each role runs on.
     #[command(subcommand)]
     Config(config_cmd::ConfigCommand),
@@ -221,8 +226,132 @@ impl ServerArgs {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Reads `AMP_AGENT_TOKEN` once and removes it from this process's environment (protocol.md
+/// 8.4.3, #6278), so no child process can inherit it, even one started past the secret-env
+/// filters. Must run before the tokio runtime (or any other thread) exists: `remove_var` is only
+/// sound while this process is single-threaded.
+///
+/// Linux (glibc) also scrubs the initial environment block (#6356). `/proc/<pid>/environ` is read
+/// live from the process's original env strings, and `remove_var` only unlinks a pointer, so a
+/// root + CAP_SYS_PTRACE reader (past [`harden_process`]) would still see AMP_AGENT_TOKEN, model
+/// keys and AMP_TOKEN there. So every variable's value bytes are zeroed in place and the variable
+/// is set again, which makes glibc keep a heap copy instead: the process's environment is
+/// unchanged, but `/proc/<pid>/environ` shows only `NAME=` with no values.
+#[allow(unsafe_code)]
+fn take_agent_token() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // Every name glibc's setenv accepts again, first occurrence only (what getenv returns).
+        let mut saved: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            let name = k.as_bytes();
+            if !name.is_empty() && !name.contains(&b'=') && !saved.iter().any(|(s, _)| *s == k) {
+                saved.push((k, v));
+            }
+        }
+        // SAFETY: called first thing in `main`, before the tokio runtime, any thread or any child
+        // process is started, so nothing reads or writes the environment concurrently. `environ`
+        // is glibc's NULL-terminated array of NUL-terminated strings; each write stays inside one
+        // string (after its first `=`, before its NUL), so every string stays a valid C string.
+        unsafe {
+            let mut entry = nix::libc::environ;
+            while !entry.is_null() && !(*entry).is_null() {
+                let s = *entry;
+                let bytes = std::slice::from_raw_parts_mut(s.cast::<u8>(), nix::libc::strlen(s));
+                // Same split as std's parser: a name never starts at a leading '='. Entries whose
+                // name couldn't be set again (see `saved`) are left alone.
+                if bytes.first().is_some_and(|&b| b != b'=')
+                    && let Some(eq) = bytes.iter().position(|&b| b == b'=')
+                    && saved.iter().any(|(k, _)| k.as_bytes() == &bytes[..eq])
+                {
+                    bytes[eq + 1..].fill(0);
+                }
+                entry = entry.add(1);
+            }
+            for (k, v) in &saved {
+                std::env::set_var(k, v);
+            }
+        }
+    }
+    let value = std::env::var(amp_mcp::ENV_AGENT_TOKEN).ok();
+    if std::env::var_os(amp_mcp::ENV_AGENT_TOKEN).is_some() {
+        // SAFETY: called first thing in `main`, before the tokio runtime, any thread or any
+        // child process is started, so nothing reads the environment concurrently.
+        unsafe { std::env::remove_var(amp_mcp::ENV_AGENT_TOKEN) };
+    }
+    if value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        && std::env::var(amp_mcp::ENV_TOKEN).is_ok_and(|v| !v.trim().is_empty())
+    {
+        eprintln!(
+            "note: {} is set and takes precedence over {} (and over a stored login).",
+            amp_mcp::ENV_AGENT_TOKEN,
+            amp_mcp::ENV_TOKEN
+        );
+    }
+    amp_mcp::install_agent_token(value);
+}
+
+/// Linux only: marks this process non-dumpable (`PR_SET_DUMPABLE` 0, #6333). `remove_var` in
+/// [`take_agent_token`] doesn't change `/proc/<pid>/environ`, which keeps showing the initial
+/// environment, so without this any same-uid child (a bash tool call running
+/// `cat /proc/$PPID/environ`) could read AMP_AGENT_TOKEN or AMP_TOKEN. A non-dumpable process's
+/// `environ`, `mem` and `fd` are readable only with CAP_SYS_PTRACE, which Docker drops by default.
+/// Children reset the flag on exec, so tools are unaffected.
+///
+/// Done always, not only when AMP_AGENT_TOKEN is set: AMP_TOKEN and other secrets can sit in the
+/// initial environment too, and the process holds login tokens in memory. The cost is no core
+/// dumps for amp-harness on Linux. A failure is reported and startup goes on.
+///
+/// Opt-out: `AMP_HARNESS_DUMPABLE=1` skips it (#6343). Only for sandboxes that identify a
+/// process's binary through /proc, which fails for a non-dumpable process: under NVIDIA OpenShell
+/// amp-harness then gets no DNS and EACCES on connect. There the environment holds only
+/// OpenShell placeholders, never real secrets, so the hardening protects nothing. Set by
+/// v2/agent-container/openshell/run.sh; never set it for plain Docker.
+#[cfg(target_os = "linux")]
+fn harden_process() {
+    if dumpable_opt_out(std::env::var_os(ENV_DUMPABLE).as_deref()) {
+        eprintln!(
+            "amp-harness: {ENV_DUMPABLE}=1: not marking the process non-dumpable (sandbox mode, e.g. OpenShell)"
+        );
+        return;
+    }
+    if let Err(e) = nix::sys::prctl::set_dumpable(false) {
+        eprintln!("amp-harness: warning: can't mark the process non-dumpable: {e}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn harden_process() {}
+
+/// Opt-out of [`harden_process`]; read before [`take_agent_token`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ENV_DUMPABLE: &str = "AMP_HARNESS_DUMPABLE";
+
+/// Only an explicit `1` or `true` opts out; anything else (unset, empty, `0`) keeps the hardening.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dumpable_opt_out(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+fn main() -> ExitCode {
+    harden_process();
+    take_agent_token();
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(async_main()),
+        Err(e) => {
+            eprintln!("amp-harness: can't start the async runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn async_main() -> ExitCode {
     let cli = parse_cli(std::env::args_os().collect());
     conn::set_verbose(cli.verbose);
     // #2232: one set of config paths for every reader and writer in this process.
@@ -244,6 +373,7 @@ async fn main() -> ExitCode {
         Some(Command::Whoami(args)) => whoami::run(args.conn, args.json).await,
         Some(Command::Tickets(command)) => tickets::run(command).await,
         Some(Command::Run(args)) => run::run(args).await,
+        Some(Command::Serve(args)) => serve::run(args).await,
         Some(Command::Config(command)) => config_cmd::run(command).await,
         Some(Command::Models(command)) => {
             // #2310: what the person writes into the repo layer is trusted as written.
@@ -424,8 +554,26 @@ async fn logout(args: ServerArgs) -> Result<(), McpError> {
 mod tests {
     use std::ffi::OsString;
 
-    use super::{Cli, flags_after_subcommand};
+    use super::{Cli, dumpable_opt_out, flags_after_subcommand};
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn only_an_explicit_value_opts_out_of_hardening() {
+        let opt = |v: Option<&str>| dumpable_opt_out(v.map(std::ffi::OsStr::new));
+        assert!(opt(Some("1")));
+        assert!(opt(Some("true")));
+        assert!(opt(Some(" TRUE ")));
+        for keep in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("yes"),
+            Some("2"),
+        ] {
+            assert!(!opt(keep), "{keep:?} must keep the process non-dumpable");
+        }
+    }
 
     #[test]
     fn cli_definition_is_valid() {

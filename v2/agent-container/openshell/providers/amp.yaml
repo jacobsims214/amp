@@ -1,0 +1,29 @@
+# OpenShell provider profile: the AMP agent token (#6291). Rendered and imported by ../run.sh,
+# which fills {{AMP_HOST}}/{{AMP_PORT}} from AMP_URL; not meant to be imported as is.
+#
+# Credential scope: AMP_AGENT_TOKEN (`aat_...`), sent as `Authorization: Bearer` to the AMP
+# host and nowhere else. The sandbox only ever sees a placeholder. amp-harness refuses a token
+# that doesn't start with `aat_`, so run.sh's launch command rewrites the placeholder
+# `openshell:resolve:env:<key>` into OpenShell's vendor-prefixed alias form
+# `aat_OPENSHELL-RESOLVE-ENV-<key>`, which the supervisor resolves the same way (whole token
+# replaced by the real value) and which passes amp-harness's prefix check.
+id: amp-agent-amp
+display_name: AMP agent token
+description: AMP MCP / relay / API bearer token for amp-harness serve
+category: other
+credentials:
+  - name: agent_token
+    description: AMP agent token (aat_...)
+    env_vars: [AMP_AGENT_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [agent_token]
+endpoints:
+  - host: "{{AMP_HOST}}"
+    port: {{AMP_PORT}}
+    protocol: rest
+    access: full
+    enforcement: enforce
+binaries: [/usr/local/bin/amp-harness]

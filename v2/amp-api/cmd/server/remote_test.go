@@ -697,7 +697,7 @@ func TestRemote_SessionAndDeviceStore(t *testing.T) {
 	if _, err := db.Exec(ctx, `UPDATE remote_sessions SET last_activity_at = NOW() - INTERVAL '32 minutes' WHERE id = $1`, idle.ID); err != nil {
 		t.Fatal(err)
 	}
-	gone, err := svc.ExpireRemoteSessions(ctx, time.Now())
+	gone, err := svc.ExpireRemoteSessions(ctx, time.Now(), service.UnprovenScope{})
 	if err != nil {
 		t.Fatal(err)
 	}

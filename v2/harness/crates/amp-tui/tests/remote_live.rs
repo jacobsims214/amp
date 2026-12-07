@@ -297,11 +297,13 @@ async fn live_go_relay() {
     assert!(
         enabled
             .link
+            .as_deref()
+            .unwrap()
             .starts_with(&format!("{}/sessions/{sid}#p=", env.origin)),
         "the link uses the AMP web origin: {}",
-        enabled.link.split('#').next().unwrap()
+        enabled.link.as_deref().unwrap().split('#').next().unwrap()
     );
-    let (secret, h) = pairing::parse_link_fragment(&enabled.link).unwrap();
+    let (secret, h) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
 
     // #2390: the Go relay renews the connect token only with the harness key's proof (protocol
     // 8.2). The harness's own proof passes; the same OAuth login with another key doesn't.

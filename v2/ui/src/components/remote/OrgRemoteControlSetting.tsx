@@ -4,7 +4,7 @@
  */
 import { useEffect, useState } from 'react'
 import { Loader2 } from 'lucide-react'
-import { getOrgRemotePolicy, setOrgRemotePolicy, type OrgRemotePolicy } from '../../remote/orgPolicy'
+import { getOrgRemotePolicy, setOrgRemotePolicy, type DeviceApproval, type OrgRemotePolicy } from '../../remote/orgPolicy'
 import { RelayError } from '../../remote/transport'
 
 type Load = { kind: 'loading' } | { kind: 'ready'; policy: OrgRemotePolicy } | { kind: 'unavailable'; message: string }
@@ -49,6 +49,47 @@ function LimitSelect({ label, value, options, unit, disabled, onChange }: {
         {all.map(v => <option key={v} value={v}>{v === 0 ? 'No limit (default)' : span(v, unit)}</option>)}
       </select>
     </label>
+  )
+}
+
+/** Who may let a new browser or phone drive sessions (protocol 7.8, 8.3 `device_approval`). */
+const APPROVAL_OPTIONS: { value: DeviceApproval; label: string; help: string }[] = [
+  {
+    value: 'amp',
+    label: 'Approve in AMP or at the laptop',
+    help: 'The default. A session\'s owner can approve a new browser or phone here in AMP, or pair it at the laptop. Headless harnesses (daemons with no keyboard) need this to get new devices.',
+  },
+  {
+    value: 'keyboard',
+    label: 'Only at the laptop\'s keyboard',
+    help: 'A new browser or phone can only be paired at the laptop running the harness; AMP refuses device requests. Headless harnesses then can\'t pair new devices. Devices already paired keep working.',
+  },
+]
+
+function DeviceApprovalChoice({ orgId, value, disabled, onChange }: {
+  orgId: number; value: DeviceApproval; disabled: boolean; onChange: (v: DeviceApproval) => void
+}) {
+  const hintId = `remote-approval-hint-${orgId}`
+  return (
+    <fieldset className="m-0 p-0 border-0 space-y-1.5 max-w-[640px]" aria-describedby={hintId}>
+      <legend className="p-0 mb-1 text-[12px] text-ink-2">New devices</legend>
+      {APPROVAL_OPTIONS.map(o => (
+        <label key={o.value} className="flex items-start gap-2.5 cursor-pointer select-none">
+          <input type="radio" name={`remote-approval-${orgId}`} className="mt-[3px] w-3.5 h-3.5 accent-[var(--ink)]"
+            value={o.value} checked={value === o.value} disabled={disabled}
+            onChange={() => { if (value !== o.value) onChange(o.value) }} />
+          <span className="flex flex-col gap-0.5">
+            <span className="text-[13px] text-ink">{o.label}</span>
+            <span className="text-[12px] text-ink-3 leading-relaxed">{o.help}</span>
+          </span>
+        </label>
+      ))}
+      <p id={hintId} className="m-0 pt-0.5 text-[12px] text-ink-2 leading-relaxed">
+        Recommended: "Only at the laptop's keyboard" if your org runs no headless harnesses. Approving in AMP means
+        a stolen AMP sign-in, or script injected into an AMP page, could approve a device of its own and drive its
+        owner's live sessions with nobody at the laptop.
+      </p>
+    </fieldset>
   )
 }
 
@@ -105,6 +146,10 @@ export function OrgRemoteControlSetting({ orgId }: { orgId: number }) {
             options={LIFETIME_OPTIONS} unit="h" disabled={saving || policy.max_lifetime_hours === undefined}
             onChange={v => { void save({ max_lifetime_hours: v }) }} />
         </div>
+      )}
+      {policy?.enabled && policy.device_approval && (
+        <DeviceApprovalChoice orgId={orgId} value={policy.device_approval} disabled={saving}
+          onChange={v => { void save({ device_approval: v }) }} />
       )}
       {load.kind === 'unavailable' && <p className="m-0 text-[12.5px] text-ink-2">{load.message}</p>}
       {error && <p className="m-0 text-[12.5px] text-danger-ink" role="alert">{error}</p>}

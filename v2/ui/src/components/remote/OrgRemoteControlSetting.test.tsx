@@ -8,7 +8,8 @@ import { Orgs } from '../../pages/Orgs'
 import { AuthContext } from '../../contexts/auth-context'
 import type { Me, Org, OrgRole } from '../../types'
 
-let policy = { enabled: false, idle_timeout_min: 0, max_lifetime_hours: 0, device_pin_days: 30 }
+type Policy = { enabled: boolean; idle_timeout_min: number; max_lifetime_hours: number; device_pin_days: number; device_approval?: 'amp' | 'keyboard' }
+let policy: Policy = { enabled: false, idle_timeout_min: 0, max_lifetime_hours: 0, device_pin_days: 30, device_approval: 'amp' }
 let puts: unknown[] = []
 let role: OrgRole = 'admin'
 let available = true
@@ -32,7 +33,7 @@ const server = setupServer(
   }),
 )
 beforeAll(() => server.listen({ onUnhandledFrame: 'bypass' }))
-afterEach(() => { policy = { enabled: false, idle_timeout_min: 0, max_lifetime_hours: 0, device_pin_days: 30 }; puts = []; role = 'admin'; available = true })
+afterEach(() => { policy = { enabled: false, idle_timeout_min: 0, max_lifetime_hours: 0, device_pin_days: 30, device_approval: 'amp' }; puts = []; role = 'admin'; available = true })
 afterAll(() => server.close())
 
 const me: Me = { subject: 's', email: 'jsims@example.com', name: 'Jacob', roles: [], user_id: 1001 }
@@ -98,6 +99,41 @@ describe('Org settings → Allow remote control of harness sessions', () => {
     const idle = await screen.findByRole('combobox', { name: /no remote activity for/ })
     expect(idle).toHaveValue('45')
     expect(screen.getByText(/ends after 45 min without remote activity/)).toBeInTheDocument()
+  })
+
+  it('lets an admin allow new devices only at the laptop\'s keyboard (device_approval, #6349)', async () => {
+    const user = userEvent.setup()
+    policy = { ...policy, enabled: true }
+    renderOrgs()
+    await user.click(await screen.findByRole('button', { name: 'settings' }))
+    const group = await screen.findByRole('group', { name: 'New devices' })
+    const amp = within(group).getByRole('radio', { name: /Approve in AMP or at the laptop/ })
+    const keyboard = within(group).getByRole('radio', { name: /Only at the laptop's keyboard/ })
+    expect(amp).toBeChecked()
+    expect(keyboard).not.toBeChecked()
+    expect(group).toHaveAccessibleDescription(/Recommended: "Only at the laptop's keyboard" if your org runs no headless harnesses/)
+    expect(within(group).getByText(/Headless harnesses then can't pair new devices/)).toBeInTheDocument()
+
+    await user.click(keyboard)
+    await waitFor(() => expect(keyboard).toBeChecked())
+    expect(puts).toEqual([{ device_approval: 'keyboard' }])
+    expect(amp).not.toBeChecked()
+  })
+
+  it('shows "keyboard" selected when the org already has it, and hides the choice from an older API', async () => {
+    const user = userEvent.setup()
+    policy = { ...policy, enabled: true, device_approval: 'keyboard' }
+    const { unmount } = renderOrgs()
+    await user.click(await screen.findByRole('button', { name: 'settings' }))
+    expect(await screen.findByRole('radio', { name: /Only at the laptop's keyboard/ })).toBeChecked()
+    expect(screen.getByRole('radio', { name: /Approve in AMP or at the laptop/ })).not.toBeChecked()
+    unmount()
+
+    policy = { enabled: true, idle_timeout_min: 0, max_lifetime_hours: 0, device_pin_days: 30 }
+    renderOrgs()
+    await user.click(await screen.findByRole('button', { name: 'settings' }))
+    await screen.findByRole('combobox', { name: /no remote activity for/ })
+    expect(screen.queryByRole('group', { name: 'New devices' })).toBeNull()
   })
 
   it('is not offered to org members who aren\'t admins', async () => {

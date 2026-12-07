@@ -69,6 +69,19 @@ var relaySequences = [][2]string{{"remote_devices", "id"}}
 var relayFunctions = []string{
 	"relay_record_audit(INT, TEXT, TEXT, JSONB)",
 	"relay_record_audit(INT, TEXT, TEXT, JSONB, JSONB)",
+	// The relay's only way to an agent token (migration 066, protocol
+	// 8.4.3): it still can't read api_tokens, remote_harnesses or
+	// remote_device_requests.
+	"relay_agent_token_principal(TEXT)",
+	// Stamps a revoke on the caller's approved or pinned device requests
+	// (migration 071, #6325): the per-device revoke and revoke-all. Nothing
+	// else; still no grant on remote_device_requests.
+	"relay_revoke_device_requests(INT, TEXT)",
+	// Reads the key and name of the owner's approved or pinned, unrevoked
+	// device request for one harness and device (migration 072, #6344): how
+	// the relay records an AMP-approved device after the harness's signed
+	// pair_result. Nothing else; still no grant on remote_device_requests.
+	"relay_amp_approved_device(INT, TEXT, TEXT, TEXT)",
 }
 
 // relayNodePolicies keep the relay's role to its own api_nodes rows (#2398,

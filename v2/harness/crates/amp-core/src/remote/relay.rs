@@ -131,6 +131,15 @@ fn is_relay_answer(status: u16, value: &Value) -> bool {
             || (status == 204 && value.is_null()))
 }
 
+/// Whether an answer on a `/harness/v1/` call means this AMP doesn't serve it (protocol 13.1):
+/// any `404`, any redirect, or a body that isn't a JSON object, whatever the status (the web
+/// app's HTML catch-all, a sign-in page, a proxy's text `401`). Only amp-api's JSON error is its
+/// own answer. A call that got no answer at all (status 0) isn't one: AMP may be out of reach.
+pub fn harness_v1_missing(e: &RelayError) -> bool {
+    e.status != 0
+        && (e.status == 404 || e.code.as_deref() == Some(NOT_RELAY) || !e.body.is_object())
+}
+
 /// `POST /relay/v1/sessions`'s answer (201).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Registered {
@@ -180,6 +189,10 @@ fn default_interval() -> i64 {
 pub struct Refreshed {
     pub connect_token: String,
     pub connect_token_expires_at_ms: i64,
+    /// The relay's last accepted event seq for the session (12.6, #6304): `None` when the holder
+    /// doesn't know it (JSON null, after a relay restart or failover) or a relay predates it.
+    #[serde(default)]
+    pub accepted_through: Option<i64>,
 }
 
 /// `POST …/events`' answer.
@@ -199,6 +212,9 @@ pub enum Frame {
         all: bool,
     },
     End(String),
+    /// `device_request {request_id}` (#6251, 8.2): unsigned, only a hint to read the device
+    /// requests from amp-api (7.8.4); the harness never acts on its content.
+    DeviceRequest,
     /// An event the harness doesn't know (ignored).
     Other(String),
 }
@@ -254,10 +270,31 @@ impl RelayClient {
         bearer: &str,
         body: Option<Value>,
     ) -> Result<Value, RelayError> {
-        let mut req = self
-            .http
-            .request(method, self.url(path))
-            .bearer_auth(bearer);
+        self.call_url(method, self.url(path), bearer, body).await
+    }
+
+    /// One call to amp-api's harness routes (`/harness/v1/<path>`, protocol 8.5), with the same
+    /// rules as the relay's: the harness's own credential, no redirect followed, and an answer
+    /// that isn't a JSON object reads as [`NOT_RELAY`] (see [`harness_v1_missing`]).
+    pub async fn harness_call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        bearer: &str,
+        body: Option<Value>,
+    ) -> Result<Value, RelayError> {
+        let url = format!("{}/harness/v1/{}", self.base, path.trim_start_matches('/'));
+        self.call_url(method, url, bearer, body).await
+    }
+
+    async fn call_url(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        bearer: &str,
+        body: Option<Value>,
+    ) -> Result<Value, RelayError> {
+        let mut req = self.http.request(method, url).bearer_auth(bearer);
         if let Some(body) = body {
             req = req
                 .header(
@@ -320,12 +357,16 @@ impl RelayClient {
         os: &str,
         version: &str,
         project_id: Option<i64>,
+        mode: crate::remote::envelope::HarnessMode,
+        label: &str,
     ) -> Result<Registered, RelayError> {
+        // `mode` and `label` (12.6, #6251) are additive: a relay that predates them ignores them.
         let body = json!({
             "protocol_versions": [1],
             "harness_id": harness_id, "harness_pub": harness_pub,
             "host": host, "os": os, "harness_version": version,
             "project_id": project_id,
+            "mode": mode, "label": label,
         });
         let v = self
             .call(reqwest::Method::POST, "", oauth_token, Some(body))
@@ -488,6 +529,7 @@ impl RelayClient {
                         all: v.get("all").and_then(Value::as_bool).unwrap_or(false),
                     }
                 }
+                Some("device_request") => Frame::DeviceRequest,
                 Some("end") => Frame::End(
                     serde_json::from_str::<Value>(&data)
                         .ok()
@@ -594,7 +636,17 @@ mod register_message_tests {
         let ca = std::env::var("AMP_RELAY_PROBE_CA").ok();
         let c = RelayClient::new(&url, ca.as_deref().map(Path::new)).unwrap();
         let e = c
-            .register("not-a-real-token", "h", "p", "host", "os", "0", None)
+            .register(
+                "not-a-real-token",
+                "h",
+                "p",
+                "host",
+                "os",
+                "0",
+                None,
+                crate::remote::envelope::HarnessMode::Interactive,
+                "",
+            )
             .await
             .unwrap_err();
         println!("PROBE status={} code={:?}", e.status, e.code);

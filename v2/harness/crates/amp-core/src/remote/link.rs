@@ -16,10 +16,26 @@
 //! oldest; a poster task numbers and signs them on one seq counter (section 6.1) as it batches
 //! them (~100 ms), resends what the relay hasn't accepted, and marks a gap with a notice, after
 //! which the actor sends a fresh snapshot. A heartbeat task beats every 20 s.
+//!
+//! Device approval through AMP (protocol 7.8, #6276, [`super::device_approval`]): the actor
+//! publishes the harness identity to amp-api's `/harness/v1/` when it starts (daily after that,
+//! every 10 min ±20% against an AMP without it, said once), reads the device requests on the
+//! relay's `device_request` hint, after every stream connection and every 30 s while one is open,
+//! pins approved devices (`via: amp`, a `device_added` notice unless this keyboard approved them)
+//! and reports `pinned`/`failed`. An interactive chat asks at the keyboard too
+//! ([`PairingPrompt`] with `via: Amp`); only a typed answer is signed as a decision, and a daemon
+//! ([`RemoteLink::set_mode`]) never asks or signs.
+//!
+//! A daemon with a [`DaemonStore`] ([`RemoteLink::set_daemon_store`], protocol 12.6, #6282) keeps
+//! its session across restarts: `enable` resumes the recorded session (a token refresh, its seqs
+//! continuing after the relay's `accepted_through`, or past the stored seq ceiling when the relay
+//! doesn't know it) instead of registering, and says `harness_restarted` after its `hello`; the
+//! outbox reserves seqs under a durable ceiling; each accepted command's `last_seq` is on disk
+//! before it is acted on; and [`RemoteLink::suspend`] stops without ending the session.
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -32,24 +48,158 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::crypto::{KeyPair, KeyStore};
+use super::daemon::{self, DaemonRecord, DaemonSession, DaemonStore};
+use super::device_approval::{self as approval, ApiOutcome, Decided, DeviceRequestRow};
 use super::envelope::{
-    self, Code, Command, CommandContext, EventSigner, Refusal, ReplayState, VerifiedCommand,
+    self, Code, Command, CommandContext, Decision, EventSigner, HarnessMode, PairVia, Refusal,
+    ReplayState, VerifiedCommand,
 };
+use super::history::{self, LiveState};
 use super::live::{self, LiveEntry, LiveRecord};
 use super::outbox::{Outbox, OutboxLimits, OutboxStats};
 use super::pairing::{
     self, PairCandidate, PairCheckInput, PairResult, PairingWindow, PinStore, StoredPin,
 };
 use super::pending::{self as pending_ends, PendingEnd, PendingStore};
-use super::redact::{self, DeltaGuard, Redactor};
+use super::redact::{DeltaGuard, Redactor};
 use super::relay::{ConnectToken, Frame, RelayClient, RelayError, now_ms};
+use super::uploads::{self, ChunkOutcome, PromptAttachment, Uploads};
 use crate::chat_event::{ChatEvent, NoticeLevel, PromptOrigin, QueueItem, RunOutcome};
 use crate::manager_feed::{FeedEntry, ManagerFeed};
 
 /// At most this many prompts wait in the follow-up queue (section 5.4).
 pub const QUEUE_MAX: usize = 5;
-/// The ops an M1 harness advertises in `hello.ops`.
-pub const OPS: [&str; 3] = ["prompt", "stop", "detach"];
+/// The ops this harness advertises in `hello.ops` and accepts (section 5.6 step 12): M1's,
+/// `history` (6.6: the latest page, #6258; older pages, #6262), `slash` (5.9.2, #6266) and
+/// `answer` (5.9.4, #6272) and `attach` (5.9.5, #6274). `attach` (and `prompt.attachments`) only
+/// when the link has a state directory to keep uploads in ([`OPS_NO_ATTACH`] otherwise).
+pub const OPS: [&str; 7] = [
+    "prompt", "stop", "detach", "history", "slash", "answer", "attach",
+];
+/// [`OPS`] without `attach`: the link keeps no files (no pin file, so no state directory).
+pub const OPS_NO_ATTACH: [&str; 6] = ["prompt", "stop", "detach", "history", "slash", "answer"];
+
+/// What the host did with a prompt that names attachments (5.9.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachedStart {
+    /// As [`RemoteHost::start_prompt`]'s `bool`.
+    pub started: bool,
+    /// The names of image attachments the model got as a path only (the model takes no image
+    /// input, or the image is past the provider's limits): the link sends
+    /// `notice {code: "attachment_not_shown"}` for each.
+    pub images_not_shown: Vec<String>,
+}
+
+/// What the host did with a remote `slash` command (5.9.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashOutcome {
+    /// It ran (or ran and failed, as typed): `ack {result: "done", output}`, with the text it
+    /// printed, if any (not yet redacted or cut: the link does both).
+    Done(Option<String>),
+    /// It started something that reports through events (`compact`): `ack {result: "started"}`.
+    Started,
+    /// It didn't run: `refused` with this code (`busy`, `unknown_command`, …).
+    Refused(Code),
+}
+
+/// The `commands` event of a host that runs no slash command: nothing runnable, and the
+/// local-only names so the browser can say so (5.9.1).
+pub fn no_remote_commands() -> envelope::CommandsBody {
+    envelope::CommandsBody {
+        commands: Vec::new(),
+        local_only: local_only_names(),
+    }
+}
+
+fn local_only_names() -> Vec<String> {
+    envelope::LOCAL_ONLY_SLASH_COMMANDS
+        .iter()
+        .map(|n| (*n).to_owned())
+        .collect()
+}
+
+/// The `commands` event of a chat that runs the whole remote-safe allowlist of 5.9.3 through
+/// its own command handler (the TUI's shell).
+pub fn remote_commands() -> envelope::CommandsBody {
+    use envelope::SlashArgs::{None as No, Optional};
+    let rows: [(&str, &str, &str, envelope::SlashArgs); 13] = [
+        (
+            "compact",
+            "/compact [instructions]",
+            "Summarize older turns to free context",
+            Optional,
+        ),
+        ("usage", "/usage", "Tokens, cost and compaction info", No),
+        (
+            "model",
+            "/model [roles | provider/model]",
+            "List models, show role models, or switch this chat's model",
+            Optional,
+        ),
+        (
+            "ticket",
+            "/ticket [id | none]",
+            "Show, switch or clear the current ticket",
+            Optional,
+        ),
+        (
+            "project",
+            "/project [id]",
+            "Show the project, or switch this chat to another",
+            Optional,
+        ),
+        (
+            "workers",
+            "/workers",
+            "The workers and what they are doing",
+            No,
+        ),
+        ("questions", "/questions", "Open ticket questions", No),
+        (
+            "plan",
+            "/plan",
+            "Plan approval state, epics and stories",
+            No,
+        ),
+        (
+            "amp",
+            "/amp",
+            "The AMP connection: server, user, MCP health",
+            No,
+        ),
+        ("mcp", "/mcp", "MCP server health", No),
+        (
+            "agents",
+            "/agents [name]",
+            "Agents, or one agent's details",
+            Optional,
+        ),
+        (
+            "skills",
+            "/skills [name]",
+            "Skills, or one skill's details",
+            Optional,
+        ),
+        (
+            "reload",
+            "/reload",
+            "Reload agents, skills, models and MCP config from disk",
+            No,
+        ),
+    ];
+    envelope::CommandsBody {
+        commands: rows
+            .into_iter()
+            .map(|(name, usage, summary, args)| envelope::SlashCommandInfo {
+                name: name.into(),
+                usage: usage.into(),
+                summary: summary.into(),
+                args,
+            })
+            .collect(),
+        local_only: local_only_names(),
+    }
+}
 
 /// Where the session's chat comes from and where remote input goes: the chat's shell.
 pub trait RemoteHost: Send + Sync {
@@ -65,6 +215,97 @@ pub trait RemoteHost: Send + Sync {
     fn stop(&self) -> BoxFuture<'static, ()>;
     /// What `status` reports.
     fn status(&self) -> HostStatus;
+    /// The session file the chat writes now (it changes with a `/sessions` resume), the source
+    /// of history (6.6.1). `None`: the chat keeps no file (`--no-session`), so history is the
+    /// live tail only.
+    fn session_file(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The link keeps this chat's uploads in `own`, under `root` (`<state>/uploads`), and is about
+    /// to tell the model a path in it (5.9.5: the agent's file tools MUST read it). The host points
+    /// its tool policy's uploads fence there ([`crate::policy::ToolPolicy::set_uploads`]), so
+    /// the directory a remote upload lands in is always the one the fence lets the chat read,
+    /// whatever session file the chat writes now, or none (#6332). Default: nothing to fence.
+    fn uploads_dir(&self, root: &Path, own: &Path) {
+        let _ = (root, own);
+    }
+    /// The slash commands this chat runs for a remote device, for the `commands` event (5.9.1).
+    /// Default: none ([`no_remote_commands`]); a host that runs them returns [`remote_commands`].
+    fn commands(&self) -> envelope::CommandsBody {
+        no_remote_commands()
+    }
+    /// Runs a remote `slash` command that passed the link's checks (allowlist, argument form,
+    /// listed in [`Self::commands`]) as if typed, its output captured (5.9.2). `device_name` is
+    /// for the `remote_slash` notice the host shows. Default: `unknown_command`.
+    fn run_slash(
+        &self,
+        name: String,
+        args: Option<String>,
+        device_name: String,
+    ) -> BoxFuture<'static, SlashOutcome> {
+        let _ = (name, args, device_name);
+        Box::pin(async { SlashOutcome::Refused(Code::UnknownCommand) })
+    }
+    /// Answers the ticket question of `task_id` in AMP as the session's owner, the call the TUI's
+    /// `/questions` makes (`amp_answer_question`), and tells the person at the laptop that
+    /// `device_name` answered (5.9.4). Only ticket questions reach it: the link refuses a
+    /// `local_confirm` itself. `Err` says why AMP didn't take it, never the answer. Default: no
+    /// AMP to answer with.
+    fn answer(
+        &self,
+        task_id: i64,
+        answer: String,
+        device_name: String,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let _ = (task_id, answer, device_name);
+        Box::pin(async { Err("this chat has no AMP connection to answer with".into()) })
+    }
+    /// [`Self::start_prompt`] for a prompt that names uploads (5.9.5). The model's user turn is
+    /// the text followed by one `[attached: <name> (<mime>, <size> bytes) at <path>]` line per
+    /// attachment ([`uploads::prompt_with_attachments`]), and an image is also given as an image
+    /// when the chat's model takes image input. `user_message.text` carries neither the lines
+    /// nor the tag; its `attachments` member lists `attachment.info`. Default: the text with the
+    /// path lines through [`Self::start_prompt`], no image shown.
+    fn start_prompt_with_attachments(
+        &self,
+        prompt_id: String,
+        text: String,
+        origin: PromptOrigin,
+        attachments: Vec<PromptAttachment>,
+    ) -> BoxFuture<'static, AttachedStart> {
+        let images_not_shown: Vec<String> = attachments
+            .iter()
+            .filter(|a| a.info.image)
+            .map(|a| a.info.name.clone())
+            .collect();
+        let start = self.start_prompt(
+            prompt_id,
+            uploads::prompt_with_attachments(&text, &attachments),
+            origin,
+        );
+        Box::pin(async move {
+            let started = start.await;
+            AttachedStart {
+                started,
+                images_not_shown: if started {
+                    images_not_shown
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+    }
+}
+
+/// The answer a remote `answer` puts in AMP (5.9.4): the chosen option as `Chose: <label>`, the
+/// text as typed, or both, the label first. `None` with neither.
+pub fn answer_text(label: Option<&str>, text: Option<&str>) -> Option<String> {
+    match (label, text) {
+        (Some(l), Some(t)) => Some(format!("Chose: {l}\n\n{t}")),
+        (Some(l), None) => Some(format!("Chose: {l}")),
+        (None, Some(t)) => Some(t.to_owned()),
+        (None, None) => None,
+    }
 }
 
 /// Whether the chat is busy for remote devices: a manager reply is running, by the host's word
@@ -109,6 +350,10 @@ pub struct HostStatus {
     pub plan_approval: Option<(i64, i64)>,
     /// The harness's own AMP connection.
     pub amp_connection: Option<AmpConnection>,
+    /// What is open for a person (5.9.4): the project's ticket questions and a self-management
+    /// confirm waiting at the laptop ([`crate::approval::ConfirmRequest::remote_question`]). Not
+    /// part of `status`: the link sends it as the `questions` chat event when it changes.
+    pub questions: Vec<envelope::QuestionItem>,
 }
 
 /// The session's token totals (`status.usage`).
@@ -146,7 +391,8 @@ pub fn cwd_basename(path: &str) -> Option<String> {
 }
 
 /// The harness's AMP login: a person's OAuth access token, fetched fresh for register and token
-/// refresh (never an `amp_` token), and who that person is.
+/// refresh, or their agent token (`AMP_AGENT_TOKEN`, `aat_…`, 8.4.3; never an `amp_` token), and
+/// who that person is.
 pub trait TokenSource: Send + Sync {
     fn oauth_token(&self) -> BoxFuture<'static, Result<String, String>>;
     /// The AMP user id of the login (`amp_whoami`); an error for an agent account.
@@ -275,7 +521,8 @@ pub struct RemoteOn {
     pub fingerprint: String,
 }
 
-/// A pairing request that passed every check: show it and answer `y`/`N` locally.
+/// A pairing request that passed every check: show it and answer `y`/`N` locally. Also a
+/// device request from AMP (7.8.4, `via: Amp`) in an interactive chat, which AMP can answer too.
 #[derive(Debug)]
 pub struct PairingPrompt {
     pub device_id: String,
@@ -283,26 +530,38 @@ pub struct PairingPrompt {
     pub device_name: String,
     pub email: String,
     pub user_agent: String,
-    /// `NNNN-NNNN`: must match the code the browser shows.
+    /// Link pairing: `NNNN-NNNN`, which must match the code the browser shows. AMP request: the
+    /// device's display fingerprint (`29CA-E6B5-00C2-66CB`), as the AMP prompt shows it.
     pub code: String,
-    /// The prompt times out (answer N) at this time.
+    /// The prompt times out at this time: link pairing answers N; an AMP request stays open for
+    /// AMP until amp-api expires it.
     pub expires_at_ms: i64,
-    /// Send `true` for y. Dropping it answers N.
+    /// Send `true` for y, `false` for N. Link pairing: dropping it answers N. AMP request:
+    /// dropping it answers nothing (AMP still can), and the link drops its end when AMP decided
+    /// first, so [`oneshot::Sender::is_closed`] says the prompt is over.
     pub answer: oneshot::Sender<bool>,
+    /// `Link`: a pairing link's request (7.5). `Amp`: a device request from AMP (7.8.4).
+    pub via: PairVia,
 }
 
 impl PairingPrompt {
-    /// The prompt line of section 7.5.
+    /// The prompt line of section 7.5, or of 7.8.4 for a device request from AMP.
     pub fn question(&self) -> String {
         let who = if self.email.is_empty() {
             String::new()
         } else {
             format!(" ({})", self.email)
         };
-        format!(
-            "Allow \"{}\"{who} to control this session? code {} [y/N]",
-            self.device_name, self.code
-        )
+        match self.via {
+            PairVia::Link => format!(
+                "Allow \"{}\"{who} to control this session? code {} [y/N]",
+                self.device_name, self.code
+            ),
+            PairVia::Amp => format!(
+                "Allow \"{}\"{who} to control this session? device {} [y/N] (or approve in AMP)",
+                self.device_name, self.code
+            ),
+        }
     }
 }
 
@@ -310,7 +569,15 @@ impl PairingPrompt {
 #[derive(Debug)]
 pub enum LocalEvent {
     Pairing(PairingPrompt),
-    Notice { level: NoticeLevel, text: String },
+    /// A line for the local chat. `local_only`: the viewers already got it as a coded
+    /// `chat_event` notice, so the chat shows it here only and never puts it in the manager
+    /// feed, which the link forwards to the viewers (#6347: `device_added`,
+    /// `token_refresh_refused`).
+    Notice {
+        level: NoticeLevel,
+        text: String,
+        local_only: bool,
+    },
 }
 
 /// Why `enable` failed.
@@ -328,12 +595,18 @@ impl RemoteError {
     }
 }
 
+/// `/remote pair` on a daemon (7.6 step 13, #6347).
+pub const DAEMON_PAIRING: &str =
+    "This harness has no keyboard to answer a pairing link: new devices are approved in AMP.";
+
 /// What `enable` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enabled {
     pub session_id: String,
-    pub link: String,
-    pub link_expires_at_ms: i64,
+    /// The pairing link, `None` for a daemon: a harness with no keyboard never mints a pairing
+    /// secret or opens a pairing window (7.6 step 13, #6347); its devices are approved in AMP.
+    pub link: Option<String>,
+    pub link_expires_at_ms: Option<i64>,
     /// `None`: no lifetime (#2424).
     pub expires_at_ms: Option<i64>,
     pub fingerprint: String,
@@ -348,6 +621,10 @@ enum Control {
         reply: oneshot::Sender<Result<(String, i64), String>>,
     },
     DevicesChanged,
+    /// A daemon stops for a restart (12.6): the events go out, the session stays live.
+    Suspend {
+        done: oneshot::Sender<()>,
+    },
     /// Tests only: stop as a killed process would (no `bye`, no `DELETE`, the record left).
     #[cfg(feature = "mock-relay")]
     Abandon {
@@ -369,6 +646,17 @@ struct Shared {
     retrying: std::sync::atomic::AtomicBool,
     /// The current session's outbox, as numbers (#2438).
     outbox_stats: Arc<Mutex<OutboxStats>>,
+    /// Interactive (a TUI) or a daemon (12.6): a daemon never asks at a keyboard and never signs
+    /// a device decision (7.8.4).
+    mode: Mutex<HarnessMode>,
+    /// The person's name for this harness (12.6 `label`, ≤ 64 chars, `""` when unset).
+    label: Mutex<String>,
+    /// Who may approve a new device (7.8.4): `Keyboard` closes every AMP request as failed.
+    device_approval: Mutex<approval::DeviceApproval>,
+    /// Device requests from AMP this harness handled, and when (7.8.5 step 7: 24 h).
+    amp_handled: Mutex<std::collections::HashMap<String, i64>>,
+    /// A daemon's state directory (12.6): its session is resumed across restarts.
+    daemon_store: Mutex<Option<DaemonStore>>,
 }
 
 /// The remote link of one chat. Cheap to clone.
@@ -396,6 +684,11 @@ impl RemoteLink {
                 sending_pending: tokio::sync::Mutex::new(()),
                 retrying: std::sync::atomic::AtomicBool::new(false),
                 outbox_stats: Arc::new(Mutex::new(OutboxStats::default())),
+                mode: Mutex::new(HarnessMode::Interactive),
+                label: Mutex::new(approval::label_from_env()),
+                device_approval: Mutex::new(approval::DeviceApproval::Amp),
+                amp_handled: Mutex::new(Default::default()),
+                daemon_store: Mutex::new(None),
                 deps,
                 state,
                 local_tx,
@@ -404,6 +697,70 @@ impl RemoteLink {
                 pins: Mutex::new(None),
                 key: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Marks this link a headless daemon's (12.6): it publishes its identity with `mode:
+    /// "daemon"`, never asks at a keyboard about a device request and never signs a device
+    /// decision: AMP is the only way a new device is approved (7.8.4). Interactive by default.
+    pub fn set_mode(&self, mode: HarnessMode) {
+        *lock(&self.shared.mode) = mode;
+    }
+
+    pub fn mode(&self) -> HarnessMode {
+        *lock(&self.shared.mode)
+    }
+
+    /// Sets this harness's label (12.6; `AMP_HARNESS_LABEL` by default), cut to 64 chars. It is
+    /// sent in the next `hello` and identity publish.
+    pub fn set_label(&self, label: &str) {
+        *lock(&self.shared.label) = label.trim().chars().take(64).collect();
+    }
+
+    pub fn label(&self) -> String {
+        lock(&self.shared.label).clone()
+    }
+
+    /// `[remote] device_approval` (7.8.4). With `Keyboard`, AMP device requests are never
+    /// asked about or pinned: each is closed as `failed` with `amp_approval_disabled` (signed,
+    /// #6322) and only link pairing pins a device. `Amp` by default.
+    pub fn set_device_approval(&self, setting: approval::DeviceApproval) {
+        *lock(&self.shared.device_approval) = setting;
+    }
+
+    pub fn device_approval(&self) -> approval::DeviceApproval {
+        *lock(&self.shared.device_approval)
+    }
+
+    /// A daemon keeps its remote session in `store` across restarts (12.6, #6282); used only in
+    /// [`HarnessMode::Daemon`]. The AMP device requests handled in the last 24 h are read back
+    /// from it now, so a restart doesn't handle one again.
+    pub fn set_daemon_store(&self, store: DaemonStore) {
+        let handled = store.load_handled(now_ms(), approval::HANDLED_FOR_MS);
+        lock(&self.shared.amp_handled).extend(handled);
+        *lock(&self.shared.daemon_store) = Some(store);
+    }
+
+    /// The daemon store, when this link is a daemon's and has one.
+    fn daemon_store(&self) -> Option<DaemonStore> {
+        (self.mode() == HarnessMode::Daemon)
+            .then(|| lock(&self.shared.daemon_store).clone())
+            .flatten()
+    }
+
+    /// Stops for a restart (12.6): the events held go out (bounded), and the session stays live
+    /// on the relay ("Agent offline") for the next process to resume. Without a daemon store
+    /// this is [`Self::disable`].
+    pub async fn suspend(&self) {
+        if self.daemon_store().is_none() {
+            return self.disable().await;
+        }
+        let tx = lock(&self.shared.control).clone();
+        if let Some(tx) = tx {
+            let (done, rx) = oneshot::channel();
+            if tx.send(Control::Suspend { done }).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+            }
         }
     }
 
@@ -578,18 +935,63 @@ impl RemoteLink {
         let oauth = deps.tokens.oauth_token().await.map_err(RemoteError::new)?;
         super::policy::check_token(&oauth).map_err(RemoteError::new)?;
         let user_id = deps.tokens.user_id().await.map_err(RemoteError::new)?;
-        let reg = client
-            .register(
-                &oauth,
-                key.id(),
-                &key.public_b64u(),
-                &deps.setup.host,
-                &deps.setup.os,
-                &deps.setup.version,
-                deps.setup.project_id,
-            )
-            .await
-            .map_err(|e| RemoteError::new(e.register_message()))?;
+        // 12.6: a daemon resumes the session it recorded instead of registering a new one.
+        let store = self.daemon_store();
+        let resumed = match &store {
+            Some(store) => self.resume(store, &client, &oauth, &key).await?,
+            None => None,
+        };
+        let (reg, start) = match resumed {
+            Some(r) => r,
+            None => {
+                let reg = match client
+                    .register(
+                        &oauth,
+                        key.id(),
+                        &key.public_b64u(),
+                        &deps.setup.host,
+                        &deps.setup.os,
+                        &deps.setup.version,
+                        deps.setup.project_id,
+                        self.mode(),
+                        &self.label(),
+                    )
+                    .await
+                {
+                    Ok(reg) => reg,
+                    Err(e) => return Err(self.refused(&client, &oauth, &key, e).await),
+                };
+                // A daemon records its new session at once (seq_ceiling 0: its first event
+                // reserves the first block), and its old command state goes.
+                let daemon = store.map(|store| {
+                    store.drop_session();
+                    let record = DaemonRecord {
+                        origin: deps.setup.api_base.clone(),
+                        project_id: deps.setup.project_id.unwrap_or_default(),
+                        session_id: reg.session_id.clone(),
+                        harness_id: key.id().to_owned(),
+                        chat_session: None,
+                        accepted_through: 0,
+                        seq_ceiling: Some(0),
+                        started_at_ms: Some(reg.started_at_ms),
+                    };
+                    Arc::new(DaemonSession::new(store, record))
+                });
+                (
+                    reg,
+                    ActorStart {
+                        daemon,
+                        ..ActorStart::default()
+                    },
+                )
+            }
+        };
+        if let Some(d) = &start.daemon {
+            d.set_chat_session(deps.host.session_file().as_deref());
+            if let Err(e) = d.save() {
+                tracing::warn!(error = %e, "remote: the daemon session record was not written");
+            }
+        }
         if reg.protocol_version != 1 {
             let _ = client
                 .end(&reg.session_id, &reg.connect_token, "harness_ended")
@@ -606,28 +1008,32 @@ impl RemoteLink {
         }
         let token = ConnectToken::default();
         token.set(&reg.connect_token);
-        let now = now_ms();
-        let window = PairingWindow::new(now);
-        let link = pairing::pairing_link(
-            &deps.setup.web_origin,
-            &reg.session_id,
-            window.secret(),
-            key.id(),
-        );
-        // The pairing secret and the tokens are secrets too.
-        deps.redactor.add_values([
-            oauth.clone(),
-            reg.connect_token.clone(),
-            crate::remote::crypto::b64u(window.secret()),
-        ]);
-        if let Err(e) = client
-            .open_pairing(
+        // The tokens are secrets too.
+        deps.redactor
+            .add_values([oauth.clone(), reg.connect_token.clone()]);
+        // 7.6 step 13 (#6347): a daemon has no keyboard to answer a link pairing, so it mints no
+        // secret and opens no window; AMP approves its devices (7.8).
+        let pairing = (self.mode() != HarnessMode::Daemon).then(|| {
+            let window = PairingWindow::new(now_ms());
+            let link = pairing::pairing_link(
+                &deps.setup.web_origin,
                 &reg.session_id,
-                &token.get(),
-                window.id(),
-                window.expires_at_ms(),
-            )
-            .await
+                window.secret(),
+                key.id(),
+            );
+            deps.redactor
+                .add_values([crate::remote::crypto::b64u(window.secret())]);
+            (window, link)
+        });
+        if let Some((window, _)) = &pairing
+            && let Err(e) = client
+                .open_pairing(
+                    &reg.session_id,
+                    &token.get(),
+                    window.id(),
+                    window.expires_at_ms(),
+                )
+                .await
         {
             // Don't leave a registered session behind.
             let _ = client
@@ -641,8 +1047,8 @@ impl RemoteLink {
         *lock(&self.shared.control) = Some(ctl_tx);
         let enabled = Enabled {
             session_id: reg.session_id.clone(),
-            link: link.clone(),
-            link_expires_at_ms: window.expires_at_ms(),
+            link: pairing.as_ref().map(|(_, link)| link.clone()),
+            link_expires_at_ms: pairing.as_ref().map(|(w, _)| w.expires_at_ms()),
             expires_at_ms: reg.expires_at(),
             fingerprint: key.display_fingerprint(),
         };
@@ -656,6 +1062,7 @@ impl RemoteLink {
                     session_id: reg.session_id.clone(),
                     harness_id: key.id().to_owned(),
                     started_at_ms: reg.started_at_ms,
+                    mode: Some(self.mode()),
                 },
             )
             .map_err(|e| tracing::warn!(error = %e, "remote: no live session record"))
@@ -667,13 +1074,117 @@ impl RemoteLink {
             client,
             reg,
             token,
-            (window, link),
+            pairing,
             user_id,
             ctl_rx,
+            start,
         );
         actor.live = record;
         tokio::spawn(actor.run());
         Ok(enabled)
+    }
+
+    /// 13.1 (#6278): an older relay and a refused agent token both answer 401; amp-api's answer
+    /// to the same token on the identity publish tells them apart.
+    async fn refused(
+        &self,
+        client: &RelayClient,
+        oauth: &str,
+        key: &KeyPair,
+        e: RelayError,
+    ) -> RemoteError {
+        let deps = &self.shared.deps;
+        if e.status == 401 && amp_mcp::is_agent_token(oauth) {
+            let body = approval::identity_body(
+                key,
+                &deps.setup.host,
+                &deps.setup.os,
+                &self.label(),
+                self.mode(),
+                now_ms(),
+            );
+            let published = approval::publish(client, oauth, key.id(), body).await;
+            let text = approval::agent_token_refused_text(&deps.setup.api_base, oauth, &published);
+            tracing::warn!("remote: {text}");
+            return RemoteError::new(text);
+        }
+        RemoteError::new(e.register_message())
+    }
+
+    /// 12.6: the daemon's recorded session, resumed with a token refresh (8.2). `Ok(None)`: there
+    /// is none to resume (no record, another AMP/project/key, a record from before #6304, or the
+    /// relay says the session is gone): the record is dropped and the caller registers. An error
+    /// the relay may get over (unreachable, a refused proof) is returned, and the record kept.
+    async fn resume(
+        &self,
+        store: &DaemonStore,
+        client: &RelayClient,
+        oauth: &str,
+        key: &KeyPair,
+    ) -> Result<Option<(super::relay::Registered, ActorStart)>, RemoteError> {
+        let deps = &self.shared.deps;
+        let Some(record) = store.load() else {
+            return Ok(None);
+        };
+        let forget = |why: &str| {
+            tracing::info!(session_id = %record.session_id, "remote: daemon session not resumed: {why}");
+            store.drop_session();
+            if let Some(dir) = self.live_dir() {
+                live::forget(&dir, &record.session_id);
+            }
+        };
+        if !record.resumable(&deps.setup.api_base, deps.setup.project_id, key.id()) {
+            forget("another AMP, project or harness key, or a record from before #6304");
+            return Ok(None);
+        }
+        let refreshed = match client.refresh(&record.session_id, oauth, key).await {
+            Ok(r) => r,
+            Err(e)
+                if e.ended_reason().is_some()
+                    || session_gone(&e)
+                    || (e.status == 403 && e.code.as_deref() == Some("remote_disabled")) =>
+            {
+                forget(&format!("the relay answered {e}"));
+                return Ok(None);
+            }
+            Err(e) => return Err(self.refused(client, oauth, key, e).await),
+        };
+        let ceiling = record.seq_ceiling.unwrap_or_default();
+        let next_seq = daemon::next_seq_after(refreshed.accepted_through, ceiling);
+        tracing::info!(
+            session_id = %record.session_id,
+            accepted_through = ?refreshed.accepted_through,
+            seq_ceiling = ceiling,
+            next_seq,
+            "remote: resuming the daemon's session"
+        );
+        let mut replay = ReplayState::default();
+        for (device, seq) in store.load_last_seq(&record.session_id) {
+            replay.set_last_seq(&device, seq);
+        }
+        let reg = super::relay::Registered {
+            session_id: record.session_id.clone(),
+            protocol_version: 1,
+            connect_token: refreshed.connect_token,
+            connect_token_expires_at_ms: refreshed.connect_token_expires_at_ms,
+            started_at_ms: record.started_at_ms.unwrap_or_else(now_ms),
+            // The relay keeps enforcing any org limit; a daemon's session has none by default.
+            expires_at_ms: None,
+            idle_timeout_s: None,
+            device_pin_max_days: 30,
+            heartbeat_interval_s: 20,
+            session_url: None,
+        };
+        let session = DaemonSession::new(store.clone(), record);
+        Ok(Some((
+            reg,
+            ActorStart {
+                daemon: Some(Arc::new(session)),
+                next_seq,
+                replay,
+                restarted: true,
+            },
+        )))
     }
 
     /// The harness key, loaded once (from the store, creating it if there is none).
@@ -851,6 +1362,16 @@ impl RemoteLink {
         let _ = self.shared.local_tx.send(LocalEvent::Notice {
             level,
             text: text.into(),
+            local_only: false,
+        });
+    }
+
+    /// A notice for the local chat only: the viewers got it as a coded `chat_event` (#6347).
+    fn local_notice(&self, level: NoticeLevel, text: impl Into<String>) {
+        let _ = self.shared.local_tx.send(LocalEvent::Notice {
+            level,
+            text: text.into(),
+            local_only: true,
         });
     }
 }
@@ -927,6 +1448,37 @@ enum Inbound {
     Viewers(u32),
     /// The poster sent a gap notice: send a fresh snapshot (#2438).
     Resync,
+    /// The identity publish's answer (8.5.1).
+    Published(ApiOutcome<()>),
+    /// amp-api's open device requests (8.5.3).
+    DeviceRequests(ApiOutcome<Vec<DeviceRequestRow>>),
+    /// amp-api's answer to the keyboard's decision on `request_id` (8.5.3).
+    Decided(String, Decided),
+}
+
+/// The link's side of device approval through AMP (7.8, #6276).
+#[derive(Default)]
+struct AmpApproval {
+    /// Whether amp-api serves `/harness/v1/`: `None` until the first publish answered.
+    available: Option<bool>,
+    /// The "too old" line was said (13.1: once, again only when the state changes).
+    told_missing: bool,
+    publishing: bool,
+    /// The next identity publish (ms).
+    publish_at_ms: i64,
+    polling: bool,
+    /// A read was asked for while one ran, or before the publish answered.
+    poll_again: bool,
+    /// The next 30 s read while a request isn't final (7.8.4).
+    poll_at_ms: Option<i64>,
+    /// The keyboard prompts open in the TUI, by `request_id`.
+    prompts: std::collections::HashMap<String, oneshot::Receiver<bool>>,
+    /// Requests asked about at the keyboard once (not asked again).
+    prompted: std::collections::HashSet<String>,
+    /// Keyboard decisions on their way to amp-api: the device's name.
+    deciding: std::collections::HashMap<String, String>,
+    /// Requests this keyboard approved: their pin gets no `device_added` notice (7.8.5).
+    keyboard_approved: std::collections::HashSet<String>,
 }
 
 /// A prompt waiting in the follow-up queue.
@@ -935,6 +1487,8 @@ struct Queued {
     prompt_id: String,
     text: String,
     origin: PromptOrigin,
+    /// Claimed when the prompt arrived (5.9.5); deleted if `stop` drops the prompt.
+    attachments: Vec<PromptAttachment>,
 }
 
 /// A token bucket.
@@ -972,6 +1526,29 @@ enum PosterMsg {
     Flush(oneshot::Sender<()>),
 }
 
+/// How the actor starts: a new session, or a daemon's resumed one (12.6).
+struct ActorStart {
+    /// A daemon's session record (seq ceiling, `last_seq`); `None` for a chat.
+    daemon: Option<Arc<DaemonSession>>,
+    /// The first event's seq.
+    next_seq: i64,
+    /// The commands' per-device `last_seq` (reloaded after a restart).
+    replay: ReplayState,
+    /// Resumed after a restart: say `harness_restarted` after the first `hello`.
+    restarted: bool,
+}
+
+impl Default for ActorStart {
+    fn default() -> Self {
+        Self {
+            daemon: None,
+            next_seq: 1,
+            replay: ReplayState::default(),
+            restarted: false,
+        }
+    }
+}
+
 struct Actor {
     link: RemoteLink,
     key: KeyPair,
@@ -998,12 +1575,24 @@ struct Actor {
     queued_ids: u64,
     prompts: Bucket,
     ops: Bucket,
+    /// `attach` chunks: 300 a minute, burst 20 (5.9.5).
+    chunks: Bucket,
+    /// This remote session's uploads (5.9.5); `None`: no state directory, `attach` isn't
+    /// advertised.
+    uploads: Option<Uploads>,
     refused_at: std::collections::HashMap<String, i64>,
     /// A manager reply is running, as this link saw it: set when it starts a prompt and on
     /// `RunStart`, cleared on `RunEnd` (the shell's reply events; workers send none).
     busy: bool,
     feed_seen: u64,
     guard: DeltaGuard,
+    /// The open run and the live state, as sent: the latest history page's tail (6.6.4).
+    tail: LiveState,
+    /// `history` commands per device (6.6.3: at most 20 a minute).
+    history_rate: std::collections::HashMap<String, Bucket>,
+    /// The history cursors this remote session issued (6.6.2): any other is `bad_cursor`. At
+    /// most one per position in the session file.
+    cursors: std::collections::HashSet<String>,
     viewers: u32,
     online: bool,
     started_at_ms: i64,
@@ -1017,6 +1606,14 @@ struct Actor {
     heartbeat_every: Duration,
     last_status: Option<Value>,
     last_status_ms: i64,
+    /// The last `commands` body sent (5.9.1): sent again when the host's list changes.
+    last_commands: Option<Value>,
+    /// The last `questions` items sent (5.9.4): `None` until one is sent (none is sent while
+    /// nothing is open); sent again when the set or the content changes.
+    last_questions: Option<Vec<envelope::QuestionItem>>,
+    /// Questions a device answered that the host's snapshot still lists (its board poll hasn't
+    /// seen the answer yet): left out of `questions` so every viewer sees it go at once.
+    answered: std::collections::HashSet<String>,
     stream_gen: u64,
     backoff: Duration,
     reconnect_at: Option<tokio::time::Instant>,
@@ -1027,6 +1624,12 @@ struct Actor {
     poster_rx: Option<mpsc::UnboundedReceiver<PosterMsg>>,
     control: mpsc::UnboundedReceiver<Control>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Device approval through AMP (7.8).
+    amp: AmpApproval,
+    /// A daemon's session record (12.6): seq ceiling, `accepted_through`, `last_seq`.
+    daemon: Option<Arc<DaemonSession>>,
+    /// The session was resumed after a restart and `harness_restarted` wasn't sent yet.
+    restarted: bool,
 }
 
 impl Actor {
@@ -1037,19 +1640,27 @@ impl Actor {
         client: RelayClient,
         reg: super::relay::Registered,
         token: ConnectToken,
-        (window, window_link): (PairingWindow, String),
+        pairing: Option<(PairingWindow, String)>,
         user_id: i64,
         control: mpsc::UnboundedReceiver<Control>,
+        start: ActorStart,
     ) -> Self {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (poster, poster_rx) = mpsc::unbounded_channel();
         let now = now_ms();
+        let mut outbox = Outbox::new(
+            EventSigner::with_next_seq(key.clone(), reg.session_id.clone(), start.next_seq),
+            link.shared.deps.tuning.outbox,
+            Arc::clone(&link.shared.outbox_stats),
+        );
+        let (window, window_link) = pairing.unzip();
+        if let Some(d) = &start.daemon {
+            // #6304: nothing above the durable ceiling is signed.
+            let d = Arc::clone(d);
+            outbox.set_ceiling(d.seq_ceiling(), Box::new(move |c| d.reserve(c)));
+        }
         Self {
-            outbox: Arc::new(Mutex::new(Outbox::new(
-                EventSigner::new(key.clone(), reg.session_id.clone()),
-                link.shared.deps.tuning.outbox,
-                Arc::clone(&link.shared.outbox_stats),
-            ))),
+            outbox: Arc::new(Mutex::new(outbox)),
             outbox_wake: Arc::new(tokio::sync::Notify::new()),
             key,
             client,
@@ -1060,18 +1671,23 @@ impl Actor {
             refresh_after_ms: 0,
             told_login: false,
             told_refresh: None,
-            replay: ReplayState::default(),
-            window: Some(window),
-            window_link: Some(window_link),
+            replay: start.replay,
+            window,
+            window_link,
             pending_pair: None,
             queue: VecDeque::new(),
             queued_ids: 0,
             prompts: Bucket::new(20.0, 5.0),
             ops: Bucket::new(120.0, 120.0),
+            chunks: Bucket::new(300.0, 20.0),
+            uploads: uploads_for(&link.shared.deps, &reg.session_id),
             refused_at: Default::default(),
             busy: false,
             feed_seen: link.shared.deps.feed.last_seq(),
             guard: DeltaGuard::default(),
+            tail: LiveState::default(),
+            history_rate: Default::default(),
+            cursors: Default::default(),
             viewers: 0,
             online: false,
             started_at_ms: reg.started_at_ms,
@@ -1083,6 +1699,9 @@ impl Actor {
             heartbeat_every: Duration::from_secs(reg.heartbeat_interval_s.clamp(1, 60) as u64),
             last_status: None,
             last_status_ms: 0,
+            last_commands: None,
+            last_questions: None,
+            answered: Default::default(),
             stream_gen: 0,
             backoff: link.shared.deps.tuning.backoff_base,
             reconnect_at: None,
@@ -1093,6 +1712,9 @@ impl Actor {
             poster_rx: Some(poster_rx),
             control,
             tasks: Vec::new(),
+            amp: AmpApproval::default(),
+            daemon: start.daemon,
+            restarted: start.restarted,
             link,
         }
     }
@@ -1215,9 +1837,11 @@ impl Actor {
             "harness": {
                 "harness_id": self.key.id(), "harness_pub": self.key.public_b64u(),
                 "host": cap(&setup.host, 64), "os": setup.os, "version": cap(&setup.version, 64),
+                // 12.6 (#6251, additive).
+                "mode": self.link.mode(), "label": self.link.label(),
             },
             "user_id": self.user_id,
-            "ops": OPS,
+            "ops": self.ops(),
             "started_at_ms": self.started_at_ms,
             // null: no lifetime / no idle limit (#2424).
             "expires_at_ms": self.expires_at_ms,
@@ -1227,6 +1851,53 @@ impl Actor {
         self.send("hello", None, body);
         self.last_status = Some(self.status_body());
         self.last_status_ms = now_ms();
+        // 5.9.1: right after every hello, since `slash` is advertised.
+        self.send_commands();
+        // 5.9.4: a viewer that (re)starts from this hello learns what is open.
+        self.last_questions = None;
+        self.maybe_questions();
+    }
+
+    /// The open questions as viewers see them: the host's, less those a device just answered.
+    fn open_questions(&mut self) -> Vec<envelope::QuestionItem> {
+        let items = self.deps().host.status().questions;
+        // Forget answers the host's snapshot no longer lists.
+        self.answered
+            .retain(|id| items.iter().any(|q| q.question_id == *id));
+        items
+            .into_iter()
+            .filter(|q| !self.answered.contains(&q.question_id))
+            .collect()
+    }
+
+    /// The `questions` chat event (5.9.4), a snapshot like `queue`: sent when the set or the
+    /// content changed; nothing while nothing was ever open.
+    fn maybe_questions(&mut self) {
+        let items = self.open_questions();
+        let changed = match &self.last_questions {
+            Some(last) => *last != items,
+            None => !items.is_empty(),
+        };
+        if changed {
+            self.send("chat_event", None, envelope::questions_event(&items));
+            self.last_questions = Some(items);
+        }
+    }
+
+    /// The `commands` event (5.9.1): what a device may run with `slash`.
+    fn send_commands(&mut self) {
+        let body = self.deps().host.commands().body();
+        self.send("commands", None, body.clone());
+        self.last_commands = Some(body);
+    }
+
+    /// Sends `commands` again when the host's list changed (5.9.1: "whenever the list changes").
+    fn maybe_commands(&mut self) {
+        let body = self.deps().host.commands().body();
+        if self.last_commands.as_ref() != Some(&body) {
+            self.send("commands", None, body.clone());
+            self.last_commands = Some(body);
+        }
     }
 
     fn maybe_status(&mut self, force: bool) {
@@ -1255,6 +1926,7 @@ impl Actor {
                 inbound: self.inbound_tx.clone(),
                 outbox: Arc::clone(&self.outbox),
                 wake: Arc::clone(&self.outbox_wake),
+                daemon: self.daemon.clone(),
             };
             self.tasks.push(tokio::spawn(poster.run(rx)));
         }
@@ -1318,8 +1990,11 @@ impl Actor {
 
     async fn run(mut self) {
         self.start_tasks();
+        // 8.5.1: a TUI publishes its identity when /remote is enabled, a daemon when it starts.
+        self.spawn_publish();
         self.publish_state();
         let feed = Arc::clone(&self.deps().feed);
+        self.seed_tail(&feed);
         let (catch_up, mut feed_rx) = feed.subscribe_from(self.feed_seen);
         if let Ok(entries) = catch_up {
             for e in entries {
@@ -1355,6 +2030,11 @@ impl Actor {
                     Some(Control::DevicesChanged) => {
                         self.maybe_status(true);
                         self.publish_state();
+                    }
+                    Some(Control::Suspend { done }) => {
+                        self.suspend().await;
+                        let _ = done.send(());
+                        return;
                     }
                     #[cfg(feature = "mock-relay")]
                     Some(Control::Abandon { done }) => {
@@ -1407,6 +2087,19 @@ impl Actor {
         };
         if let Some((reason, tell_relay)) = end {
             self.finish(&reason, tell_relay).await;
+        }
+    }
+
+    /// The chat before `/remote` (#6258): a run already going, the queue and worker chips, from
+    /// what the feed still holds up to where the link starts reading. The file has the rest.
+    fn seed_tail(&mut self, feed: &ManagerFeed) {
+        let Some(oldest) = feed.oldest_seq() else {
+            return;
+        };
+        for e in feed.since(oldest.saturating_sub(1)).unwrap_or_default() {
+            if e.seq <= self.feed_seen {
+                self.tail.observe(&history::tidy(e.event), e.at_ms);
+            }
         }
     }
 
@@ -1505,7 +2198,15 @@ impl Actor {
         if !self.queue.is_empty() && !reply_busy(&self.deps().host.status(), self.busy) {
             self.start_next().await;
         }
+        if let Some(u) = self.uploads.as_mut() {
+            u.sweep(now);
+        }
+        self.amp_tick(now);
         self.maybe_status(false);
+        if self.last_commands.is_some() {
+            self.maybe_commands();
+            self.maybe_questions();
+        }
         None
     }
 
@@ -1536,12 +2237,17 @@ impl Actor {
                 self.refresh_after_ms = now_ms() + 30_000;
                 if e.status == 401 && !self.told_login {
                     // A 401 on refresh is the OAuth login (#2374): log in again. The link keeps
-                    // trying, so `amp-harness login` in another terminal heals it.
+                    // trying, so `amp-harness login` in another terminal heals it. For an agent
+                    // token (8.4.4, #6278) it was revoked or has expired: a new one is needed.
                     self.told_login = true;
-                    self.link.notice(
-                        NoticeLevel::Warn,
-                        "remote control: AMP did not accept your login; run `amp-harness login`",
-                    );
+                    let text = if amp_mcp::is_agent_token(&oauth) {
+                        approval::agent_token_refresh_refused_text(&oauth)
+                    } else {
+                        "remote control: AMP did not accept your login; run `amp-harness login`"
+                            .to_owned()
+                    };
+                    tracing::warn!("{text}");
+                    self.link.notice(NoticeLevel::Warn, text);
                 }
                 if let Some(reason) = e.ended_reason() {
                     let _ = self.inbound_tx.send(Inbound::Fatal(reason, None));
@@ -1563,7 +2269,7 @@ impl Actor {
                     let code = e.code.clone().unwrap_or_default();
                     if self.told_refresh.as_deref() != Some(code.as_str()) {
                         self.told_refresh = Some(code);
-                        self.link.notice(NoticeLevel::Warn, text.clone());
+                        self.local_copy(NoticeLevel::Warn, &text);
                         let body = serde_json::to_value(ChatEvent::notice(
                             NoticeLevel::Warn,
                             Some("token_refresh_refused"),
@@ -1627,7 +2333,20 @@ impl Actor {
                 self.online = true;
                 self.backoff = self.tuning().backoff_base;
                 self.send_hello();
+                if std::mem::take(&mut self.restarted) {
+                    // 12.6: after hello, status and commands; the page clears its open run and
+                    // asks for a fresh latest page (as after events_dropped).
+                    let body = serde_json::to_value(ChatEvent::notice(
+                        NoticeLevel::Info,
+                        Some("harness_restarted"),
+                        "The agent restarted.",
+                    ))
+                    .unwrap_or(Value::Null);
+                    self.send("chat_event", None, body);
+                }
                 self.publish_state();
+                // 7.8.4: the device requests are read after every connection of the stream.
+                self.want_device_requests();
             }
             Inbound::StreamDown(g, err) if g == self.stream_gen => {
                 if let Some(reason) = err.as_ref().and_then(RelayError::ended_reason) {
@@ -1656,6 +2375,9 @@ impl Actor {
             Inbound::TokenExpired => self.refresh_token().await,
             Inbound::Viewers(n) => self.set_viewers(n),
             Inbound::Resync => self.resync(),
+            Inbound::Published(out) => self.on_published(out),
+            Inbound::DeviceRequests(out) => self.on_device_requests(out),
+            Inbound::Decided(request_id, out) => self.on_decided(request_id, out),
         }
         None
     }
@@ -1722,12 +2444,20 @@ impl Actor {
             // replaces it back, since only the connect token's holder can open one).
             Frame::End(reason) if reason == "replaced" => self.stream_down(None),
             Frame::End(reason) => return Some((reason, false)),
+            // Only a hint (7.8.1): read the requests from amp-api, never act on the frame.
+            Frame::DeviceRequest => self.want_device_requests(),
             Frame::Other(_) => {}
         }
         None
     }
 
     fn refuse(&mut self, r: &Refusal) {
+        self.refuse_saying(r, None);
+    }
+
+    /// [`Self::refuse`] with the refusal's own `message` in place of the code's (`answer_failed`
+    /// says why AMP didn't take an answer).
+    fn refuse_saying(&mut self, r: &Refusal, message: Option<String>) {
         self.log_action(
             r.op.as_deref().unwrap_or("?"),
             r.device_id.as_deref(),
@@ -1742,7 +2472,11 @@ impl Actor {
         }
         self.refused_at.insert(key, now);
         let device = r.device_id.clone();
-        self.send("refused", device.as_deref(), envelope::refused_body(r));
+        let mut body = envelope::refused_body(r);
+        if let Some(m) = message {
+            body["message"] = Value::String(m);
+        }
+        self.send("refused", device.as_deref(), body);
     }
 
     async fn on_command(&mut self, text: &[u8]) -> Option<(String, bool)> {
@@ -1754,7 +2488,36 @@ impl Actor {
             harness_id: self.key.id(),
             pins: &pins,
         };
-        let cmd = match envelope::check_command(text, &ctx, &mut self.replay) {
+        let ops = self.ops();
+        let checked = envelope::check_command_with_ops(text, &ctx, &mut self.replay, ops);
+        // 12.6 (#6303): a daemon's `last_seq` is on disk before the command is acted on (or
+        // refused after step 11); if it can't be written, the command is refused instead.
+        let committed = match &checked {
+            Ok(_) => true,
+            Err(r) => matches!(r.code, Code::UnknownOp | Code::InvalidBody),
+        };
+        if committed
+            && let Some(d) = &self.daemon
+            && let Err(e) = d.save_last_seq(self.replay.last_seqs())
+        {
+            tracing::warn!(error = %e, "remote: the command state was not written; refused");
+            let refusal = match &checked {
+                Ok(c) => Refusal {
+                    code: Code::InternalError,
+                    device_id: Some(c.device_id.clone()),
+                    seq: Some(c.seq),
+                    op: Some(c.command.op().into()),
+                    last_seq: None,
+                },
+                Err(r) => Refusal {
+                    code: Code::InternalError,
+                    ..r.clone()
+                },
+            };
+            self.refuse(&refusal);
+            return None;
+        }
+        let cmd = match checked {
             Ok(c) => c,
             Err(r) => {
                 self.refuse(&r);
@@ -1763,11 +2526,19 @@ impl Actor {
         };
         // Step 14: rate limits.
         let now = now_ms();
-        let allowed = match cmd.command {
-            Command::Prompt { .. } => self.prompts.take(now),
-            Command::Stop | Command::Detach => self.ops.take(now),
+        let allowed = match cmd.command.rate_class() {
+            envelope::RateClass::Prompt => self.prompts.take(now),
+            // `history`, attach `start` and `cancel` are "other ops" (6.6.3, 5.9.5).
+            envelope::RateClass::Other => self.ops.take(now),
+            envelope::RateClass::Chunk => self.chunks.take(now),
         };
         if !allowed {
+            // A refused chunk ends its upload (5.9.5).
+            if let (Command::Attach(envelope::Attach::Chunk { upload_id, .. }), Some(u)) =
+                (&cmd.command, self.uploads.as_mut())
+            {
+                u.cancel(&cmd.device_id, upload_id);
+            }
             self.refuse(&Refusal {
                 code: Code::RateLimited,
                 device_id: Some(cmd.device_id.clone()),
@@ -1789,7 +2560,9 @@ impl Actor {
             command,
         } = cmd;
         match command {
-            Command::Prompt { text, .. } => {
+            Command::Prompt {
+                text, attachments, ..
+            } => {
                 let origin = PromptOrigin::Remote {
                     device_id: device_id.clone(),
                     device_name,
@@ -1804,14 +2577,34 @@ impl Actor {
                     });
                     return None;
                 }
+                // The prompt claims its uploads at once, all or none (5.9.5).
+                let attachments = if attachments.is_empty() {
+                    Vec::new()
+                } else {
+                    let claimed = match self.uploads.as_mut() {
+                        Some(u) => u.claim(&device_id, &attachments),
+                        None => Err(Code::UnknownUpload),
+                    };
+                    match claimed {
+                        Ok(c) => c,
+                        Err(code) => {
+                            self.refuse(&Refusal {
+                                code,
+                                device_id: Some(device_id),
+                                seq: Some(seq),
+                                op: Some("prompt".into()),
+                                last_seq: None,
+                            });
+                            return None;
+                        }
+                    }
+                };
                 self.queued_ids += 1;
                 let prompt_id = format!("r_{}", self.queued_ids);
                 let started = self.queue.is_empty()
                     && !self.busy
                     && self
-                        .deps()
-                        .host
-                        .start_prompt(prompt_id.clone(), text.clone(), origin.clone())
+                        .start_on_host(&prompt_id, &text, &origin, &attachments)
                         .await;
                 if started {
                     self.busy = true;
@@ -1833,6 +2626,7 @@ impl Actor {
                         prompt_id: prompt_id.clone(),
                         text,
                         origin,
+                        attachments,
                     });
                     let pos = self.queue.len();
                     self.send(
@@ -1855,7 +2649,7 @@ impl Actor {
             Command::Stop => {
                 self.deps().host.stop().await;
                 let had = !self.queue.is_empty();
-                self.queue.clear();
+                self.clear_queue();
                 self.send(
                     "ack",
                     Some(&device_id),
@@ -1876,8 +2670,387 @@ impl Actor {
                 self.log_action("detach", Some(&device_id), "done");
                 return Some(("detached".into(), true));
             }
+            Command::History { before, limit } => {
+                self.history(device_id, seq, before, limit).await;
+            }
+            Command::Slash { name, args } => {
+                self.slash(device_id, device_name, seq, name, args).await;
+            }
+            Command::Answer {
+                question_id,
+                option,
+                text,
+            } => {
+                self.answer(device_id, device_name, seq, question_id, option, text)
+                    .await;
+            }
+            Command::Attach(a) => self.attach(device_id, seq, a),
         }
         None
+    }
+
+    /// The ops `hello` advertises and the command check accepts.
+    fn ops(&self) -> &'static [&'static str] {
+        if self.uploads.is_some() {
+            &OPS
+        } else {
+            &OPS_NO_ATTACH
+        }
+    }
+
+    /// `attach` (5.9.5): `start` is acked `started`, a middle chunk gets no ack, the last one
+    /// `done`, `cancel` `done`. Any failure is a `refused`, and a refused chunk ends its upload.
+    fn attach(&mut self, device_id: String, seq: i64, a: envelope::Attach) {
+        let now = now_ms();
+        if matches!(a, envelope::Attach::Start { .. }) {
+            self.follow_chat_uploads();
+        }
+        let Some(uploads) = self.uploads.as_mut() else {
+            // Not advertised: the command check refused it already.
+            return;
+        };
+        let result = match &a {
+            envelope::Attach::Start {
+                upload_id,
+                name,
+                mime,
+                size,
+                sha256,
+            } => uploads
+                .start(&device_id, upload_id, name, mime, *size, *sha256, now)
+                .map(|()| Some("started")),
+            envelope::Attach::Chunk {
+                upload_id,
+                index,
+                data,
+            } => uploads
+                .chunk(&device_id, upload_id, *index, data, now)
+                .map(|o| (o == ChunkOutcome::Ready).then_some("done")),
+            envelope::Attach::Cancel { upload_id } => {
+                uploads.cancel(&device_id, upload_id);
+                Ok(Some("done"))
+            }
+        };
+        let phase = match &a {
+            envelope::Attach::Start { .. } => "start",
+            envelope::Attach::Chunk { .. } => "chunk",
+            envelope::Attach::Cancel { .. } => "cancel",
+        };
+        match result {
+            Ok(Some(r)) => {
+                self.send(
+                    "ack",
+                    Some(&device_id),
+                    envelope::ack_body(&device_id, seq, "attach", r, None, None),
+                );
+                self.log_action(&format!("attach_{phase}"), Some(&device_id), r);
+            }
+            Ok(None) => {}
+            Err(code) => self.refuse(&Refusal {
+                code,
+                device_id: Some(device_id),
+                seq: Some(seq),
+                op: Some("attach".into()),
+                last_seq: None,
+            }),
+        }
+    }
+
+    /// Starts a prompt on the host now: with its attachments through
+    /// [`RemoteHost::start_prompt_with_attachments`], and an `attachment_not_shown` notice for
+    /// each image the model got as a path only.
+    async fn start_on_host(
+        &mut self,
+        prompt_id: &str,
+        text: &str,
+        origin: &PromptOrigin,
+        attachments: &[PromptAttachment],
+    ) -> bool {
+        let host = Arc::clone(&self.deps().host);
+        if attachments.is_empty() {
+            return host
+                .start_prompt(prompt_id.to_owned(), text.to_owned(), origin.clone())
+                .await;
+        }
+        // #6332: the paths the model is told are in the directory of the session the chat writes
+        // now, and the policy lets the chat read that one.
+        let mut attachments = attachments.to_vec();
+        self.follow_chat_uploads();
+        if let Some(u) = self.uploads.as_mut() {
+            u.relocate(&mut attachments);
+        }
+        let r = host
+            .start_prompt_with_attachments(
+                prompt_id.to_owned(),
+                text.to_owned(),
+                origin.clone(),
+                attachments,
+            )
+            .await;
+        for name in &r.images_not_shown {
+            let notice = envelope::attachment_not_shown_notice(name);
+            self.deps().feed.push(ChatEvent::notice(
+                NoticeLevel::Info,
+                Some("attachment_not_shown"),
+                notice["text"].as_str().unwrap_or_default(),
+            ));
+        }
+        r.started
+    }
+
+    /// Points the uploads at the chat's directory now ([`uploads_chat_id`]: the session file the
+    /// chat writes, which a `/sessions` resume changes, else this remote session's id) and has
+    /// the host fence that same directory as the chat's own (#6332). Called before an upload
+    /// starts and before a prompt's paths reach the model.
+    fn follow_chat_uploads(&mut self) {
+        let chat_id = uploads_chat_id(self.deps(), &self.session_id);
+        let Some(u) = self.uploads.as_mut() else {
+            return;
+        };
+        u.set_chat(&chat_id);
+        let (root, dir) = (absolute_path(u.root()), absolute_path(u.dir()));
+        self.deps().host.uploads_dir(&root, &dir);
+    }
+
+    /// Empties the follow-up queue; the uploads its prompts claimed are deleted (5.9.5: like
+    /// unsent ones), since the model never heard of them.
+    fn clear_queue(&mut self) {
+        for q in self.queue.drain(..) {
+            if let Some(u) = self.uploads.as_mut() {
+                u.discard(&q.attachments);
+            }
+        }
+    }
+
+    /// `slash` (5.9.2): step 15's checks in order (the 5.9.3 argument forms, the host's own
+    /// `commands` list, idle-only while busy), then the host runs it as typed and the ack carries
+    /// its printed text, redacted and then cut to 16 KiB. Never queued.
+    async fn slash(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        seq: i64,
+        name: String,
+        args: Option<String>,
+    ) {
+        let refusal = |code| Refusal {
+            code,
+            device_id: Some(device_id.clone()),
+            seq: Some(seq),
+            op: Some("slash".into()),
+            last_seq: None,
+        };
+        let listed = || {
+            self.deps()
+                .host
+                .commands()
+                .commands
+                .iter()
+                .any(|c| c.name == name)
+        };
+        let checked = envelope::slash_check(&name, args.as_deref()).and_then(|()| {
+            if !listed() {
+                Err(Code::UnknownCommand)
+            } else if envelope::slash_idle_only(&name, args.as_deref())
+                && reply_busy(&self.deps().host.status(), self.busy)
+            {
+                // The host also refuses one while a compaction runs, which only it knows.
+                Err(Code::Busy)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(code) = checked {
+            self.refuse(&refusal(code));
+            return;
+        }
+        let outcome = self
+            .deps()
+            .host
+            .run_slash(name.clone(), args, device_name)
+            .await;
+        let body = match outcome {
+            SlashOutcome::Done(output) => {
+                // R-M11: redacted before it is cut (the cut could split a secret).
+                let output = output.map(|o| self.deps().redactor.redact(&o));
+                envelope::slash_ack_body(&device_id, seq, "done", output.as_deref())
+            }
+            SlashOutcome::Started => envelope::slash_ack_body(&device_id, seq, "started", None),
+            SlashOutcome::Refused(code) => {
+                self.refuse(&refusal(code));
+                return;
+            }
+        };
+        let result = body["result"].as_str().unwrap_or_default().to_owned();
+        self.send("ack", Some(&device_id), body);
+        self.log_action("slash", Some(&device_id), &result);
+        if name == "reload" {
+            // 5.9.3: a reload is followed by a new `commands` event.
+            self.send_commands();
+        }
+        self.maybe_status(true);
+    }
+
+    /// `answer` (5.9.4): only an open, answerable ticket question is answered, in AMP as the
+    /// session's owner; a `local_confirm` (a self-management confirm, [`crate::approval`]) stays
+    /// at the laptop. `ack done` once AMP took it, and the next `questions` leaves it out.
+    async fn answer(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        seq: i64,
+        question_id: String,
+        option: Option<u32>,
+        text: Option<String>,
+    ) {
+        let refusal = |code| Refusal {
+            code,
+            device_id: Some(device_id.clone()),
+            seq: Some(seq),
+            op: Some("answer".into()),
+            last_seq: None,
+        };
+        let open = self.open_questions();
+        let checked = match open.iter().find(|q| q.question_id == question_id) {
+            None => Err(Code::UnknownQuestion),
+            Some(q) if !q.answerable || q.kind != envelope::QuestionKind::TicketQuestion => {
+                Err(Code::LocalOnly)
+            }
+            Some(q) => match (q.task_id, option) {
+                (None, _) => Err(Code::LocalOnly),
+                (Some(_), Some(i)) if i as usize >= q.options.len() => Err(Code::InvalidBody),
+                (Some(task_id), _) => {
+                    let label = option.map(|i| q.options[i as usize].label.as_str());
+                    answer_text(label, text.as_deref())
+                        .map(|a| (task_id, a))
+                        .ok_or(Code::InvalidBody)
+                }
+            },
+        };
+        let (task_id, answer) = match checked {
+            Ok(a) => a,
+            Err(code) => {
+                self.refuse(&refusal(code));
+                return;
+            }
+        };
+        match self.deps().host.answer(task_id, answer, device_name).await {
+            Ok(()) => {
+                self.send(
+                    "ack",
+                    Some(&device_id),
+                    envelope::ack_body(&device_id, seq, "answer", "done", None, None),
+                );
+                self.log_action("answer", Some(&device_id), "done");
+                self.answered.insert(question_id);
+                self.maybe_questions();
+            }
+            Err(e) => {
+                // Why AMP didn't take it, never the answer (the browser keeps it to resend).
+                let why = cap(&self.deps().redactor.redact(&e), 200);
+                self.refuse_saying(
+                    &refusal(Code::AnswerFailed),
+                    Some(format!("AMP did not take the answer: {why}")),
+                );
+            }
+        }
+    }
+
+    /// `history` (6.6.3): the latest page for `before: null`, built here between two events so
+    /// the outbox can give it `through_seq` = its seq - 1 (6.6.4); for a cursor this session
+    /// issued, the static older page ending there (6.6.5, `through_seq: null`), any other cursor
+    /// being `bad_cursor`.
+    async fn history(&mut self, device_id: String, seq: i64, before: Option<String>, limit: u32) {
+        let refuse = |code| Refusal {
+            code,
+            device_id: Some(device_id.clone()),
+            seq: Some(seq),
+            op: Some("history".into()),
+            last_seq: None,
+        };
+        let now = now_ms();
+        let allowed = self
+            .history_rate
+            .entry(device_id.clone())
+            .or_insert_with(|| {
+                Bucket::new(
+                    history::HISTORY_PER_DEVICE_PER_MIN,
+                    history::HISTORY_PER_DEVICE_PER_MIN,
+                )
+            })
+            .take(now);
+        if !allowed {
+            self.refuse(&refuse(Code::RateLimited));
+            return;
+        }
+        let older = match &before {
+            None => None,
+            Some(c) => match history::cursor_index(c).filter(|_| self.cursors.contains(c)) {
+                Some(i) => Some(i),
+                None => {
+                    self.refuse(&refuse(Code::BadCursor));
+                    return;
+                }
+            },
+        };
+        let file = self.deps().host.session_file();
+        // The actor waits for the read: no event is sent meanwhile, so the page and the tail
+        // stay at one place in the stream.
+        let read = tokio::task::spawn_blocking(move || read_history(file.as_deref())).await;
+        let entries = match read {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "remote: the session file can't be read for history");
+                self.refuse(&refuse(Code::HistoryUnavailable));
+                return;
+            }
+            Err(_) => {
+                self.refuse(&refuse(Code::HistoryUnavailable));
+                return;
+            }
+        };
+        // 6.6.4 item 3: the latest page ends with `questions` while any is open (5.9.4).
+        let questions = match (&older, &self.last_questions) {
+            (None, Some(items)) if !items.is_empty() => Some(envelope::questions_event(items)),
+            _ => None,
+        };
+        let parts = match older {
+            // Deltas held back by the redaction guard are not in the tail: they follow the page.
+            None => {
+                let room = questions
+                    .as_ref()
+                    .map_or(0, |q| serde_json::to_vec(q).map_or(0, |b| b.len()));
+                let mut parts = history::latest_page(
+                    &entries,
+                    &self.tail,
+                    limit,
+                    history::PAGE_BODY_BUDGET.saturating_sub(room),
+                );
+                parts.events.extend(questions);
+                parts
+            }
+            Some(i) => history::older_page(&entries, i, limit, history::PAGE_BODY_BUDGET),
+        };
+        if let Some(c) = &parts.cursor {
+            self.cursors.insert(c.clone());
+        }
+        let page = envelope::HistoryPage {
+            reference: envelope::CommandRef {
+                device_id: device_id.clone(),
+                seq,
+            },
+            // The outbox sets a latest page's to its own seq - 1 when it signs it; an older page
+            // is static (null).
+            through_seq: older.map_or(Some(0), |_| None),
+            before,
+            events: parts.events,
+            cursor: parts.cursor,
+            start_reached: false,
+            entries: parts.entries,
+            truncated: parts.truncated,
+        };
+        self.send(super::outbox::HISTORY_PAGE, Some(&device_id), page.body());
+        self.log_action("history", Some(&device_id), "sent");
     }
 
     /// The queue changed: a `queue` chat event through the feed, so the local chat and every
@@ -1896,13 +3069,7 @@ impl Actor {
             return;
         };
         let started = self
-            .deps()
-            .host
-            .start_prompt(
-                next.prompt_id.clone(),
-                next.text.clone(),
-                next.origin.clone(),
-            )
+            .start_on_host(&next.prompt_id, &next.text, &next.origin, &next.attachments)
             .await;
         if started {
             self.busy = true;
@@ -1934,6 +3101,7 @@ impl Actor {
                 delta,
             }
         };
+        self.tail.observe(&event, now_ms());
         if let Ok(body) = serde_json::to_value(&event) {
             self.send("chat_event", None, body);
         }
@@ -1962,47 +3130,8 @@ impl Actor {
             }
             _ => self.flush_guard(),
         }
-        let event = match event {
-            ChatEvent::ToolStart {
-                message_id,
-                tool_call_id,
-                name,
-                arguments_json,
-                truncated,
-            } => ChatEvent::ToolStart {
-                arguments_json: if truncated {
-                    redact::drop_partial_tail(&arguments_json).to_owned()
-                } else {
-                    arguments_json
-                },
-                message_id,
-                tool_call_id,
-                name,
-                truncated,
-            },
-            ChatEvent::ToolEnd {
-                tool_call_id,
-                name,
-                is_error,
-                text,
-                truncated,
-                full_bytes,
-                refused_line,
-            } => ChatEvent::ToolEnd {
-                text: if truncated {
-                    redact::drop_partial_tail(&text).to_owned()
-                } else {
-                    text
-                },
-                tool_call_id,
-                name,
-                is_error,
-                truncated,
-                full_bytes,
-                refused_line,
-            },
-            other => other,
-        };
+        let event = history::tidy(event);
+        self.tail.observe(&event, entry.at_ms);
         let run_end = match &event {
             ChatEvent::RunStart { .. } => {
                 self.busy = true;
@@ -2021,7 +3150,7 @@ impl Actor {
             // A stop (remote or local Esc / /abort) clears the queue (section 5.4).
             Some(RunOutcome::Aborted) => {
                 if !self.queue.is_empty() {
-                    self.queue.clear();
+                    self.clear_queue();
                     self.push_queue_event();
                     self.publish_state();
                 }
@@ -2072,6 +3201,7 @@ impl Actor {
                     code: cand.code.clone(),
                     expires_at_ms: window.expires_at_ms(),
                     answer,
+                    via: PairVia::Link,
                 };
                 // Nobody to ask: dropping the prompt answers N.
                 let _ = self.link.shared.local_tx.send(LocalEvent::Pairing(prompt));
@@ -2081,8 +3211,17 @@ impl Actor {
     }
 
     fn send_pair_result(&mut self, r: PairResult) {
+        self.send_pair_result_via(r, PairVia::Link);
+    }
+
+    /// `pair_result` with its `via` (7.8.5: `"link"` for link pairing, `"amp"` for AMP).
+    fn send_pair_result_via(&mut self, r: PairResult, via: PairVia) {
         let dev = r.device_id.clone();
-        self.send("pair_result", dev.as_deref(), r.body());
+        self.send(
+            "pair_result",
+            dev.as_deref(),
+            envelope::pair_result_body(&r, via),
+        );
     }
 
     fn on_pair_answer(&mut self, yes: bool) {
@@ -2106,30 +3245,13 @@ impl Actor {
             return;
         }
         let now = now_ms();
-        // A session-only pin lasts the session: its lifetime, or the longest pin without one.
-        let session_end = self
-            .expires_at_ms
-            .unwrap_or(now + pairing::MAX_PIN_DAYS * pairing::DAY_MS);
-        let until = pairing::pin_until(now, self.pin_days, session_end);
-        let pin = StoredPin {
-            device_id: cand.device_id.clone(),
-            device_pub: crate::remote::crypto::b64u(&cand.device_pub),
-            name: cand.device_name.clone(),
-            user_id: self.user_id,
-            paired_at_ms: now,
-            pinned_until_ms: until,
-            session_only: self.pin_days <= 0,
-        };
-        let saved = self
-            .link
-            .pins()
-            .and_then(|mut p| p.as_mut().map(|p| p.pin(pin, now)).unwrap_or(Ok(())));
-        if let Err(e) = saved {
-            self.link.notice(
-                NoticeLevel::Error,
-                format!("remote: the paired device could not be saved: {e}"),
-            );
-        }
+        let until = self.pin_device(
+            &cand.device_id,
+            &cand.device_pub,
+            &cand.device_name,
+            PairVia::Link,
+            now,
+        );
         self.send_pair_result(PairResult {
             pairing_id: cand.pairing_id,
             device_id: Some(cand.device_id.clone()),
@@ -2144,7 +3266,480 @@ impl Actor {
         self.publish_state();
     }
 
+    /// Pins a device for this user (7.7) and says so in the status: `pinned_until_ms`. A pin the
+    /// file can't keep is still used for this session (the person is told).
+    fn pin_device(
+        &mut self,
+        device_id: &str,
+        device_pub: &[u8],
+        name: &str,
+        via: PairVia,
+        now: i64,
+    ) -> i64 {
+        // A session-only pin lasts the session: its lifetime, or the longest pin without one.
+        let session_end = self
+            .expires_at_ms
+            .unwrap_or(now + pairing::MAX_PIN_DAYS * pairing::DAY_MS);
+        let until = pairing::pin_until(now, self.pin_days, session_end);
+        let pin = StoredPin {
+            device_id: device_id.to_owned(),
+            device_pub: crate::remote::crypto::b64u(device_pub),
+            name: name.to_owned(),
+            user_id: self.user_id,
+            paired_at_ms: now,
+            pinned_until_ms: until,
+            session_only: self.pin_days <= 0,
+            via: Some(via),
+        };
+        let saved = self
+            .link
+            .pins()
+            .and_then(|mut p| p.as_mut().map(|p| p.pin(pin, now)).unwrap_or(Ok(())));
+        if let Err(e) = saved {
+            self.link.notice(
+                NoticeLevel::Error,
+                format!("remote: the paired device could not be saved: {e}"),
+            );
+        }
+        until
+    }
+
+    // -- Device approval through AMP (7.8, 8.5; #6276) ----------------------------------------
+
+    fn spawn_amp(&mut self, f: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(f));
+    }
+
+    /// The harness's own credential for `/harness/v1/`: the OAuth login or the agent token.
+    fn bearer_source(&self) -> Arc<dyn TokenSource> {
+        Arc::clone(&self.deps().tokens)
+    }
+
+    /// `PUT /harness/v1/harnesses/:harness_id` with a fresh signed proof (8.5.1).
+    fn spawn_publish(&mut self) {
+        if self.amp.publishing {
+            return;
+        }
+        self.amp.publishing = true;
+        let setup = &self.deps().setup;
+        let body = approval::identity_body(
+            &self.key,
+            &setup.host,
+            &setup.os,
+            &self.link.label(),
+            self.link.mode(),
+            now_ms(),
+        );
+        let (client, tokens, tx) = (
+            self.client.clone(),
+            self.bearer_source(),
+            self.inbound_tx.clone(),
+        );
+        let harness_id = self.key.id().to_owned();
+        self.spawn_amp(async move {
+            let out = match tokens.oauth_token().await {
+                Ok(t) => approval::publish(&client, &t, &harness_id, body).await,
+                Err(e) => ApiOutcome::Failed(no_login(e)),
+            };
+            let _ = tx.send(Inbound::Published(out));
+        });
+    }
+
+    /// Reads the device requests now, or as soon as the current read (or the first publish)
+    /// answered. Nothing while this AMP has no `/harness/v1/`.
+    fn want_device_requests(&mut self) {
+        match self.amp.available {
+            Some(true) if !self.amp.polling => self.spawn_poll(),
+            Some(true) | None => self.amp.poll_again = true,
+            Some(false) => {}
+        }
+    }
+
+    fn spawn_poll(&mut self) {
+        self.amp.polling = true;
+        self.amp.poll_again = false;
+        self.amp.poll_at_ms = None;
+        let (client, tokens, tx) = (
+            self.client.clone(),
+            self.bearer_source(),
+            self.inbound_tx.clone(),
+        );
+        let harness_id = self.key.id().to_owned();
+        self.spawn_amp(async move {
+            let out = match tokens.oauth_token().await {
+                Ok(t) => approval::device_requests(&client, &t, &harness_id).await,
+                Err(e) => ApiOutcome::Failed(no_login(e)),
+            };
+            let _ = tx.send(Inbound::DeviceRequests(out));
+        });
+    }
+
+    /// Says once that this AMP has no `/harness/v1/` (13.1) and retries the publish slowly.
+    fn amp_missing(&mut self) {
+        let was = self.amp.available;
+        self.amp.available = Some(false);
+        self.amp.poll_again = false;
+        self.amp.poll_at_ms = None;
+        if !self.amp.told_missing || was == Some(true) {
+            self.amp.told_missing = true;
+            let text = approval::too_old_text(&self.deps().setup.api_base);
+            tracing::warn!("{text}");
+            self.link.notice(NoticeLevel::Warn, text);
+        }
+        self.amp.publish_at_ms =
+            now_ms() + approval::jittered(approval::RETRY_EVERY).as_millis() as i64;
+    }
+
+    fn on_published(&mut self, out: ApiOutcome<()>) {
+        self.amp.publishing = false;
+        match out {
+            ApiOutcome::Ok(()) => {
+                self.amp.available = Some(true);
+                self.amp.told_missing = false;
+                self.amp.publish_at_ms = now_ms() + approval::PUBLISH_EVERY.as_millis() as i64;
+                // The requests made while the identity wasn't there yet (or before this start).
+                self.want_device_requests();
+                if self.amp.poll_again && !self.amp.polling {
+                    self.spawn_poll();
+                }
+            }
+            ApiOutcome::Missing => self.amp_missing(),
+            ApiOutcome::Failed(e) => {
+                // AMP approval waits; nothing else does (8.5.1: best effort for a TUI, a daemon
+                // retries). Paired devices and link pairing keep working.
+                tracing::warn!(error = %e, "remote: the harness identity wasn't published to AMP");
+                self.amp.publish_at_ms =
+                    now_ms() + approval::jittered(approval::RETRY_EVERY).as_millis() as i64;
+            }
+        }
+    }
+
+    fn on_device_requests(&mut self, out: ApiOutcome<Vec<DeviceRequestRow>>) {
+        self.amp.polling = false;
+        match out {
+            ApiOutcome::Ok(rows) => self.on_device_rows(rows),
+            ApiOutcome::Missing => {
+                self.amp_missing();
+                return;
+            }
+            ApiOutcome::Failed(e) => {
+                tracing::debug!(error = %e, "remote: the device requests couldn't be read");
+                self.amp.poll_at_ms = Some(now_ms() + approval::POLL_EVERY.as_millis() as i64);
+            }
+        }
+        if self.amp.poll_again {
+            self.spawn_poll();
+        }
+    }
+
+    /// Runs 7.8.5 on every request amp-api listed (oldest first).
+    fn on_device_rows(&mut self, rows: Vec<DeviceRequestRow>) {
+        let now = now_ms();
+        let handled: std::collections::HashSet<String> = {
+            let mut h = lock(&self.link.shared.amp_handled);
+            h.retain(|_, at| now - *at < approval::HANDLED_FOR_MS);
+            h.keys().cloned().collect()
+        };
+        let keyboard_only = self.link.device_approval() == approval::DeviceApproval::Keyboard;
+        let mut open = false;
+        let mut listed = std::collections::HashSet::new();
+        for row in rows {
+            listed.insert(row.request_id.clone());
+            if handled.contains(&row.request_id) {
+                continue;
+            }
+            let sid = self.session_id.clone();
+            let live = [sid.as_str()];
+            let ctx = envelope::DeviceRequestContext {
+                now_ms: now,
+                live_session_ids: &live,
+                harness_id: self.key.id(),
+                harness_user_id: self.user_id,
+                row_user_id: row.user_id,
+                expires_at_ms: row.expires_at_ms,
+                already_handled: false,
+            };
+            let checked = envelope::check_device_request(&row.request, &row.sig, &ctx);
+            match (row.state.as_str(), checked) {
+                ("denied", Ok(_) | Err(Code::RequestExpired)) => self.amp_denied(&row),
+                // A denied row that isn't this session's (or isn't sound) needs nothing.
+                ("denied", Err(_)) => self.amp_handled(&row.request_id),
+                ("pending" | "approved", Err(code)) => self.amp_failed(&row, code),
+                // 7.8.4: this harness approves devices only by link pairing.
+                ("pending" | "approved", Ok(_)) if keyboard_only => {
+                    self.amp_failed(&row, Code::AmpApprovalDisabled)
+                }
+                ("pending", Ok(req)) => {
+                    open = true;
+                    self.amp_prompt(&row, &req);
+                }
+                ("approved", Ok(req)) => self.amp_approved(&row, &req),
+                _ => {}
+            }
+        }
+        // A prompt whose request amp-api no longer lists (expired, cancelled) or that this link
+        // handled is over: dropping its end closes it in the TUI.
+        let handled_now = lock(&self.link.shared.amp_handled).clone();
+        self.amp
+            .prompts
+            .retain(|id, _| listed.contains(id) && !handled_now.contains_key(id));
+        self.amp.poll_at_ms = (open || !self.amp.deciding.is_empty())
+            .then(|| now + approval::POLL_EVERY.as_millis() as i64);
+    }
+
+    fn amp_handled(&mut self, request_id: &str) {
+        {
+            let mut handled = lock(&self.link.shared.amp_handled);
+            handled.insert(request_id.to_owned(), now_ms());
+            // A daemon remembers them across a restart (#6276 follow-up).
+            if let Some(d) = &self.daemon
+                && let Err(e) = d.store().save_handled(&handled)
+            {
+                tracing::warn!(error = %e, "remote: the handled device requests were not written");
+            }
+        }
+        self.amp.prompts.remove(request_id);
+        self.amp.prompted.remove(request_id);
+    }
+
+    /// Reports what this harness did with a request to amp-api in the background (`…/result`,
+    /// signed with the harness key, #6322; best effort: logged).
+    fn amp_report(&mut self, request_id: &str, result: approval::DeviceResult) {
+        let (client, tokens) = (self.client.clone(), self.bearer_source());
+        let rid = request_id.to_owned();
+        let body = approval::device_result_body(&self.key, request_id, result, now_ms());
+        self.spawn_amp(async move {
+            let r = match tokens.oauth_token().await {
+                Ok(t) => approval::report(&client, &t, &rid, body).await,
+                Err(e) => Err(no_login(e)),
+            };
+            if let Err(e) = r {
+                tracing::warn!(error = %e, ?result, "remote: a device request's result wasn't recorded in AMP");
+            }
+        });
+    }
+
+    /// Steps 1-7 failed: `failed` to amp-api and to the device.
+    fn amp_failed(&mut self, row: &DeviceRequestRow, code: Code) {
+        let device = row.member("device_id").map(str::to_owned);
+        self.amp_handled(&row.request_id);
+        self.amp_report(&row.request_id, approval::DeviceResult::Failed(code));
+        self.send_pair_result_via(
+            PairResult {
+                pairing_id: row.request_id.clone(),
+                device_id: device.clone(),
+                result: "failed",
+                code: Some(code),
+                tries_left: None,
+                pinned_until_ms: None,
+            },
+            PairVia::Amp,
+        );
+        self.log_action("device_request", device.as_deref(), code.as_str());
+    }
+
+    /// Denied (in AMP or at this keyboard): `rejected` to the device; amp-api is already final.
+    fn amp_denied(&mut self, row: &DeviceRequestRow) {
+        let device = row.member("device_id").map(str::to_owned);
+        let asked = self.amp.prompts.contains_key(&row.request_id);
+        self.amp_handled(&row.request_id);
+        self.send_pair_result_via(
+            PairResult {
+                pairing_id: row.request_id.clone(),
+                device_id: device.clone(),
+                result: "rejected",
+                code: Some(Code::Rejected),
+                tries_left: None,
+                pinned_until_ms: None,
+            },
+            PairVia::Amp,
+        );
+        if asked {
+            let name = sanitize_name(row.member("device_name").unwrap_or_default());
+            self.link.notice(
+                NoticeLevel::Info,
+                format!("The device request from \"{name}\" was denied in AMP."),
+            );
+        }
+        self.log_action("device_request", device.as_deref(), "rejected");
+    }
+
+    /// Approved (in AMP or at this keyboard), steps 1-7 passed: pin it (`via: amp`), report
+    /// `pinned`, `pair_result accepted`, and the `device_added` notice unless this keyboard
+    /// approved it (7.8.5).
+    fn amp_approved(&mut self, row: &DeviceRequestRow, req: &envelope::DeviceRequest) {
+        let now = now_ms();
+        let Some(device_pub) = crate::remote::crypto::b64u_decode(&req.device_pub) else {
+            // check_device_request decoded it already.
+            return self.amp_failed(row, Code::DeviceIdMismatch);
+        };
+        let name = sanitize_name(&req.device_name);
+        let by_keyboard = self.amp.keyboard_approved.remove(&row.request_id);
+        self.amp_handled(&row.request_id);
+        let until = self.pin_device(&req.device_id, &device_pub, &name, PairVia::Amp, now);
+        self.amp_report(
+            &row.request_id,
+            approval::DeviceResult::Pinned {
+                pinned_until_ms: until,
+            },
+        );
+        self.send_pair_result_via(
+            PairResult {
+                pairing_id: row.request_id.clone(),
+                device_id: Some(req.device_id.clone()),
+                result: "accepted",
+                code: None,
+                tries_left: None,
+                pinned_until_ms: Some(until),
+            },
+            PairVia::Amp,
+        );
+        // The keyboard's own `y` was said in the chat already; anything else is announced.
+        if !by_keyboard {
+            let body = envelope::device_added_notice(&req.device_name, &device_pub);
+            if let Some(text) = body.get("text").and_then(Value::as_str) {
+                self.local_copy(NoticeLevel::Warn, text);
+            }
+            self.send("chat_event", None, body);
+        }
+        self.log_action("device_request", Some(&req.device_id), "accepted");
+        self.last_activity_ms = now;
+        self.maybe_status(true);
+        self.publish_state();
+    }
+
+    /// The local transcript's copy of a notice this actor also sends to the viewers as a coded
+    /// `chat_event`. A daemon (`amp-harness serve`) has no transcript of its own: its shell puts
+    /// every link notice in the manager feed, which reaches the viewers a second time, without
+    /// the code (#6346). So a daemon's viewers get only the coded one, and an interactive chat
+    /// shows its copy without putting it in the feed (`local_only`, #6347).
+    fn local_copy(&self, level: NoticeLevel, text: &str) {
+        if self.link.mode() != HarnessMode::Daemon {
+            self.link.local_notice(level, text.to_owned());
+        }
+    }
+
+    /// A pending request that passed steps 1-7: in an interactive chat, ask at the keyboard once
+    /// (7.8.4). A daemon only waits for AMP.
+    fn amp_prompt(&mut self, row: &DeviceRequestRow, req: &envelope::DeviceRequest) {
+        if self.link.mode() != HarnessMode::Interactive
+            || self.amp.prompted.contains(&row.request_id)
+            || self.amp.deciding.contains_key(&row.request_id)
+        {
+            return;
+        }
+        let fp = crate::remote::crypto::b64u_decode(&req.device_pub)
+            .map(|raw| crate::remote::crypto::fingerprint_display(&raw))
+            .unwrap_or_default();
+        let (answer, rx) = oneshot::channel();
+        let prompt = PairingPrompt {
+            device_id: req.device_id.clone(),
+            device_name: sanitize_name(&req.device_name),
+            email: pairing::sanitize_for_terminal(&row.user_email, 254),
+            user_agent: pairing::sanitize_for_terminal(&row.user_agent, 200),
+            code: fp,
+            expires_at_ms: row.expires_at_ms,
+            answer,
+            via: PairVia::Amp,
+        };
+        if self
+            .link
+            .shared
+            .local_tx
+            .send(LocalEvent::Pairing(prompt))
+            .is_ok()
+        {
+            self.amp.prompted.insert(row.request_id.clone());
+            self.amp.prompts.insert(row.request_id.clone(), rx);
+        }
+    }
+
+    /// The keyboard's answers to AMP requests, and the slow timers (publish, 30 s read).
+    fn amp_tick(&mut self, now: i64) {
+        let mut answers = Vec::new();
+        self.amp.prompts.retain(|id, rx| match rx.try_recv() {
+            Ok(yes) => {
+                answers.push((id.clone(), yes));
+                false
+            }
+            Err(oneshot::error::TryRecvError::Empty) => true,
+            // The TUI closed it unanswered (replaced, expired, remote off): AMP still can.
+            Err(oneshot::error::TryRecvError::Closed) => false,
+        });
+        for (request_id, yes) in answers {
+            self.keyboard_decision(request_id, yes);
+        }
+        if !self.amp.publishing && self.amp.publish_at_ms > 0 && now >= self.amp.publish_at_ms {
+            self.spawn_publish();
+        }
+        if self.amp.poll_at_ms.is_some_and(|at| now >= at) {
+            self.amp.poll_at_ms = None;
+            self.want_device_requests();
+        }
+    }
+
+    /// Sends the decision typed at this keyboard, signed with the harness key (8.5.3). Never for
+    /// a daemon, and only for a request that passed steps 1-7 when it was asked.
+    fn keyboard_decision(&mut self, request_id: String, yes: bool) {
+        if self.link.mode() != HarnessMode::Interactive {
+            return;
+        }
+        let decision = if yes {
+            Decision::Approve
+        } else {
+            Decision::Deny
+        };
+        let proof = envelope::device_decision_body(&self.key, &request_id, decision, now_ms());
+        self.amp.deciding.insert(request_id.clone(), String::new());
+        let (client, tokens, tx) = (
+            self.client.clone(),
+            self.bearer_source(),
+            self.inbound_tx.clone(),
+        );
+        self.spawn_amp(async move {
+            let out = match tokens.oauth_token().await {
+                Ok(t) => approval::decide(&client, &t, &request_id, decision, proof).await,
+                Err(e) => Decided::Refused(no_login(e).message),
+            };
+            let _ = tx.send(Inbound::Decided(request_id, out));
+        });
+    }
+
+    fn on_decided(&mut self, request_id: String, out: Decided) {
+        self.amp.deciding.remove(&request_id);
+        match out {
+            Decided::Taken(Decision::Approve) => {
+                self.amp.keyboard_approved.insert(request_id.clone());
+            }
+            Decided::Taken(Decision::Deny) => {}
+            Decided::AlreadyDecided(state) => {
+                // First decision wins (7.8.3): AMP's answer stands.
+                self.link.notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "AMP had already answered that device request ({state}); its answer stands."
+                    ),
+                );
+            }
+            Decided::Refused(code) => {
+                self.link.notice(
+                    NoticeLevel::Warn,
+                    format!(
+                        "AMP didn't take the keyboard's answer to that device request ({code})."
+                    ),
+                );
+            }
+        }
+        // The pin (or the rejection) follows from amp-api's state.
+        self.want_device_requests();
+    }
+
     async fn new_window(&mut self) -> Result<(String, i64), String> {
+        if self.link.mode() == HarnessMode::Daemon {
+            // 7.6 step 13 (#6347): no pairing window without a keyboard to answer it.
+            return Err(DAEMON_PAIRING.to_owned());
+        }
         let now = now_ms();
         let window = PairingWindow::new(now);
         self.client
@@ -2174,7 +3769,49 @@ impl Actor {
         Ok((link, expires))
     }
 
+    /// Aborts the link's tasks and waits (bounded) until they have stopped. `abort()` only takes
+    /// effect at a task's next await, so a task in synchronous code (the poster writing the daemon
+    /// record in `reserve()`) runs on until it gets there; awaiting the handle waits for that.
+    async fn stop_tasks(&mut self) {
+        let tasks = std::mem::take(&mut self.tasks);
+        for t in &tasks {
+            t.abort();
+        }
+        let all = futures::future::join_all(tasks);
+        if tokio::time::timeout(TASK_STOP_WAIT, all).await.is_err() {
+            tracing::warn!("remote: the link's tasks did not stop in time");
+        }
+    }
+
     /// Ends the session: `bye` and `DELETE` when the relay should hear it, then everything stops.
+    /// A daemon stops for a restart (12.6): no `bye`, no `DELETE`. What the outbox holds goes
+    /// out (bounded by `bye_wait`), the record is written with the relay's `accepted_through`,
+    /// and the live record stays for the next process (its lock goes with this one).
+    async fn suspend(&mut self) {
+        self.flush_guard();
+        let (done, rx) = oneshot::channel();
+        if self.poster.send(PosterMsg::Flush(done)).is_ok() {
+            let _ = tokio::time::timeout(self.tuning().bye_wait, rx).await;
+        }
+        // The poster may be inside a reserve() (synchronous, so abort() alone doesn't stop it):
+        // the final save comes after it has stopped (#6335).
+        self.stop_tasks().await;
+        drop(self.live.take());
+        if let Some(d) = &self.daemon
+            && let Err(e) = d.save()
+        {
+            tracing::warn!(error = %e, "remote: the daemon session record was not written");
+        }
+        if let Some(u) = self.uploads.as_mut() {
+            u.end();
+        }
+        self.log_action("suspend", None, "restart");
+        *lock(&self.link.shared.control) = None;
+        self.link.shared.state.send_replace(RemoteState::Off {
+            reason: Some("suspended".to_owned()),
+        });
+    }
+
     async fn finish(&mut self, reason: &str, tell_relay: bool) {
         self.flush_guard();
         let mut late_end = false;
@@ -2224,16 +3861,24 @@ impl Actor {
                 }
             }
         }
-        for t in self.tasks.drain(..) {
-            t.abort();
-        }
+        // Stopped before the daemon record goes, so a reserve() still running in the poster
+        // can't write it back after drop_session (#6335).
+        self.stop_tasks().await;
         // Ended here (or its end is a pending end now): nothing is left behind (#2424).
         if let Some(record) = self.live.take() {
             record.release();
         }
+        // A daemon's session is over: the next start registers a new one (12.6).
+        if let Some(d) = &self.daemon {
+            d.store().drop_session();
+        }
         if !self.queue.is_empty() {
-            self.queue.clear();
+            self.clear_queue();
             self.push_queue_event();
+        }
+        // Uploads in progress or ready and unsent go with the remote session (5.9.5).
+        if let Some(u) = self.uploads.as_mut() {
+            u.end();
         }
         if let Ok(mut pins) = self.link.pins()
             && let Some(p) = pins.as_mut()
@@ -2265,6 +3910,58 @@ impl Actor {
     }
 }
 
+/// The remote session's uploads (5.9.5) under `<state>/uploads`, `<state>` being the pin
+/// file's directory (`<state>/remote-devices.json`); `None` without a pin file (nothing is kept
+/// on disk, so `attach` isn't advertised). The chat session's directory is [`uploads_chat_id`]'s,
+/// followed again before each upload and prompt ([`Actor::follow_chat_uploads`]).
+fn uploads_for(deps: &RemoteDeps, remote_session_id: &str) -> Option<Uploads> {
+    let state = deps.pins.as_ref()?.parent()?;
+    if state.as_os_str().is_empty() {
+        return None;
+    }
+    Some(Uploads::new(
+        &state.join(uploads::UPLOADS_DIR),
+        &uploads_chat_id(deps, remote_session_id),
+    ))
+}
+
+/// The chat's uploads directory name: the stem of the session file the chat writes now (its id;
+/// the policy's own directory is built from the same file, [`uploads::session_uploads_dir`]),
+/// else the remote session's id (`--no-session`: the link tells the host to fence that one).
+fn uploads_chat_id(deps: &RemoteDeps, remote_session_id: &str) -> String {
+    deps.host
+        .session_file()
+        .and_then(|f| f.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| remote_session_id.to_owned())
+}
+
+/// `p` made absolute against the working directory (the pin file's directory normally is).
+fn absolute_path(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_owned()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(p))
+            .unwrap_or_else(|_| p.to_owned())
+    }
+}
+
+/// A device's name for the terminal and the pin (7.5 step 13's sanitising), as link pairing
+/// keeps it.
+fn sanitize_name(name: &str) -> String {
+    pairing::sanitize_for_terminal(name, 64)
+}
+
+/// An error for a `/harness/v1/` call made without a login.
+fn no_login(e: String) -> RelayError {
+    RelayError {
+        status: 0,
+        code: None,
+        message: e,
+        body: Box::new(Value::Null),
+    }
+}
+
 /// How long a missed end is retried when the session has no limit (#2424): the relay never ends
 /// such a session by itself, so the end is worth sending for as long as a device stays trusted.
 pub const NO_LIMIT_PENDING_MS: i64 = 30 * 24 * 3600 * 1000;
@@ -2280,6 +3977,11 @@ fn session_gone(e: &RelayError) -> bool {
 /// `idle_timeout_ms` and `lifetime_ms` are the org's limits, when it set them (#2424). Each reason
 /// has its own words (#2455): losing access to the project is not a Revoke all. A reason this
 /// harness doesn't know yet (a newer AMP) is named as it is.
+/// The notice for the end reason `token_revoked` (12.2): the agent token the session used was
+/// revoked. A daemon (`serve`) retries slowly after it, as for a refused token (13.1).
+pub const TOKEN_REVOKED_NOTICE: &str = "Remote control turned off: the agent token it used was revoked in AMP. Set a new \
+     AMP_AGENT_TOKEN.";
+
 fn end_notice(reason: &str, idle_timeout_ms: Option<i64>, lifetime_ms: Option<i64>) -> String {
     match reason {
         "idle" => format!(
@@ -2303,6 +4005,14 @@ fn end_notice(reason: &str, idle_timeout_ms: Option<i64>, lifetime_ms: Option<i6
         "deactivated" => "Remote control ended: your AMP account was deactivated.".to_owned(),
         "policy_off" => "Remote control turned off by the organization's setting.".to_owned(),
         "killed" => "Remote control ended: an AMP admin ended this session.".to_owned(),
+        // 12.2 (#6251, #6305).
+        "token_revoked" => TOKEN_REVOKED_NOTICE.to_owned(),
+        "superseded" => "Remote control ended: this harness started a newer remote session, \
+                         which replaced this one."
+            .to_owned(),
+        "unproven" => "Remote control turned off: AMP never got a signed message from this \
+                       harness within 2 minutes of turning it on. Turn it on again with /remote."
+            .to_owned(),
         other => format!("Remote control turned off ({other})."),
     }
 }
@@ -2318,6 +4028,21 @@ fn human_duration(ms: i64) -> String {
         (s, "second")
     };
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The session file's history entries (6.6.1). No file (`--no-session`) or none yet (the chat has
+/// had no turn) is an empty history, not an error.
+fn read_history(
+    file: Option<&std::path::Path>,
+) -> Result<Vec<crate::chat_event::HistoryEntry>, String> {
+    let Some(path) = file else {
+        return Ok(Vec::new());
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(crate::chat_event::session_history_entries(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn cap(s: &str, n: usize) -> String {
@@ -2354,8 +4079,13 @@ struct Poster {
     inbound: mpsc::UnboundedSender<Inbound>,
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<tokio::sync::Notify>,
+    /// A daemon's record: `accepted_through` follows the relay's answers (12.6).
+    daemon: Option<Arc<DaemonSession>>,
 }
 
+/// How long ending or suspending a session waits for its aborted tasks to stop. They stop at
+/// their next await; only a write in progress (milliseconds) can hold one up.
+const TASK_STOP_WAIT: Duration = Duration::from_secs(1);
 const BATCH_EVENTS: usize = 64;
 const BATCH_BYTES: usize = 2 * 1024 * 1024 - 64;
 
@@ -2401,6 +4131,9 @@ impl Poster {
                     Ok(a) => {
                         if lock(&self.outbox).accepted(a.accepted_through) {
                             let _ = self.inbound.send(Inbound::Resync);
+                        }
+                        if let Some(d) = &self.daemon {
+                            d.accepted(a.accepted_through);
                         }
                         retry = Duration::from_millis(250);
                     }
@@ -2504,6 +4237,18 @@ mod tests {
     }
 
     /// #2455: every end reason has its own words; losing project access isn't a Revoke all.
+    /// 5.9.4: the chosen option as `Chose: <label>`, the text, or both with the label first.
+    #[test]
+    fn answer_text_puts_the_label_first() {
+        assert_eq!(answer_text(Some("Stripe"), None).unwrap(), "Chose: Stripe");
+        assert_eq!(answer_text(None, Some("use B")).unwrap(), "use B");
+        assert_eq!(
+            answer_text(Some("Stripe"), Some("cheaper")).unwrap(),
+            "Chose: Stripe\n\ncheaper"
+        );
+        assert_eq!(answer_text(None, None), None);
+    }
+
     #[test]
     fn end_notice_per_reason() {
         assert_eq!(
@@ -2517,6 +4262,11 @@ mod tests {
         assert_eq!(
             end_notice("revoked", None, None),
             "Remote control turned off: all remote sessions were revoked in AMP."
+        );
+        let revoked = end_notice("token_revoked", None, None);
+        assert!(
+            revoked.contains("agent token") && revoked.contains("AMP_AGENT_TOKEN"),
+            "{revoked}"
         );
         assert_eq!(
             end_notice("idle", Some(30 * 60_000), None),
@@ -2538,6 +4288,9 @@ mod tests {
             "deactivated",
             "policy_off",
             "killed",
+            "token_revoked",
+            "superseded",
+            "unproven",
         ];
         let texts: std::collections::HashSet<String> =
             reasons.iter().map(|r| end_notice(r, None, None)).collect();

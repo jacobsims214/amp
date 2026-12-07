@@ -322,7 +322,7 @@ func relayAuditContext(e domain.AuditEntry) *repository.RelayAuditContext {
 	}
 	if e.ActorUserID != nil {
 		switch e.AuthMethod {
-		case auth.AuthDexSession, auth.AuthOAuthMCP:
+		case auth.AuthDexSession, auth.AuthOAuthMCP, auth.AuthAgentToken:
 			rc.AuthMethod = e.AuthMethod
 		}
 		if hexSessionID.MatchString(e.SessionID) {

@@ -9,13 +9,20 @@ stays behind oauth2-proxy. With it off, /api/hooks/ falls to the /api route
 like any other API path. Nothing outside Envoy is rendered for it: AMP's
 boundary is its Envoy.
 
+The remote control harness API (/harness/, AMP #6251, #6313) is the same
+kind of route: bearer tokens checked by amp-api, so ext_authz is off. It goes
+to amp-api's MCP listener and only renders with
+remoteControl.harnessRoutes.enabled, which values-production.yaml keeps off
+until the images that serve it are live (protocol.md 13.1 step 4).
+
 Usage (needs helm, PyYAML, and the valkey subchart in deploy/helm/amp/charts):
 
     python3 v2/deploy/helm/test_inbound_hooks_chart.py [--envoy-validate]
 """
+import os
 import sys
 
-from test_relay_chart import (amp_routes, check, envoy_config, envoy_validate, failures, first_match, render)
+from test_relay_chart import (CHART, amp_routes, check, envoy_config, envoy_validate, failures, first_match, render)
 
 
 def authz_disabled(route):
@@ -23,12 +30,58 @@ def authz_disabled(route):
     return cfg.get("disabled") is True
 
 
-def test(args, label, enabled=True):
+def check_harness(routes, label, enabled):
+    """/harness/v1/... reaches amp-api's MCP listener without ext_authz only
+    when the switch is on; off, it falls through to the web app's catch-all
+    (never to amp-api, never without ext_authz)."""
+    h = first_match(routes, "/harness/v1/harnesses/abc/device-requests")
+    if enabled:
+        check(h is not None and h.get("match") == {"prefix": "/harness/"},
+              f"{label}: /harness/ route is {h}")
+        check(h and h.get("route", {}).get("cluster") == "amp_api_mcp", f"{label}: /harness/ goes to {h}")
+        check(h and "prefix_rewrite" not in h.get("route", {}), f"{label}: /harness/ path is rewritten: {h}")
+        check(h and h.get("route", {}).get("timeout") == "30s", f"{label}: /harness/ timeout {h}")
+        check(h and authz_disabled(h), f"{label}: /harness/ still goes through ext_authz")
+    else:
+        check(not any(r.get("match", {}).get("prefix") == "/harness/" for r in routes),
+              f"{label}: /harness/ route rendered with harnessRoutes off")
+        check(h is None or (h.get("route", {}).get("cluster") not in ("amp_api_mcp", "amp_api_rest")
+                            and not authz_disabled(h)),
+              f"{label}: /harness/ with the switch off reaches {h}")
+
+
+# Web-app paths that load signed out (ext_authz off). The PWA manifest and
+# its icons (#6250, #6370) are here because browsers fetch
+# <link rel="manifest"> without cookies; the service worker's own files are
+# fetched with cookies and stay behind the session.
+PUBLIC_UI = {"/home", "/home/", "/", "/assets/", "/favicon.svg", "/manifest.webmanifest", "/icons/"}
+
+
+def check_public_ui(routes, label):
+    for path, match in (("/manifest.webmanifest", {"path": "/manifest.webmanifest"}),
+                        ("/icons/icon-192.png", {"prefix": "/icons/"}),
+                        ("/icons/apple-touch-icon.png", {"prefix": "/icons/"})):
+        r = first_match(routes, path)
+        check(r is not None and r.get("match") == match and r.get("route", {}).get("cluster") == "ui"
+              and authz_disabled(r), f"{label}: {path} isn't public to the web app: {r}")
+    for path in ("/sw.js", "/offline-shell.html", "/workbox-abc123.js", "/board", "/iconsx"):
+        r = first_match(routes, path)
+        check(r is not None and not authz_disabled(r), f"{label}: {path} skips the session: {r}")
+    for r in routes:
+        m = r.get("match", {})
+        p = m.get("prefix", m.get("path", ""))
+        to_ui = r.get("route", {}).get("cluster") == "ui" or "redirect" in r
+        if to_ui and authz_disabled(r):
+            check(p in PUBLIC_UI, f"{label}: web-app path {p} skips ext_authz")
+
+
+def test(args, label, enabled=True, harness=True):
     _, docs = render(*args)
     ev = envoy_config(docs)
     _, listeners = amp_routes(ev)
     check(listeners, f"{label}: no amp virtual host")
     for listener, routes in listeners:
+        check_harness(routes, f"{label}/{listener}", harness)
         hook = first_match(routes, "/api/hooks/github/12")
         api = first_match(routes, "/api/projects/12/github-hook/secret")
         check(hook is not None and hook.get("route", {}).get("cluster") == "amp_api_rest",
@@ -48,16 +101,26 @@ def test(args, label, enabled=True):
         check(upload is not None and upload.get("match") == {"prefix": "/api/receipt-uploads/"}
               and upload.get("route", {}).get("cluster") == "amp_api_rest" and authz_disabled(upload),
               f"{label}/{listener}: receipt upload route is {upload}")
+        # Artifact file uploads (#4937, #6301) also carry a one-time token in
+        # the path, so they skip ext_authz the same way and reach amp-api.
+        art = first_match(routes, "/api/artifact-uploads/abc")
+        check(art is not None and art.get("match") == {"prefix": "/api/artifact-uploads/"}
+              and art.get("route", {}).get("cluster") == "amp_api_rest" and authz_disabled(art),
+              f"{label}/{listener}: artifact upload route is {art}")
+        artifact_read = first_match(routes, "/api/artifacts/12")
+        check(artifact_read is not None and not authz_disabled(artifact_read),
+              f"{label}/{listener}: artifact reads lost their session check: {artifact_read}")
         evidence = first_match(routes, "/api/receipts/3/5/attempts/1/abc/video.mp4")
         check(evidence is not None and not authz_disabled(evidence),
               f"{label}/{listener}: evidence reads lost their session check: {evidence}")
-        # Only the hook and receipt-upload prefixes are opened: nothing else
-        # under /api skips ext_authz.
+        # Only the hook, receipt-upload and artifact-upload prefixes are
+        # opened: nothing else under /api skips ext_authz.
         for r in routes:
             m = r.get("match", {})
             p = m.get("prefix", m.get("path", ""))
             if p.startswith("/api") and authz_disabled(r):
-                check(p in ("/api/hooks/", "/api/receipt-uploads/"), f"{label}/{listener}: {p} skips ext_authz")
+                check(p in ("/api/hooks/", "/api/receipt-uploads/", "/api/artifact-uploads/"), f"{label}/{listener}: {p} skips ext_authz")
+        check_public_ui(routes, f"{label}/{listener}")
     # Nothing in front of Envoy: no Ingress or Gateway objects for it.
     kinds = {d.get("kind") for d in docs}
     check(not kinds & {"Ingress", "HTTPRoute", "Gateway", "IngressRoute", "VirtualService"},
@@ -72,6 +135,12 @@ def main():
         "relay-on": test(["--set", "relay.enabled=true"], "relay-on"),
         "timeout": None,
         "off": test(["--set", "envoy.inboundHooks.enabled=false"], "off", enabled=False),
+        # #6313: the /harness/ route is off in production until the images
+        # are live, and off whenever the switch is.
+        "harness-off": test(["--set", "remoteControl.harnessRoutes.enabled=false"], "harness-off", harness=False),
+        "production": test(["-f", os.path.join(CHART, "values-production.yaml")], "production", harness=False),
+        "production-harness-on": test(["-f", os.path.join(CHART, "values-production.yaml"),
+                                       "--set", "remoteControl.harnessRoutes.enabled=true"], "production-harness-on"),
     }
     _, docs = render("--set", "envoy.inboundHooks.timeout=30s")
     _, listeners = amp_routes(envoy_config(docs))

@@ -1347,11 +1347,15 @@ pub mod sample {
                         id: 2107,
                         name: "M3-4 Slash commands".to_owned(),
                         question: "Overlay or inline?".to_owned(),
+                        options: Vec::new(),
+                        recommended: None,
                     },
                     Question {
                         id: 2110,
                         name: "M3-6 Docs".to_owned(),
                         question: "README or KB?".to_owned(),
+                        options: Vec::new(),
+                        recommended: None,
                     },
                 ],
                 in_progress_tickets: vec![

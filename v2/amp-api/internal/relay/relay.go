@@ -137,8 +137,9 @@ type Relay struct {
 	oauth  func(http.Handler) http.Handler
 	client *http.Client // calls to other replicas
 
-	mu          sync.Mutex
-	registers   map[int]*bucket // per user: 10 registration attempts a minute here
+	mu        sync.Mutex
+	registers map[int]*bucket      // per user: 10 registration attempts a minute here
+	takenOver map[string]time.Time // session id -> when this replica took it from another (#6321)
 
 	viewerBytes *byteBudget  // bytes queued for all viewers here
 	userBytes   *userBudgets // bytes queued for each owner's viewers here
@@ -153,7 +154,7 @@ func New(svc *service.Service, oauth func(http.Handler) http.Handler, cfg Config
 	cfg.defaults()
 	rl := &Relay{
 		svc: svc, repo: svc.Repo, cfg: cfg, reg: cfg.Registry, oauth: oauth,
-		client: newInternalClient(), registers: map[int]*bucket{},
+		client: newInternalClient(), registers: map[int]*bucket{}, takenOver: map[string]time.Time{},
 		viewerBytes: newByteBudget(cfg.MaxQueuedBytes),
 		userBytes:   newUserBudgets(cfg.MaxUserQueuedBytes),
 	}
@@ -228,11 +229,40 @@ func (rl *Relay) Run(ctx context.Context) {
 	}
 }
 
-// ExpireNow runs the idle/lifetime sweep once.
+// ExpireNow runs the idle/lifetime sweep once. Its unproven part covers only
+// the sessions this replica could have proven (#6321).
 func (rl *Relay) ExpireNow(ctx context.Context) {
-	if _, err := rl.svc.ExpireRemoteSessions(ctx, rl.cfg.Now()); err != nil && ctx.Err() == nil {
+	now := rl.cfg.Now()
+	scope := service.UnprovenScope{Node: rl.cfg.Node, Skip: rl.recentTakeovers(now)}
+	if _, err := rl.svc.ExpireRemoteSessions(ctx, now, scope); err != nil && ctx.Err() == nil {
 		slog.Warn("remote session expiry sweep failed", "err", err)
 	}
+}
+
+// tookOver records that this replica just took session id over from another
+// replica (#6321). The unproven sweep then gives it domain.RemoteUnprovenAfter
+// from now to prove itself here: the replica it came from may be one from
+// before #6251, which never proves sessions.
+func (rl *Relay) tookOver(id string) {
+	rl.mu.Lock()
+	rl.takenOver[id] = rl.cfg.Now()
+	rl.mu.Unlock()
+}
+
+// recentTakeovers lists the sessions taken over within the last
+// domain.RemoteUnprovenAfter and forgets the older ones.
+func (rl *Relay) recentTakeovers(now time.Time) []string {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	ids := make([]string, 0, len(rl.takenOver))
+	for id, at := range rl.takenOver {
+		if now.Sub(at) >= domain.RemoteUnprovenAfter {
+			delete(rl.takenOver, id)
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func (rl *Relay) sweep() {

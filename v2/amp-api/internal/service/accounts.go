@@ -284,6 +284,12 @@ func (s *Service) CreateScopedToken(ctx context.Context, p authz.Principal, user
 	if err := p.RequireUnscoped("mint API tokens"); err != nil {
 		return nil, err
 	}
+	// An agent token (remote-control protocol 8.4.1) can't mint credentials
+	// either: a leaked harness token must not turn into a longer-lived one
+	// that revoking it wouldn't stop.
+	if p.AgentToken() {
+		return nil, authz.Coded(403, authz.CodeTokenScopeDenied, "an agent token can't mint API tokens")
+	}
 	scope, err := domain.NormalizeTokenScope(req.Scope)
 	if err != nil {
 		return nil, authz.BadRequest("%s", err.Error())
@@ -368,8 +374,18 @@ func (s *Service) RevokeToken(ctx context.Context, p authz.Principal, tokenID in
 	if err := s.Repo.RevokeAPIToken(ctx, tokenID); err != nil {
 		return err
 	}
+	details := map[string]any{"token_id": tokenID}
+	if tok.Scope == domain.TokenScopeAgent {
+		// An agent token revoked here ends its live remote sessions exactly
+		// as DELETE /api/agent-tokens/:id does (protocol 8.4.4, #6261).
+		ended, err := s.endAgentTokenSessions(ctx, p, tokenID)
+		if err != nil {
+			return err
+		}
+		details["sessions_ended"] = len(ended)
+	}
 	s.audit(ctx, p, domain.AuditEntry{Action: "token.revoke", TargetType: "user", TargetID: idStr(tok.UserID),
-		Summary: "revoked API token " + tok.Prefix + "… (" + tok.Name + ") of " + u.Email, Details: map[string]any{"token_id": tokenID}})
+		Summary: "revoked API token " + tok.Prefix + "… (" + tok.Name + ") of " + u.Email, Details: details})
 	return nil
 }
 

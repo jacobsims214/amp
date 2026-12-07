@@ -14,7 +14,7 @@ import { MOCK_SESSION_ID, MockRelay, mockCrypto, mockTransport, workerScene } fr
 import parityStream from '../remote/mock/parityStream.json'
 import { loadVectors } from '../test/vectors'
 import type { Me } from '../types'
-import type { ChatEvent, SessionDetail, SessionStatus } from '../remote/types'
+import type { ChatEvent, CommandEnvelope, SessionDetail, SessionStatus } from '../remote/types'
 
 // The fake harness streams on real timers. 20s, above the suite's 15s: one test
 // here chains several 5s async-util waits and overran 10s on a loaded machine (AMP #6210).
@@ -49,10 +49,10 @@ const TICKET_STATUS: Partial<SessionStatus> = {
   epic: 'Remote control', story: 'M1',
 }
 
-function mockSession(opts: { seed?: boolean; online?: boolean; paired?: boolean; status?: Partial<SessionStatus>; stepMs?: number } = {}) {
+function mockSession(opts: { seed?: boolean; online?: boolean; paired?: boolean; status?: Partial<SessionStatus>; stepMs?: number; label?: string } = {}) {
   // Each fake run takes 8 steps: ~1.2 s by default. The tests that queue a prompt behind
   // a run pass a slower step (QUEUE_STEP_MS), since typing that prompt can take longer than 1.2 s.
-  const relay = new MockRelay({ stepMs: opts.stepMs ?? 150, seed: opts.seed ?? true, online: opts.online, status: opts.status })
+  const relay = new MockRelay({ stepMs: opts.stepMs ?? 150, seed: opts.seed ?? true, online: opts.online, status: opts.status, label: opts.label })
   const deps: RemoteDeps = { transport: mockTransport(relay), crypto: mockCrypto({ paired: opts.paired }), mock: false }
   return { relay, deps }
 }
@@ -108,6 +108,45 @@ describe('Session page', () => {
     expect(screen.getByTestId('header-facts')).toHaveTextContent('AMP #2 · ticket #2372 · remote-m1-2372 · macos')
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('jacobs-mbp')
     expect(screen.getByText('Laptop online')).toBeInTheDocument()
+  })
+
+  it('names the session by its label (AMP_HARNESS_LABEL), with the host beside it (#6354)', async () => {
+    const { deps } = mockSession({ label: 't6294-agent-container' })
+    renderSession(deps)
+    expect(await screen.findByRole('heading', { level: 1 }, { timeout: 4000 })).toHaveTextContent('t6294-agent-container')
+    await waitFor(() => expect(screen.getByTestId('header-facts')).toHaveTextContent('jacobs-mbp'))
+  })
+
+  it('puts the transcript and the composer in the one <main>, under the h1 header (#6368)', async () => {
+    const { relay, deps } = mockSession({ label: 't6294-agent-container' })
+    renderSession(deps)
+    await screen.findByRole('heading', { level: 1 }, { timeout: 4000 })
+    // An agent's "##"/"###" answer lands under the page h1 as h2/h3: no skipped level anywhere on
+    // the page (Lighthouse heading-order: each heading at most one level deeper than the last).
+    act(() => {
+      relay.chat({ type: 'message_start', message_id: 'msg_h', model: 'claude-opus-5-5', provider: 'anthropic' })
+      relay.chat({ type: 'text_delta', message_id: 'msg_h', delta: '## Summary\n\nDone.\n\n### Next\n\nShip it.' })
+    })
+    await screen.findByRole('heading', { name: 'Summary' })
+    const order = screen.getAllByRole('heading').map(h => Number(h.tagName.slice(1)))
+    expect(order[0]).toBe(1)
+    order.forEach((level, i) => { if (i > 0) expect(level - order[i - 1]).toBeLessThanOrEqual(1) })
+    expect(screen.getByRole('heading', { name: 'Summary' }).tagName).toBe('H2')
+    expect(screen.getByRole('heading', { name: 'Next' }).tagName).toBe('H3')
+    const main = screen.getByRole('main')
+    expect(screen.getAllByRole('main')).toHaveLength(1)
+    expect(within(main).getByTestId('transcript')).toBeInTheDocument()
+    expect(within(main).getByRole('textbox')).toBeInTheDocument()
+    // The header (banner) stays outside it, with the page's only h1.
+    expect(within(main).queryByRole('heading', { level: 1 })).toBeNull()
+    expect(within(screen.getByRole('banner')).getByRole('heading', { level: 1 })).toBeInTheDocument()
+  })
+
+  it('falls back to the host when the label is empty (#6354)', async () => {
+    const { deps } = mockSession({ label: '' })
+    renderSession(deps)
+    expect(await screen.findByRole('heading', { level: 1 }, { timeout: 4000 })).toHaveTextContent('jacobs-mbp')
+    await waitFor(() => expect(screen.getByTestId('header-facts')).not.toHaveTextContent('jacobs-mbp'))
   })
 
   it('sends a prompt, shows the reply, and queues a second one while the agent is busy', async () => {
@@ -247,6 +286,25 @@ describe('Session page', () => {
     expect(screen.getByRole('button', { name: 'Stop the agent' })).toBeEnabled()
   })
 
+  it('the AMP tools badge goes unknown while the laptop is offline and comes back live (#6361)', async () => {
+    const { relay, deps } = mockSession({ status: { amp_connection: { state: 'connected', latency_ms: 40 } } })
+    renderSession(deps)
+    await screen.findByText('Laptop online')
+    expect(await screen.findByRole('img', { name: 'AMP tools connected' })).not.toHaveAttribute('data-stale')
+    act(() => relay.setOnline(false))
+    await screen.findByText('Laptop offline')
+    const stale = screen.getByTestId('amp-connection')
+    expect(stale).toHaveAccessibleName('AMP tools: unknown while the laptop is offline')
+    expect(stale).toHaveAttribute('data-stale', 'true')
+    expect(stale.querySelector('.text-success-ink, .bg-current')).toBeNull()
+    expect(screen.queryByRole('img', { name: /connected/ })).not.toBeInTheDocument()
+    act(() => relay.setOnline(true))
+    await screen.findByText('Laptop online')
+    const live = screen.getByRole('img', { name: 'AMP tools connected' })
+    expect(live).not.toHaveAttribute('data-stale')
+    expect(live.querySelector('.text-success-ink')).not.toBeNull()
+  })
+
   it('a relay refusal (409 harness_offline) shows on the message, never queued', async () => {
     const user = userEvent.setup()
     const { relay, deps } = mockSession()
@@ -300,6 +358,82 @@ describe('Session page', () => {
     expect(calls).toEqual([null, 3]) // hello was 1, the notice 2
     await screen.findByText('Laptop online')
     expect(screen.getAllByText('before the drop')).toHaveLength(1) // replayed events aren't drawn twice
+  })
+
+  it('while reconnecting the box is held with the draft kept, and sends once the link is back (#6366)', async () => {
+    const user = userEvent.setup()
+    const { relay, deps } = mockSession({ seed: false })
+    let drop: EventStreamHandlers | null = null
+    let holding = false
+    let release: (() => void) | null = null
+    const inner = deps.transport
+    const transport: RelayTransport = { ...inner, openEvents: (id, from, h) => {
+      drop = h
+      if (holding) { release = () => { inner.openEvents(id, from, h) }; return () => {} }
+      return inner.openEvents(id, from, h)
+    } }
+    renderSession({ ...deps, transport })
+    await screen.findByText('Laptop online')
+    const box = screen.getByLabelText('Message')
+    await user.type(box, 'Also add a test for the ring expiry')
+    holding = true
+    act(() => drop!.onClose())
+    await screen.findByText('Reconnecting…')
+    expect(box).toBeDisabled()
+    expect(box).toHaveValue('Also add a test for the ring expiry')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    expect(screen.getByTestId('composer-reason')).toHaveTextContent('your draft is kept')
+    await waitFor(() => expect(release).not.toBeNull(), { timeout: 3000 })
+    expect(relay.received).toHaveLength(0)
+    act(() => release!())
+    await screen.findByText('Laptop online')
+    await waitFor(() => expect(box).toBeEnabled())
+    expect(box).toHaveValue('Also add a test for the ring expiry')
+    await user.type(box, '{Enter}')
+    await waitFor(() => expect(relay.received.map(c => c.op)).toEqual(['prompt']))
+    expect(relay.received[0].body).toMatchObject({ text: 'Also add a test for the ring expiry' })
+  })
+
+  it('a send that never reached the relay offers Send again: the same text, once, as a fresh signed command (#6366)', async () => {
+    const user = userEvent.setup()
+    const { relay, deps } = mockSession({ seed: false })
+    const posted: CommandEnvelope[] = []
+    const inner = deps.transport
+    renderSession({ ...deps, transport: { ...inner, postCommand: async (id, env) => { posted.push(env); return inner.postCommand(id, env) } } })
+    await screen.findByText('Laptop online')
+    relay.online = false // the relay refuses it (409 harness_offline): it never ran
+    await user.type(screen.getByLabelText('Message'), 'push it and open the PR{Enter}')
+    const again = await screen.findByRole('button', { name: 'Send again' })
+    expect(screen.getByText(/Nothing ran\./)).toBeInTheDocument()
+    expect(screen.getByLabelText('Message')).toHaveValue('')
+    relay.online = true
+    await user.click(again)
+    await waitFor(() => expect(relay.received.map(c => c.op)).toEqual(['prompt']))
+    expect(screen.queryByRole('button', { name: 'Send again' })).toBeNull()
+    expect(posted).toHaveLength(2)
+    const [first, second] = posted
+    expect(second.body).toMatchObject({ text: 'push it and open the PR' })
+    expect(second.seq).toBeGreaterThan(first.seq)
+    expect(second.nonce).not.toEqual(first.nonce)
+    expect((second.body as { client_msg_id: string }).client_msg_id).not.toEqual((first.body as { client_msg_id: string }).client_msg_id)
+    await screen.findByText(/You said: "push it and open the PR"/, undefined, { timeout: 5000 })
+    expect(relay.received).toHaveLength(1)
+  })
+
+  it('a send whose answer was lost on the network never offers Send again once the laptop took it (#6366)', async () => {
+    const user = userEvent.setup()
+    const { relay, deps } = mockSession({ seed: false })
+    const inner = deps.transport
+    let lose = true
+    renderSession({ ...deps, transport: { ...inner, postCommand: async (id, env) => {
+      await inner.postCommand(id, env) // the relay took it…
+      if (lose) { lose = false; throw new TypeError('Failed to fetch') } // …but the reply never came back
+    } } })
+    await screen.findByText('Laptop online')
+    await user.type(screen.getByLabelText('Message'), 'run the tests{Enter}')
+    await screen.findByText(/You said: "run the tests"/, undefined, { timeout: 5000 })
+    expect(screen.queryByRole('button', { name: 'Send again' })).toBeNull()
+    expect(relay.received).toHaveLength(1)
   })
 
   it('Disconnect sends a signed detach, then ends the session', async () => {
@@ -364,6 +498,26 @@ describe('Session page', () => {
     expect(within(row1).getByRole('link', { name: 'All sessions' })).toBeInTheDocument()
     expect(within(row1).getByRole('heading', { level: 1 })).toHaveTextContent('jacobs-mbp')
     expect(within(row1).getByText('Laptop online')).toBeInTheDocument()
+    // A long laptop name ellipsizes on a phone instead of running under the status pill (#6336):
+    // the host can shrink (last, after the facts) and its name truncates; from `sm` up it keeps
+    // the desktop header's no-shrink, and the right cluster never shrinks on a phone.
+    const h1 = within(row1).getByRole('heading', { level: 1 })
+    expect(h1).toHaveClass('min-w-0', 'overflow-hidden', 'sm:shrink-0')
+    expect(h1).not.toHaveClass('shrink-0')
+    expect(within(h1).getByText('jacobs-mbp')).toHaveClass('truncate', 'min-w-0')
+    // ...and the project sits on its own line under the label on a phone (#6360: side by side, a
+    // long label squeezed it to a stray "R"), so it ellipsizes against the block's full width. From
+    // `sm` up the block is the desktop row again and the facts box is `contents`.
+    const title = within(row1).getByTestId('header-title')
+    expect(title).toHaveClass('flex-col', 'min-w-0', 'sm:flex-row', 'sm:items-baseline', 'sm:flex-wrap')
+    expect(title).not.toHaveClass('flex-nowrap')
+    expect(title.firstElementChild).toBe(h1)
+    const facts = within(row1).getByTestId('header-facts-short')
+    expect(facts).toHaveClass('truncate', 'min-w-0', 'sm:hidden')
+    expect(facts.parentElement).toHaveClass('min-w-0', 'sm:contents')
+    expect(facts.parentElement).not.toHaveClass('shrink-[100]')
+    expect(facts.parentElement!.parentElement).toBe(title)
+    expect(within(row1).getByText('Laptop online').closest('.ml-auto')).toHaveClass('shrink-0')
 
     // Disconnect is reachable from the overflow menu (the phone's only way to it: the desktop
     // button is `hidden sm:block`, so it is not on a phone's header), and it still takes two steps:
@@ -430,12 +584,22 @@ describe('Session page', () => {
       // F6: the safe-area inset moves from the (now hidden) status line onto the composer dock, or
       // it slides under the home indicator.
       expect(screen.getByTestId('composer')).toHaveClass('pb-[calc(0.625rem+env(safe-area-inset-bottom))]')
+      // #6263: the frame takes the visible box, so the composer rides on the keyboard rather than
+      // sitting behind it (100dvh doesn't shrink for a keyboard on iOS or in Chrome's default mode).
+      const frame = document.querySelector<HTMLElement>('[data-remote-session]')!
+      expect(frame.style.height).toBe('464px')
+      expect(frame.style.transform).toBe('')
+      // The browser pans the visual viewport to keep the caret in view: the frame follows it.
+      act(() => { viewport.offsetTop = 120; viewport.resize(464) })
+      await waitFor(() => expect(frame.style.transform).toBe('translateY(120px)'))
+      act(() => { viewport.offsetTop = 0 })
 
       // The keyboard goes away and everything comes back.
       act(() => viewport.resize(844))
       await waitFor(() => expect(screen.getByTestId('status-line')).toBeInTheDocument())
       expect(screen.getByTestId('ticket-chip')).toBeInTheDocument()
       expect(screen.getByTestId('composer')).not.toHaveClass('pb-[calc(0.625rem+env(safe-area-inset-bottom))]')
+      expect(frame.style.height).toBe('')
     } finally {
       delete (window as { visualViewport?: unknown }).visualViewport
     }

@@ -68,6 +68,10 @@ pub struct SessionRequest<'a> {
     /// prompt. `None` (headless `run -p`) denies every such write ("no person can confirm it
     /// here").
     pub confirmer: Option<Arc<dyn amp_core::approval::Confirmer>>,
+    /// Continue this saved JSONL session instead of starting a new file (a daemon reopening its
+    /// chat after a restart, protocol 12.6): refused like any resume (another cwd, a live writer,
+    /// a damaged file). Ignored with `memory`.
+    pub resume: Option<PathBuf>,
 }
 
 /// How a front end chooses the manager's [`DispatchMode`] against `[workers] dispatch` and
@@ -306,6 +310,11 @@ pub async fn build(req: SessionRequest<'_>) -> Result<Session, CliError> {
     );
     spec.session = if req.memory {
         SessionKind::Memory
+    } else if let Some(path) = req.resume.clone() {
+        SessionKind::Existing {
+            path,
+            replay: false,
+        }
     } else {
         SessionKind::Jsonl {
             dir: rt.state_dir.join("sessions").join(&role_id),

@@ -219,7 +219,7 @@ export function Orgs() {
         meta="Orgs own projects; teams are how people and agents get access to them."
         actions={isAdmin ? <button type="button" className="amp-btn amp-btn-primary" onClick={() => setShowNew(v => !v)} aria-expanded={showNew}><Plus size={12} />New org</button> : undefined} />
 
-      <main className="px-7 py-5 grid gap-4">
+      <main className="px-3 sm:px-7 py-4 sm:py-5 grid grid-cols-[minmax(0,1fr)] gap-4" data-testid="orgs-body">
         {error && (
           <div className="amp-panel px-4 py-3 text-[13px] text-danger-ink">
             {error}
@@ -381,12 +381,14 @@ function OrgDetail({ org, isGlobalAdmin, meId, onChanged, openTeamId }: {
       </div>
       {error && !confirmDelete && <p className="m-0 px-5 pb-3 text-[12.5px] text-danger-ink">{error}</p>}
 
-      <div className="flex border-b border-line px-3">
+      {/* On a phone the six tabs are wider than the screen: they scroll sideways in their own
+          row instead of widening the page (AMP #6359). Desktop keeps the plain row. */}
+      <div className="flex border-b border-line px-3 max-sm:overflow-x-auto" data-testid="org-tabs">
         {(canManage ? ['members', 'teams', 'invites', 'webhooks', 'audit', 'settings'] as const : ['members', 'teams', 'invites'] as const).map(t => (
           <button
             key={t}
             onClick={() => setTab(t)}
-            className={`font-label text-[12px] font-semibold uppercase tracking-[0.16em] px-3.5 pt-2.5 pb-2 border-b-2 -mb-px cursor-pointer ${
+            className={`font-label text-[12px] font-semibold uppercase tracking-[0.16em] px-3.5 pt-2.5 pb-2 border-b-2 -mb-px max-sm:mb-0 max-sm:flex-shrink-0 max-sm:whitespace-nowrap cursor-pointer ${
               tab === t ? 'border-accent text-ink' : 'border-transparent text-ink-3 hover:text-ink-2'
             }`}
           >
@@ -505,7 +507,7 @@ function OrgMembers({ org, canManage, canGrantOwner, meId }: { org: Org; canMana
       {loading ? (
         <Loader2 size={18} className="text-primary animate-spin mt-3" />
       ) : (
-        <div className="border border-line overflow-hidden mt-3">
+        <div className="border border-line overflow-x-auto mt-3">
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left bg-surface-2">
@@ -970,7 +972,7 @@ function OrgInvites({ org, canManage }: { org: Org; canManage: boolean }) {
       {loading ? (
         <Loader2 size={18} className="text-primary animate-spin mt-3" />
       ) : (
-        <div className="border border-line overflow-hidden mt-3">
+        <div className="border border-line overflow-x-auto mt-3">
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left bg-surface-2">

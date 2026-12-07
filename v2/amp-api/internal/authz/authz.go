@@ -39,6 +39,24 @@ type Error struct {
 	// Code is a stable machine-readable code, sent as the "code" member next
 	// to "error" when set (the remote control API's codes, protocol 9.1).
 	Code string
+	// Extra members sent next to "error" and "code" (protocol 9.1: state on
+	// 409 already_decided, now_ms on stale_ts, max_auth_age_s on
+	// reauth_required).
+	Extra map[string]any
+}
+
+// CodedWith is Coded with extra response members.
+func CodedWith(status int, code string, extra map[string]any, format string, a ...any) error {
+	return &Error{Status: status, Msg: fmt.Sprintf(format, a...), Code: code, Extra: extra}
+}
+
+// ExtraOf returns err's extra response members, nil when it has none.
+func ExtraOf(err error) map[string]any {
+	var ae *Error
+	if errors.As(err, &ae) {
+		return ae.Extra
+	}
+	return nil
 }
 
 // Coded is an Error with a stable code.
@@ -117,6 +135,11 @@ type Principal struct {
 	TokenID    int64
 	SessionID  string
 	ManagedBy  *int
+	// AuthTime and SessionStable are auth.Identity's: when the Dex sign-in
+	// happened (0 unknown), and whether SessionID names that sign-in. Used
+	// only by remote control's recent-sign-in check (protocol 8.5.2).
+	AuthTime      int64
+	SessionStable bool
 	// Req is what the listener learned about the request (client IP, user
 	// agent, request id); nil for in-process callers. It rides on the
 	// Principal so it reaches the audit writer even where the request's
@@ -222,17 +245,23 @@ func FromContext(ctx context.Context) (Principal, error) {
 		TokenID:    ident.TokenID,
 		SessionID:  ident.SessionID,
 		ManagedBy:  ident.User.ManagedBy,
-		Req:        req,
+
+		AuthTime:      ident.AuthTime,
+		SessionStable: ident.SessionStable,
+		Req:           req,
 	}, nil
 }
 
 // tokenScopeOrFull normalizes a token's scope for a Principal: anything that
-// isn't the explicit submit scope is full, so a Dex session (no scope), a
-// pre-scope token row and a future value all behave exactly as before. Only
-// domain.TokenScopeSubmit narrows anything (AMP #3772).
+// isn't the explicit submit or agent scope is full, so a Dex session (no
+// scope), a pre-scope token row and a future value all behave exactly as
+// before. domain.TokenScopeSubmit narrows everything (AMP #3772);
+// domain.TokenScopeAgent (remote-control protocol 8.4) is the owner on MCP and
+// the harness routes and nothing on REST (AgentToken).
 func tokenScopeOrFull(scope string) string {
-	if scope == domain.TokenScopeSubmit {
-		return domain.TokenScopeSubmit
+	switch scope {
+	case domain.TokenScopeSubmit, domain.TokenScopeAgent:
+		return scope
 	}
 	return domain.TokenScopeFull
 }

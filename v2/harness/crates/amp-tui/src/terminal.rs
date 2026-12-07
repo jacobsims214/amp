@@ -602,6 +602,8 @@ async fn event_loop(
                 let retrying = shell.view().tick();
                 // Finished AMP command calls, the ticket marker and the footer's #ticket.
                 let amp_changed = shell.poll();
+                // Remote `slash` commands the poll handed over run here: commands are async.
+                let amp_changed = shell.run_remote_commands().await || amp_changed;
                 let chrome = shell.view().chrome().fingerprint();
                 let chrome_changed = chrome != chrome_seen;
                 chrome_seen = chrome;

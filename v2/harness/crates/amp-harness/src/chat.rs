@@ -229,6 +229,7 @@ pub async fn run(args: ChatArgs) -> Result<(), CliError> {
         dispatch: session::CHAT_DISPATCH,
         // AMP #4259: the manager's self-management writes ask the person here (below).
         confirmer: Some(confirmer),
+        resume: None,
     })
     .await?;
     let settings = args.conn.settings()?;
@@ -445,7 +446,12 @@ pub async fn run(args: ChatArgs) -> Result<(), CliError> {
             &session.feed,
             project_id,
             &settings,
-            shell.remote_host(),
+            // #6258: history (protocol 6.6) reads the file the chat writes now.
+            Arc::new(crate::remote::WithSessionFile {
+                host: shell.remote_host(),
+                file: Arc::clone(&session_file),
+                policy: Some(Arc::clone(&session.agent.policy)),
+            }),
         )
         .await;
         // #2376: `/remote` turns it on, shows why it can't, and draws the badge and pairing.
@@ -456,6 +462,23 @@ pub async fn run(args: ChatArgs) -> Result<(), CliError> {
                 shell.set_remote(Ok(link.clone()), warning.clone())
             }
             Err(why) => shell.set_remote(Err(why.clone()), None),
+        }
+        // #6280 (like Claude Code's `remoteControlAtStartup`): `AMP_HARNESS_REMOTE_AT_STARTUP`
+        // or the person's `[remote] at_startup = true` turns remote control on now, through the
+        // chat's own `/remote` (so every off switch still wins and the badge and pairing show as
+        // when typed). Only when it can be used here: otherwise `/remote` says why on demand.
+        if remote.is_ok() {
+            let env = |k: &str| std::env::var(k).ok();
+            match amp_core::remote::policy::resolve_at_startup(&env, config_text(&args).as_deref())
+            {
+                Ok(true) => {
+                    shell.submit("/remote").await;
+                }
+                Ok(false) => {}
+                Err(e) => shell
+                    .view()
+                    .add_warning(&format!("remote control not turned on at start: {e}")),
+            }
         }
         if let Ok((w, h)) = crossterm::terminal::size() {
             shell.set_screen(usize::from(w), usize::from(h));
@@ -569,7 +592,7 @@ fn confirm_channel() -> (
 
 /// Puts each MCP hub change in the transcript until the hub goes away. A server's failure is
 /// shown once, and again only when it changes (#2334): every reload retries a stopped server.
-async fn forward_mcp_events(
+pub(crate) async fn forward_mcp_events(
     mut rx: tokio::sync::broadcast::Receiver<amp_core::mcp_hub::HubEvent>,
     notes: amp_tui::Notifier,
 ) {
@@ -591,7 +614,11 @@ async fn forward_mcp_events(
 /// The offline session's background retry (#2178): connect with backoff until it works, or until
 /// `/server` connected the session first. Each failure is quiet unless it changed kind (refused,
 /// then host not found…); the header's dot stays red meanwhile.
-async fn retry_offline(switcher: Arc<Switcher>, notes: Notifier, connected: Arc<AtomicBool>) {
+pub(crate) async fn retry_offline(
+    switcher: Arc<Switcher>,
+    notes: Notifier,
+    connected: Arc<AtomicBool>,
+) {
     let mut wait = RETRY_FIRST;
     let mut last_kind = None;
     loop {
@@ -773,7 +800,7 @@ fn load_wake_limit(args: &ChatArgs) -> Result<(usize, Duration), CliError> {
 }
 
 /// [`load_wake_limit`]'s resolution, as the arguments [`amp_tui::Shell::set_wake_limit`] takes.
-fn wake_limit_from(
+pub(crate) fn wake_limit_from(
     env: &dyn Fn(&str) -> Option<String>,
     config: Option<&str>,
 ) -> Result<(usize, Duration), String> {
@@ -879,6 +906,16 @@ fn session_control(
         &session.agent.role.id,
         session.agent.resolved.model_ref(),
         Arc::clone(&current),
+    )
+    // #6332: a resume moves the uploads fence's own directory to the resumed file's, as
+    // `Runtime::build` chose it for the file the chat started with.
+    .with_uploads_fence(
+        session
+            .agent
+            .role
+            .primary
+            .then(|| Arc::clone(&session.agent.policy)),
+        &session.rt.state_dir,
     );
     shell.set_session_control(Arc::new(control) as Arc<dyn amp_tui::SessionControl>);
     current
@@ -944,7 +981,7 @@ const MARKER_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// The banner's warning when `.amp.json` was made for another server or names another project
 /// than this server's (#2206). Asks AMP for the project's name only when the marker could
 /// disagree with it (it has an `amp_api` or a name), within [`MARKER_CHECK_TIMEOUT`].
-async fn marker_warning(s: &session::Session) -> Option<String> {
+pub(crate) async fn marker_warning(s: &session::Session) -> Option<String> {
     let marker = s.project.as_ref()?;
     let url = s.rt.mcp.session().url.clone();
     let server_name =
@@ -972,7 +1009,7 @@ async fn marker_warning(s: &session::Session) -> Option<String> {
     })
 }
 
-fn shell_info(s: &session::Session, marker_warning: Option<&str>) -> ShellInfo {
+pub(crate) fn shell_info(s: &session::Session, marker_warning: Option<&str>) -> ShellInfo {
     let resolved = &s.agent.resolved;
     let mcp = s.rt.mcp.session();
     let project = banner_project(s.project.as_ref(), &s.cwd);

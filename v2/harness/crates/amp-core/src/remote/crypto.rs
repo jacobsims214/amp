@@ -185,14 +185,24 @@ impl KeyPair {
 /// temporary HOME.
 #[derive(Debug, Clone)]
 pub enum KeyStore {
-    Keychain { service: String },
-    File { path: PathBuf },
+    Keychain {
+        service: String,
+    },
+    /// `path` is `<state>/remote-harness-key.json`, next to the pins and the daemon's session
+    /// record, so whatever keeps the state (a container's state volume, #6352) keeps the
+    /// identity they belong to. `legacy` is where older harnesses kept it (next to
+    /// `credentials.json` in the config dir): a key found there is moved to `path` on first load.
+    File {
+        path: PathBuf,
+        legacy: Option<PathBuf>,
+    },
     Memory(std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>),
 }
 
 /// The keychain account the harness key is kept under.
 pub const HARNESS_KEY_ACCOUNT: &str = "remote-control:harness-key";
-/// The file the key is kept in when logins are kept in a file (next to `credentials.json`).
+/// The file the key is kept in when logins are kept in a file: in the state dir (before #6352,
+/// next to `credentials.json` in the config dir).
 pub const HARNESS_KEY_FILE: &str = "remote-harness-key.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -206,12 +216,26 @@ impl KeyStore {
     pub fn resolve() -> Result<Self, String> {
         match amp_mcp::CredentialBackend::resolve().map_err(|e| e.to_string())? {
             amp_mcp::CredentialBackend::Keychain { service } => Ok(Self::Keychain { service }),
-            amp_mcp::CredentialBackend::File { path } => Ok(Self::File {
-                path: path
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .join(HARNESS_KEY_FILE),
-            }),
+            amp_mcp::CredentialBackend::File { path } => Ok(Self::file_in(
+                crate::agent::state_dir(&|k| std::env::var(k).ok()).as_deref(),
+                path.parent().unwrap_or(Path::new(".")),
+            )),
+        }
+    }
+
+    /// The file store: `<state>/remote-harness-key.json`, moved from `<config>` where an older
+    /// harness left it. Without a state dir (no HOME nor XDG_STATE_HOME) it stays in `<config>`.
+    pub fn file_in(state: Option<&Path>, config: &Path) -> Self {
+        let old = config.join(HARNESS_KEY_FILE);
+        match state {
+            Some(state) => Self::File {
+                path: state.join(HARNESS_KEY_FILE),
+                legacy: Some(old),
+            },
+            None => Self::File {
+                path: old,
+                legacy: None,
+            },
         }
     }
 
@@ -222,7 +246,7 @@ impl KeyStore {
     pub fn describe(&self) -> String {
         match self {
             Self::Keychain { service } => format!("keychain (service {service})"),
-            Self::File { path } => format!("file {}", path.display()),
+            Self::File { path, .. } => format!("file {}", path.display()),
             Self::Memory(_) => "memory".to_owned(),
         }
     }
@@ -238,17 +262,24 @@ impl KeyStore {
                     Err(e) => Err(format!("keychain: {e}")),
                 }
             }
-            Self::File { path } => match std::fs::read_to_string(path) {
-                Ok(text) => {
-                    let file: KeyFile = serde_json::from_str(&text)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
-                    b64u_decode(&file.scalar_b64u)
-                        .map(Some)
-                        .ok_or_else(|| format!("{}: the key is not base64url", path.display()))
+            Self::File { path, legacy } => {
+                if let Some(scalar) = read_key_file(path)? {
+                    return Ok(Some(scalar));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(format!("read {}: {e}", path.display())),
-            },
+                let Some(legacy) = legacy.as_deref().filter(|l| *l != path.as_path()) else {
+                    return Ok(None);
+                };
+                let Some(scalar) = read_key_file(legacy)? else {
+                    return Ok(None);
+                };
+                // Move it: write the new file first, so a failure leaves the old one in place.
+                write_key_file(path, &scalar)?;
+                if let Err(e) = std::fs::remove_file(legacy) {
+                    tracing::warn!(from = %legacy.display(), error = %e, "harness key copied to the state dir; the old file could not be removed");
+                }
+                tracing::info!(from = %legacy.display(), to = %path.display(), "moved the harness key to the state dir");
+                Ok(Some(scalar))
+            }
             Self::Memory(cell) => Ok(cell.lock().unwrap_or_else(|e| e.into_inner()).clone()),
         }
     }
@@ -259,14 +290,7 @@ impl KeyStore {
                 amp_mcp::keychain_set(service, HARNESS_KEY_ACCOUNT, &b64u(scalar))
                     .map_err(|e| format!("keychain: {e}"))
             }
-            Self::File { path } => {
-                let text = serde_json::to_string(&KeyFile {
-                    v: 1,
-                    scalar_b64u: b64u(scalar),
-                })
-                .map_err(|e| e.to_string())?;
-                write_private(path, text.as_bytes())
-            }
+            Self::File { path, .. } => write_key_file(path, scalar),
             Self::Memory(cell) => {
                 *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(scalar.to_vec());
                 Ok(())
@@ -285,6 +309,30 @@ impl KeyStore {
         self.save(&key.scalar())?;
         Ok(key)
     }
+}
+
+/// The key file's scalar; `None` when there is no file.
+fn read_key_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let file: KeyFile =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            b64u_decode(&file.scalar_b64u)
+                .map(Some)
+                .ok_or_else(|| format!("{}: the key is not base64url", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+fn write_key_file(path: &Path, scalar: &[u8]) -> Result<(), String> {
+    let text = serde_json::to_string(&KeyFile {
+        v: 1,
+        scalar_b64u: b64u(scalar),
+    })
+    .map_err(|e| e.to_string())?;
+    write_private(path, text.as_bytes())
 }
 
 /// Writes `bytes` to `path` with mode 0600 (unix), creating the parent directory, through a
@@ -337,6 +385,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("amp-rc-key-{}", std::process::id()));
         let file = KeyStore::File {
             path: dir.join(HARNESS_KEY_FILE),
+            legacy: None,
         };
         let a = file.load_or_create().unwrap();
         let b = file.load_or_create().unwrap();
@@ -351,5 +400,70 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #6352: the file store keeps the key in the state dir, and moves one an older harness left
+    /// in the config dir there, so the identity follows the state (a container's state volume).
+    #[test]
+    fn file_store_lives_in_state_and_moves_the_legacy_key() {
+        let root = std::env::temp_dir().join(format!("amp-rc-key-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (state, config) = (root.join("state"), root.join("config"));
+
+        // An older harness's key in the config dir.
+        let old = KeyStore::File {
+            path: config.join(HARNESS_KEY_FILE),
+            legacy: None,
+        }
+        .load_or_create()
+        .unwrap();
+
+        let store = KeyStore::file_in(Some(&state), &config);
+        match &store {
+            KeyStore::File { path, legacy } => {
+                assert_eq!(path, &state.join(HARNESS_KEY_FILE));
+                assert_eq!(
+                    legacy.as_deref(),
+                    Some(config.join(HARNESS_KEY_FILE).as_path())
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(store.load_or_create().unwrap().id(), old.id());
+        assert!(state.join(HARNESS_KEY_FILE).exists());
+        assert!(
+            !config.join(HARNESS_KEY_FILE).exists(),
+            "the old file is removed"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(state.join(HARNESS_KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Again: read from the state dir.
+        assert_eq!(store.load_or_create().unwrap().id(), old.id());
+
+        // A fresh state dir and no config-dir key (a recreated container whose state volume is
+        // new): a new key, created in the state dir; then the same one on every load.
+        let fresh = KeyStore::file_in(Some(&root.join("state2")), &root.join("config2"));
+        let a = fresh.load_or_create().unwrap();
+        assert_ne!(a.id(), old.id());
+        assert!(root.join("state2").join(HARNESS_KEY_FILE).exists());
+        assert!(!root.join("config2").join(HARNESS_KEY_FILE).exists());
+        assert_eq!(fresh.load_or_create().unwrap().id(), a.id());
+
+        // No state dir: the config dir, as before.
+        match KeyStore::file_in(None, &config) {
+            KeyStore::File { path, legacy } => {
+                assert_eq!(path, config.join(HARNESS_KEY_FILE));
+                assert!(legacy.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -483,7 +483,23 @@ impl ConfirmKind {
             ConfirmKind::SelfManagementWrite => false,
         }
     }
+
+    /// Whether a paired remote device may answer this kind with the `answer` op (protocol.md
+    /// 5.9.4, #6272). Always false: a self-management write widens what the agent itself can do,
+    /// so it needs a person at the keyboard who can read the detail, with the arm window against
+    /// type-ahead; a device signature is weaker than that until the per-prompt step-up exists.
+    /// Viewers see it only as "waiting at the laptop" ([`ConfirmRequest::remote_question`]), and
+    /// with nobody at the laptop it times out denied ([`CONFIRM_TIMEOUT`]), as without a link.
+    pub const fn remote_answerable(self) -> bool {
+        match self {
+            ConfirmKind::SelfManagementWrite => false,
+        }
+    }
 }
+
+/// The `question_id` of the confirm waiting at the laptop in the `questions` event (5.9.4). One
+/// at a time is on screen, so one id does.
+pub const REMOTE_CONFIRM_QUESTION_ID: &str = "lc_confirm";
 
 /// A write that waits for the person's "yes".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,6 +540,20 @@ impl ConfirmRequest {
     pub fn detail(mut self, line: impl Into<String>) -> Self {
         self.details.push(line.into());
         self
+    }
+
+    /// How a remote viewer sees this request while it waits (5.9.4): a `local_confirm` item that
+    /// is not answerable and carries no detail (the fixed "answer at the laptop" text), since the
+    /// detail can hold configuration values. A remote `answer` to it is refused `local_only`.
+    pub fn remote_question(
+        &self,
+        asked_at_ms: Option<i64>,
+    ) -> crate::remote::envelope::QuestionItem {
+        debug_assert!(!self.kind.remote_answerable());
+        crate::remote::envelope::QuestionItem::local_confirm(
+            REMOTE_CONFIRM_QUESTION_ID,
+            asked_at_ms,
+        )
     }
 
     /// The prompt as plain lines, for a front end without its own layout: summary, target, then
@@ -681,6 +711,28 @@ impl Confirmer for ChannelConfirmer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 5.9.4: a self-management confirm stays at the laptop; a viewer sees no detail of it.
+    #[test]
+    fn a_self_management_confirm_is_local_only_and_shows_no_detail() {
+        assert!(!ConfirmKind::SelfManagementWrite.remote_answerable());
+        let req = ConfirmRequest::self_management(
+            "amp_add_mcp_server",
+            "/home/ada/.config/amp-harness/mcp.toml",
+            "user",
+            "add MCP server secret-svc",
+        )
+        .detail("env TOKEN=hunter2");
+        let q = req.remote_question(Some(7));
+        assert_eq!(q.question_id, REMOTE_CONFIRM_QUESTION_ID);
+        assert_eq!(q.kind, crate::remote::envelope::QuestionKind::LocalConfirm);
+        assert!(!q.answerable && q.options.is_empty() && q.task_id.is_none());
+        assert_eq!(q.text, crate::remote::envelope::LOCAL_CONFIRM_TEXT);
+        let shown = serde_json::to_string(&q).unwrap();
+        for secret in ["hunter2", "secret-svc", "mcp.toml", "amp_add_mcp_server"] {
+            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+        }
+    }
 
     const PLAN: &str = "Plan approval is done by a person in the AMP web UI, not by an agent or \
          over MCP: http://localhost:5173/project/2/plan. Stop and ask your person to do it there. \

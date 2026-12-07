@@ -63,6 +63,17 @@ describe('httpTransport against the mocked browser leg (protocol 8.3)', () => {
     await expect(httpTransport.postCommand(MOCK_SESSION_ID, command(Date.now() + 1))).rejects.toMatchObject({ status: 409, code: 'harness_offline' })
   })
 
+  it('a chunk over the relay\'s chunk limit comes back 429 rate_limited with its Retry-After', async () => {
+    relay = new MockRelay({ stepMs: 0, attach: true, chunkLimit: { perMin: 60, burst: 1 } })
+    server.resetHandlers(...relayHandlers(relay))
+    const chunk = (seq: number): CommandEnvelope => ({ ...command(seq), op: 'attach', body: { phase: 'chunk', upload_id: 'u-1', index: seq % 2, data: 'AAAA' } })
+    const t = Date.now()
+    await httpTransport.postCommand(MOCK_SESSION_ID, chunk(t))
+    await expect(httpTransport.postCommand(MOCK_SESSION_ID, chunk(t + 1))).rejects.toMatchObject({ status: 429, code: 'rate_limited', retryAfterS: 1 })
+    expect(relay.rateLimited).toBe(1)
+    expect(relay.received).toHaveLength(1)
+  })
+
   it('reads a proxy 502/503/504 without a relay code as the relay service being down', async () => {
     for (const status of [502, 503, 504]) {
       server.use(http.get('*/api/sessions', () => new HttpResponse('no healthy upstream', { status })))

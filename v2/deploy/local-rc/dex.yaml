@@ -1,0 +1,61 @@
+# Dex for the local remote-control test env (v2/deploy/local-rc, AMP #6244).
+# DEV ONLY: static users with a well-known password, plaintext gRPC.
+#
+# Mirrors the Helm chart's Dex (deploy/helm/amp/templates/dex-configmap.yaml)
+# with these local differences:
+#   - issuer is the browser's origin, http://localhost:18480/dex (Envoy on the
+#     host). Containers reach Dex directly at http://dex:5556/dex and use that
+#     as their discovery URL, the same split the chart uses.
+#   - storage is sqlite on the amp-rc_dex-data volume (no extra Postgres db),
+#     so the amp-mcp client mcpoauth registers and harness refresh tokens
+#     survive restarts.
+#   - gRPC has no TLS (mcpoauth runs with DEX_GRPC_INSECURE=true); it is only
+#     reachable on the compose network.
+#   - static test users instead of SSO connectors.
+issuer: http://localhost:18480/dex
+
+storage:
+  type: sqlite3
+  config:
+    file: /var/dex/dex.db
+
+web:
+  http: 0.0.0.0:5556
+
+grpc:
+  addr: 0.0.0.0:5557
+
+frontend:
+  issuer: AMP (local remote-control env)
+
+oauth2:
+  skipApprovalScreen: true
+  passwordConnector: local
+  pkce:
+    enforce: true
+    codeChallengeMethodsSupported: ["S256"]
+
+enablePasswordDB: true
+
+staticClients:
+  # The web UI, through oauth2-proxy (the chart's oauth2Proxy.clientID).
+  # amp-api's REST_AUDIENCES / UI_CLIENT_ID name this id.
+  - id: amp-ui
+    secret: amp-rc-local-ui-secret
+    name: "AMP UI (oauth2-proxy, local-rc)"
+    redirectURIs:
+      - "http://localhost:18480/oauth2/callback"
+  # amp-mcp (the MCP audience client) is not listed: mcpoauth creates and
+  # maintains it over gRPC at startup, as in the chart.
+
+# Static users. The password for both is "password" (bcrypt cost 10, made with htpasswd -bnBC 10).
+# admin@amp.local is in BOOTSTRAP_ADMIN_EMAILS (global admin); member is not.
+staticPasswords:
+  - email: admin@amp.local
+    hash: "$2a$10$MKjVDG9zQxi8orxyQ3ofcuZZDyObir1gaU3GuSDK3HYW2zlZe0FQC"
+    username: admin
+    userID: "0b7f6c4e-6244-4a1e-9c00-000000000001"
+  - email: member@amp.local
+    hash: "$2a$10$MKjVDG9zQxi8orxyQ3ofcuZZDyObir1gaU3GuSDK3HYW2zlZe0FQC"
+    username: member
+    userID: "0b7f6c4e-6244-4a1e-9c00-000000000002"

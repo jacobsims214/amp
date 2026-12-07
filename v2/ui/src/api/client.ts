@@ -129,6 +129,67 @@ async function send(
   return res
 }
 
+/** One agent token as GET /api/agent-tokens lists it (protocol 8.4.5): times in epoch ms. */
+export interface AgentToken {
+  id: number
+  name: string
+  prefix: string
+  scope: string
+  created_at_ms: number
+  expires_at_ms: number | null
+  last_used_at_ms: number | null
+  revoked_at_ms: number | null
+  live_sessions: number
+  harnesses: { harness_id: string; harness_fp_display: string; host: string; label: string }[]
+}
+
+/**
+ * One device-approval request as GET /api/remote/device-requests lists it (protocol 8.5.2, AMP
+ * #6268): a new browser asking to control one of the caller's harnesses. Times in epoch ms.
+ * `device_fp_display` is the key the new device shows on its waiting screen.
+ */
+export interface DeviceRequest {
+  request_id: string
+  state: 'pending' | 'approved' | 'denied' | 'cancelled' | 'expired' | 'failed' | string
+  harness: { harness_id: string; host: string; label: string }
+  session_id: string | null
+  project: { id: number; name: string } | null
+  device_id: string
+  device_fp_display: string
+  device_name: string
+  user_agent: string
+  created_at_ms: number
+  expires_at_ms: number
+}
+
+/**
+ * One device request as the requesting browser reads it back (GET /api/remote/device-requests/:id,
+ * protocol 8.5.2): the list object plus how and when it was decided, and the harness's `failed` code.
+ */
+export interface DeviceRequestDetail extends DeviceRequest {
+  decided_via: 'ui' | 'keyboard' | null
+  decided_at_ms: number | null
+  result_code: string | null
+  /** When the device was revoked (relay DELETE /api/sessions/devices/:id or revoke-all), from any
+   *  browser; null (or absent, from an older server) while it stands. The state stays approved/pinned (AMP #6325). */
+  revoked_at_ms?: number | null
+}
+
+/** One of the caller's harnesses as amp-api records it (GET /api/remote/harnesses, protocol 8.5.1). */
+export interface RemoteHarness {
+  harness_id: string
+  /** b64u raw P-256 key; trust it only after checking fp(harness_pub) == harness_id. */
+  harness_pub: string
+  harness_fp_display: string
+  host: string
+  os: string
+  label: string
+  mode: 'interactive' | 'daemon' | string
+  first_seen_at_ms: number
+  last_seen_at_ms: number
+  live_session: { session_id: string; project: { id: number; name: string } | null; online: boolean } | null
+}
+
 /** A cancellable read's option: the signal that aborts it. */
 export interface ReadOpts { signal?: AbortSignal }
 
@@ -539,6 +600,39 @@ export const api = {
       ...(scope ? { scope: scope.scope, ...(scope.scopeTeamId != null ? { scope_team_id: scope.scopeTeamId } : {}) } : {}),
     }).then(r => r.token),
   revokeToken: (tokenId: number) => del(`/tokens/${tokenId}`),
+  // Agent tokens (remote-control protocol 8.4.5): the caller's own `aat_` harness credentials,
+  // from the web UI only. The secret is in createAgentToken's answer and nowhere else.
+  listAgentTokens: () => get<{ tokens: AgentToken[] | null }>('/agent-tokens').then(r => r.tokens ?? []),
+  createAgentToken: (name: string, expiresInDays: number) =>
+    post<{ token: AgentToken; secret: string }>('/agent-tokens', { name, expires_in_days: expiresInDays }),
+  revokeAgentToken: (id: number) =>
+    del<{ token_id: number; revoked: boolean; sessions_ended: number }>(`/agent-tokens/${id}`),
+
+  // Device approval (protocol 8.5.2, AMP #6268): the pending requests from new browsers to control
+  // the caller's harnesses, and the owner's decision. Approve may answer 403 reauth_required (the
+  // sign-in is too old), 410 request_expired, or 403 amp_approval_disabled (org policy).
+  listDeviceRequests: (signal?: AbortSignal) =>
+    get<{ requests: DeviceRequest[] | null }>('/remote/device-requests', signal).then(r => r.requests ?? []),
+  approveDeviceRequest: (id: string) =>
+    post<{ request_id: string; state: string }>(`/remote/device-requests/${encodeURIComponent(id)}/approve`),
+  denyDeviceRequest: (id: string) =>
+    post<{ request_id: string; state: string }>(`/remote/device-requests/${encodeURIComponent(id)}/deny`),
+  // Every request of the last 7 days with how it was decided (?state=all, protocol 8.5.2): the
+  // recently-approved-devices banner and the Sessions page's list read this.
+  listRecentDeviceRequests: (signal?: AbortSignal) =>
+    get<{ requests: DeviceRequestDetail[] | null }>('/remote/device-requests?state=all', signal).then(r => r.requests ?? []),
+  // Forget one device on every harness of the caller (the relay's DELETE /api/sessions/devices/:id):
+  // live harnesses unpin it now, an offline one when it reconnects.
+  revokeRemoteDevice: (deviceId: string) =>
+    del<{ devices_revoked: number }>(`/sessions/devices/${encodeURIComponent(deviceId)}`),
+  // The requesting browser's side of AMP device approval (protocol 7.8.2, 8.5.2).
+  listRemoteHarnesses: () =>
+    get<{ harnesses: RemoteHarness[] | null }>('/remote/harnesses').then(r => r.harnesses ?? []),
+  createDeviceRequest: (msg: { request: object; sig: string }) =>
+    post<{ request_id: string; state: string; expires_at_ms: number }>('/remote/device-requests', msg),
+  getDeviceRequest: (id: string) =>
+    get<DeviceRequestDetail>(`/remote/device-requests/${encodeURIComponent(id)}`),
+  cancelDeviceRequest: (id: string) => del(`/remote/device-requests/${encodeURIComponent(id)}`),
 
   // Audit log: global admins any; org admins pass orgId; project owners projectId.
   // `q.limit` caps the rows; `opts.signal` cancels the load.

@@ -55,6 +55,19 @@ const CodeTokenScopeDenied = "token.scope_denied"
 // that may reach nothing but the one submission it was minted for.
 func (p Principal) SubmitOnly() bool { return p.Scope == domain.TokenScopeSubmit }
 
+// AgentToken reports whether p arrived on an agent token (aat_..., remote-
+// control protocol 8.4): its owner, on the MCP listener (/mcp, /harness/v1)
+// and the relay's register and refresh only. The REST listener refuses it
+// before any handler (AgentTokenForbidden), and it is never Channel == ui.
+func (p Principal) AgentToken() bool { return p.Scope == domain.TokenScopeAgent }
+
+// AgentTokenForbidden is the refusal of an agent token where it isn't
+// accepted (protocol 8.4.2): every REST /api route.
+func AgentTokenForbidden() error {
+	return Coded(403, CodeTokenScopeDenied,
+		"agent tokens work only for MCP and remote control; they can't call the REST API")
+}
+
 // AllowsSubmitScope is the whole of what a submit-scoped credential may do:
 // submit to teamID, which must be the team it is bound to.
 //

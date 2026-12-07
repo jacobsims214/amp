@@ -659,6 +659,7 @@ fn hub_for(ctx: &Ctx, servers: Vec<McpServer>) -> Result<McpHub, CliError> {
         Err(_) => {
             let mut names = full.secret_env_names();
             names.insert(amp_mcp::ENV_TOKEN.to_owned());
+            names.insert(amp_mcp::ENV_AGENT_TOKEN.to_owned());
             (names, full.user_secret_env_names())
         }
     };

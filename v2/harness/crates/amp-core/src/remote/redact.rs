@@ -56,6 +56,11 @@ pub type SecretSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 /// A cheap counter that moves whenever a source may have new values ([`Redactor::set_epoch`]).
 pub type SecretEpoch = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// Protocol words that have a token's shape but are no secret: the refusal code
+/// `amp_approval_disabled` (7.8.4, #6324) matches the `amp_…` pattern, and a device must still
+/// be told it.
+const NOT_SECRETS: &[&str] = &["amp_approval_disabled"];
+
 fn patterns() -> &'static [Regex] {
     static PATTERNS: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
     PATTERNS.get_or_init(|| {
@@ -70,6 +75,8 @@ fn patterns() -> &'static [Regex] {
             r"\bAIza[0-9A-Za-z_\-]{30,}",
             r"\bamp_[A-Za-z0-9_\-]{16,}",
             r"\brct_[A-Za-z0-9_\-]{20,}",
+            // Agent tokens (8.4.3): any `aat_`, not just the harness's own (whose value is added).
+            r"\baat_[A-Za-z0-9_\-]{20,}",
             r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
         ]
         .iter()
@@ -203,7 +210,15 @@ impl Redactor {
         }
         for re in patterns() {
             if re.is_match(&out) {
-                out = re.replace_all(&out, REDACTED).into_owned();
+                out = re
+                    .replace_all(&out, |c: &regex::Captures<'_>| {
+                        if NOT_SECRETS.contains(&&c[0]) {
+                            c[0].to_owned()
+                        } else {
+                            REDACTED.to_owned()
+                        }
+                    })
+                    .into_owned();
             }
         }
         if bearer().is_match(&out) {
@@ -429,6 +444,31 @@ impl DeltaGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6324: the refusal code `amp_approval_disabled` has an `amp_` token's shape but reaches
+    /// the device; a real `amp_` token (even one that starts the same) is still redacted.
+    #[test]
+    fn protocol_codes_shaped_like_tokens_are_kept() {
+        let r = Redactor::new();
+        let out = r.redact(r#"{"code":"amp_approval_disabled"} amp_approval_disabledXyz123 amp_AbCdEf0123456789xyz"#);
+        assert!(out.contains(r#""code":"amp_approval_disabled""#), "{out}");
+        assert!(!out.contains("amp_approval_disabledXyz123"), "{out}");
+        assert!(!out.contains("amp_AbCdEf0123456789xyz"), "{out}");
+    }
+
+    #[test]
+    fn agent_tokens_are_redacted_by_shape() {
+        let r = Redactor::new();
+        let token = format!(
+            "aat_{}",
+            "Ab3_-x".repeat(8).chars().take(43).collect::<String>()
+        );
+        assert_eq!(token.len(), 47);
+        let out = r.redact(&format!("AMP_AGENT_TOKEN={token}\0HOME=/root"));
+        assert!(!out.contains(&token), "{out}");
+        assert!(!out.contains("aat_Ab3"), "{out}");
+        assert!(out.contains("HOME=/root"), "{out}");
+    }
 
     #[test]
     fn known_values_and_shapes_are_redacted() {

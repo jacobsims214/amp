@@ -211,6 +211,10 @@ func ValidateRemotePolicy(pol domain.RemotePolicy) error {
 	if pol.DevicePinDays < 0 || pol.DevicePinDays > domain.RemoteDevicePinMax {
 		return authz.Coded(400, domain.RemoteCodeMalformed, "device_pin_days must be 0..%d", domain.RemoteDevicePinMax)
 	}
+	if pol.DeviceApproval != "" && pol.DeviceApproval != domain.RemoteDeviceApprovalAMP &&
+		pol.DeviceApproval != domain.RemoteDeviceApprovalKeyboard {
+		return authz.Coded(400, domain.RemoteCodeMalformed, `device_approval must be "amp" or "keyboard"`)
+	}
 	return nil
 }
 
@@ -226,11 +230,14 @@ func (s *Service) SetOrgRemotePolicy(ctx context.Context, p authz.Principal, org
 	if _, err := s.Authz.RequireOrgAdmin(ctx, p, orgID); err != nil {
 		return domain.RemotePolicy{}, err
 	}
-	if err := ValidateRemotePolicy(pol); err != nil {
-		return domain.RemotePolicy{}, err
-	}
 	before, err := s.Repo.GetOrgRemotePolicy(ctx, orgID)
 	if err != nil {
+		return domain.RemotePolicy{}, err
+	}
+	if pol.DeviceApproval == "" { // a caller that predates #6251 keeps the value
+		pol.DeviceApproval = before.DeviceApproval
+	}
+	if err := ValidateRemotePolicy(pol); err != nil {
 		return domain.RemotePolicy{}, err
 	}
 	if err := s.Repo.SetOrgRemotePolicy(ctx, orgID, pol); err != nil {
@@ -241,7 +248,7 @@ func (s *Service) SetOrgRemotePolicy(ctx context.Context, p authz.Principal, org
 		Summary: fmt.Sprintf("set remote control for org %s: enabled=%v", s.orgLabel(ctx, orgID), pol.Enabled),
 		Details: map[string]any{
 			"enabled": pol.Enabled, "idle_timeout_min": pol.IdleTimeoutMin, "max_lifetime_hours": pol.MaxLifetimeHours,
-			"device_pin_days": pol.DevicePinDays,
+			"device_pin_days": pol.DevicePinDays, "device_approval": pol.DeviceApproval,
 			"was_enabled": before.Enabled,
 		},
 	})
@@ -285,6 +292,10 @@ type RemoteRegistration struct {
 	ProtocolVersion int
 	// Node is the replica taking the session (api_nodes id), if known.
 	Node string
+	// Mode is domain.RemoteModeInteractive (default) or RemoteModeDaemon;
+	// Label is the display label (0..64 chars), "" for none (12.6).
+	Mode  string
+	Label string
 }
 
 // RemoteFingerprint is a public key's fingerprint: b64u (no padding) of the
@@ -321,6 +332,18 @@ func (s *Service) requireRemotePerson(p authz.Principal) error {
 	return nil
 }
 
+// requireRemoteHarness is requireRemotePerson for the harness leg's register
+// and refresh, which also take the person's agent token (protocol 8.4.2).
+func (s *Service) requireRemoteHarness(p authz.Principal) error {
+	if p.AgentToken() && !p.Agent {
+		if !s.Remote.InstanceEnabled || !s.Remote.AuthEnabled || !p.HasUser() {
+			return authz.Coded(404, domain.RemoteCodeNotFound, "remote control isn't available on this AMP server")
+		}
+		return nil
+	}
+	return s.requireRemotePerson(p)
+}
+
 func clip(s string, n int) string {
 	s = strings.TrimSpace(s)
 	for len(s) > n {
@@ -336,7 +359,7 @@ func clip(s string, n int) string {
 // closed: if its audit entry can't be written, the session is removed again
 // and the call fails with 503 audit_unavailable.
 func (s *Service) EnableRemoteSession(ctx context.Context, p authz.Principal, reg RemoteRegistration) (*domain.RemoteSession, error) {
-	if err := s.requireRemotePerson(p); err != nil {
+	if err := s.requireRemoteHarness(p); err != nil {
 		return nil, err
 	}
 	fp, err := RemoteFingerprint(reg.HarnessPub)
@@ -375,6 +398,16 @@ func (s *Service) EnableRemoteSession(ctx context.Context, p authz.Principal, re
 		HarnessID: reg.HarnessID, HarnessPub: reg.HarnessPub, ProtocolVersion: reg.ProtocolVersion,
 		// No lifetime unless the org set one (#2424).
 		ExpiresAt: pol.SessionExpiry(time.Now()),
+		Mode:      reg.Mode,
+		Label:     clip(reg.Label, 256),
+	}
+	audit := RemoteAudit{Action: domain.AuditRemoteEnable, Op: "register"}
+	if p.AgentToken() && p.TokenID != 0 {
+		// 8.4.3 / 12.4: the session records its agent token, and
+		// remote.enable says it registered with one.
+		id := int(p.TokenID)
+		sess.AgentTokenID = &id
+		audit.Extra = map[string]any{"auth": domain.RemoteAuthAgentToken, "token_id": id}
 	}
 	if reg.Node != "" {
 		sess.HolderNode = &reg.Node
@@ -383,7 +416,7 @@ func (s *Service) EnableRemoteSession(ctx context.Context, p authz.Principal, re
 	if err != nil {
 		return nil, err
 	}
-	if err := s.recordRemoteStrict(ctx, p, created, RemoteAudit{Action: domain.AuditRemoteEnable, Op: "register"}); err != nil {
+	if err := s.recordRemoteStrict(ctx, p, created, audit); err != nil {
 		if derr := s.Repo.DeleteRemoteSession(context.WithoutCancel(ctx), created.ID); derr != nil {
 			slog.Error("removing a remote session whose audit failed", "session", created.ID, "err", derr)
 		}
@@ -470,7 +503,8 @@ func (s *Service) EndRemoteSession(ctx context.Context, p authz.Principal, id, r
 }
 
 // RevokeAllRemote is "Revoke all my remote sessions": ends every live session
-// of p (reason revoked) and revokes all of p's devices. Audited as
+// of p (reason revoked) and revokes all of p's devices, including the revoke
+// stamp on p's approved or pinned device requests (#6325). Audited as
 // remote.device.revoke and remote.disable.
 func (s *Service) RevokeAllRemote(ctx context.Context, p authz.Principal) (ended []domain.RemoteSession, devices int, err error) {
 	if err := s.requireRemotePerson(p); err != nil {
@@ -479,6 +513,11 @@ func (s *Service) RevokeAllRemote(ctx context.Context, p authz.Principal) (ended
 	if devices, err = s.Repo.RevokeRemoteDevices(ctx, p.UserID, ""); err != nil {
 		return nil, 0, err
 	}
+	// relay_record_audit's details are a closed set, so the request count
+	// isn't audited; the revoke itself is.
+	if _, err = s.Repo.RevokeDeviceRequests(ctx, p.UserID, ""); err != nil {
+		return nil, devices, err
+	}
 	if ended, err = s.Repo.EndOwnerRemoteSessions(ctx, p.UserID, domain.RemoteEndRevoked); err != nil {
 		return nil, devices, err
 	}
@@ -486,6 +525,28 @@ func (s *Service) RevokeAllRemote(ctx context.Context, p authz.Principal) (ended
 		Extra: map[string]any{"devices": devices, "sessions": len(ended)}})
 	s.remoteEnded(ctx, p, ended, domain.AuditRemoteDisable)
 	return ended, devices, nil
+}
+
+// RevokeRemoteDevice revokes one of p's devices on every harness (#6308,
+// DELETE /api/sessions/devices/:device_id): p's remote_devices rows for it,
+// and the revoke stamped on p's approved or pinned device requests for it
+// (#6325), so the AMP UI's request list shows it revoked in every browser.
+// Returns the remote_devices count. Audited as remote.device.revoke
+// (device_id), best effort.
+func (s *Service) RevokeRemoteDevice(ctx context.Context, p authz.Principal, deviceID string) (int, error) {
+	if err := s.requireRemotePerson(p); err != nil {
+		return 0, err
+	}
+	n, err := s.Repo.RevokeRemoteDevices(ctx, p.UserID, deviceID)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := s.Repo.RevokeDeviceRequests(ctx, p.UserID, deviceID); err != nil {
+		return n, err
+	}
+	s.RecordRemote(ctx, p, nil, RemoteAudit{Action: domain.AuditRemoteDeviceRevoke, Op: "revoke_device", DeviceID: deviceID,
+		Extra: map[string]any{"devices": n}})
+	return n, nil
 }
 
 // EndRemoteWithoutAccess ends the live sessions of owners (every live
@@ -512,20 +573,55 @@ func (s *Service) endRemoteAfterAccessChange(ctx context.Context, p authz.Princi
 	}
 }
 
+// ProveRemoteSession records that the relay accepted sess's first envelope,
+// verified with the registered harness key (#6305), and ends the older
+// daemon sessions it supersedes (reason superseded, audited as
+// remote.disable with no actor) so their streams close. It reports whether
+// this call proved the session (false when it already was).
+func (s *Service) ProveRemoteSession(ctx context.Context, sess *domain.RemoteSession) (bool, error) {
+	proved, superseded, err := s.Repo.ProveRemoteSession(ctx, sess.ID)
+	if err != nil {
+		return false, err
+	}
+	s.remoteEnded(ctx, authz.Principal{}, superseded, domain.AuditRemoteDisable)
+	return proved, nil
+}
+
 // RemoteIdleGrace is how long past the idle timeout the relay waits before
 // ending a session itself (the harness is authoritative; this is the backstop).
 const RemoteIdleGrace = 60 * time.Second
 
+// UnprovenScope is the part of the unproven sweep one relay replica runs
+// (#6321): Node is its api_nodes id ("" with one replica, which sweeps every
+// session) and Skip the sessions it took over from another replica within
+// the last domain.RemoteUnprovenAfter.
+type UnprovenScope struct {
+	Node string
+	Skip []string
+}
+
 // ExpireRemoteSessions ends sessions past their lifetime or idle limit (both
 // opt-in per org, #2424),
-// audited as remote.expire, and sessions whose owner lost access to the
+// audited as remote.expire, sessions that never proved themselves (reason
+// unproven, only those in scope), and sessions whose owner lost access to the
 // project (remote.disable, reason access_lost). The relay calls it periodically.
-func (s *Service) ExpireRemoteSessions(ctx context.Context, now time.Time) ([]domain.RemoteSession, error) {
+func (s *Service) ExpireRemoteSessions(ctx context.Context, now time.Time, scope UnprovenScope) ([]domain.RemoteSession, error) {
 	ended, err := s.Repo.EndExpiredRemoteSessions(ctx, now, RemoteIdleGrace)
 	if err != nil {
 		return nil, err
 	}
 	s.remoteEnded(ctx, authz.Principal{}, ended, domain.AuditRemoteExpire)
+	// Registrations that never signed an envelope (#6305): they can't pile up
+	// against the live-session limit. Each replica ends only the sessions it
+	// could have proven (#6321), so one from before #6251 keeps its own
+	// during a rolling update.
+	unproven, err := s.Repo.EndUnprovenRemoteSessions(ctx, now.Add(-domain.RemoteUnprovenAfter),
+		scope.Node, domain.RemoteUnprovenAfter, scope.Skip)
+	if err != nil {
+		return ended, err
+	}
+	s.remoteEnded(ctx, authz.Principal{}, unproven, domain.AuditRemoteDisable)
+	ended = append(ended, unproven...)
 	// The backstop for access lost by any route (a team or org change made
 	// while amp-api couldn't end the session, or a direct database edit).
 	lost, err := s.EndRemoteWithoutAccess(ctx, authz.Principal{})

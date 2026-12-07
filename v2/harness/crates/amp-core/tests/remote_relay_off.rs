@@ -61,7 +61,17 @@ async fn web_app_answers_are_not_the_relay() {
     let c = RelayClient::new(&base, None).unwrap();
 
     let e = c
-        .register("tok", "h", "p", "host", "os", "0", Some(1))
+        .register(
+            "tok",
+            "h",
+            "p",
+            "host",
+            "os",
+            "0",
+            Some(1),
+            amp_core::remote::envelope::HarnessMode::Interactive,
+            "",
+        )
         .await
         .unwrap_err();
     assert_eq!((e.status, e.code.as_deref()), (307, Some(NOT_RELAY)));

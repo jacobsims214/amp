@@ -110,6 +110,9 @@ func TestRelay_NoTimeLimitsByDefault(t *testing.T) {
 	e := newRelayEnv(t, nil)
 	ctx := context.Background()
 	s := e.register(t, "alice")
+	// Proven, as every working harness's session is once it sends its hello:
+	// an unproven one ends after 120 s (#6305), which is not a time limit.
+	s.mustPublish(t, s.hello(t))
 	sess, err := e.w.s.repo.GetRemoteSession(ctx, s.id)
 	if err != nil || sess.ExpiresAt != nil {
 		t.Fatalf("stored session: %+v %v (want no expires_at)", sess, err)

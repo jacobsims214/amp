@@ -42,6 +42,9 @@ api = "faux"
 
 [roles.worker-backend]
 model = "wf/wf-1"
+
+[roles.manager]
+model = "wf/wf-1"
 "#;
 
 struct Fixture {
@@ -235,5 +238,46 @@ async fn a_resume_moves_a_live_harness_and_releases_the_session_it_left() {
     assert!(
         on_disk.contains(&model.id),
         "the harness writes the resumed file: {on_disk}"
+    );
+}
+
+/// #6317: `Runtime::build` fences the remote uploads. The chat (a primary role) reads its own
+/// `<state>/uploads/<session file stem>/`, the directory the remote link fills for it; a worker
+/// reads none; neither writes there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_chat_reads_its_own_remote_uploads_and_nothing_else_there() {
+    let f = fixture("uploads").await;
+    let mut spec = AgentSpec::new("manager", f.repo.clone());
+    spec.project = ProjectMarker::find_within(&f.repo, Some(&f.dir)).unwrap();
+    spec.session = SessionKind::Jsonl {
+        dir: f.sessions_dir("manager"),
+    };
+    let chat = f.rt.build(spec).await.expect("build the chat");
+    let file = chat.session_file.clone().expect("a JSONL session");
+    let own = amp_core::remote::uploads::session_uploads_dir(&f.rt.state_dir, &file).unwrap();
+    let other = own.with_file_name("someone-else");
+    for dir in [&own, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("u1-a.txt"), "hi").unwrap();
+    }
+    let read = |p: &amp_core::policy::ToolPolicy, path: &Path| {
+        p.check("read", &json!({"path": path.display().to_string()}))
+    };
+    assert!(read(&chat.policy, &own.join("u1-a.txt")).is_ok());
+    assert!(read(&chat.policy, &other.join("u1-a.txt")).is_err());
+
+    let worker = f.build(&f.sessions_dir("4243")).await;
+    assert!(read(&worker.policy, &own.join("u1-a.txt")).is_err());
+    let d = worker
+        .policy
+        .check(
+            "write",
+            &json!({"path": own.join("x").display().to_string(), "content": ""}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        d.reason,
+        amp_core::policy::DenialReason::UploadsReadOnly,
+        "{d}"
     );
 }

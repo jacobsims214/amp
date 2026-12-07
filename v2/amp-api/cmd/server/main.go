@@ -384,17 +384,6 @@ func main() {
 	// id for the audit log (AMP_TRUSTED_PROXIES; see internal/reqctx).
 	ipResolver := reqctx.FromEnv()
 
-	mcpPublicServer := &http.Server{
-		Addr:    mcpAddr,
-		Handler: reqctx.Middleware(reqctx.ListenerMCP, ipResolver)(newMCPHTTPHandler(mcpSrv, mcpVerifier, mcpCfg)),
-	}
-	go func() {
-		slog.Info("MCP public server listening (Streamable HTTP, auth-enforced)", "addr", mcpAddr)
-		if err := mcpPublicServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("MCP public server error", "err", err)
-		}
-	}()
-
 	// ---- 6. REST + SSE API (port 3001) ----
 	restHandler := api.NewRestHandler(registry, repo, sseHub, kbSvc)
 	restHandler.SetAppURL(appPublicURL())
@@ -418,6 +407,29 @@ func main() {
 	remoteCfg := remoteConfig()
 	restHandler.SetRemoteControl(remoteCfg)
 	hookRelayEnds(restHandler.Service(), repo, node)
+	restHandler.Service().RemoteApproveMaxAuthAge = remoteApproveMaxAuthAge()
+	// The harness's amp-api routes (/harness/v1/, protocol 8.5.1 / 8.5.3,
+	// AMP #6268) are served on the MCP listener behind the /mcp verifier,
+	// where Envoy routes /harness/ (#6313) and agent tokens are accepted
+	// (#6264).
+	mcpCfg.Harness = restHandler.HarnessV1Handler()
+	// Overdue device requests expire, final ones are deleted after 7 days,
+	// and used harness proof nonces are dropped (#6257's sweeps). Idempotent,
+	// so every replica runs it.
+	go service.New(repo, registry, kbSvc).RunRemoteDeviceSweep(ctx, time.Minute)
+
+	// ---- 5a. The MCP listener (port 8000), now that /harness/v1 is built ----
+	mcpPublicServer := &http.Server{
+		Addr:    mcpAddr,
+		Handler: reqctx.Middleware(reqctx.ListenerMCP, ipResolver)(newMCPHTTPHandler(mcpSrv, mcpVerifier, mcpCfg)),
+	}
+	go func() {
+		slog.Info("MCP public server listening (Streamable HTTP, auth-enforced)", "addr", mcpAddr)
+		if err := mcpPublicServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("MCP public server error", "err", err)
+		}
+	}()
+
 	mux := apiMux(restHandler)
 	// Artifacts nobody kept are deleted after the retention period.
 	go restHandler.RunArtifactPurge(context.Background(), time.Hour)
@@ -622,7 +634,31 @@ func hookRelayEnds(svc *service.Service, repo *repository.Repo, node *cluster.No
 	if node != nil {
 		ttl = node.TTL()
 	}
-	svc.OnRemoteEnded = relayctl.NewEndNotifier(repo, ttl).Notify
+	n := relayctl.NewEndNotifier(repo, ttl)
+	svc.OnRemoteEnded = n.Notify
+	// Device requests made or decided here reach the harness as an unsigned
+	// hint through the relay replica holding the session (protocol 7.8.3).
+	svc.OnDeviceRequest = n.HintDeviceRequest
+}
+
+// remoteApproveMaxAuthAge is REMOTE_APPROVE_MAX_AUTH_AGE (protocol 8.5.2,
+// #6308): how old a person's AMP sign-in may be to approve a device in the
+// web UI, as a Go duration ("12h"). Unset or invalid: 12 h; at most 18 h.
+func remoteApproveMaxAuthAge() time.Duration {
+	v := strings.TrimSpace(os.Getenv("REMOTE_APPROVE_MAX_AUTH_AGE"))
+	if v == "" {
+		return service.RemoteApproveMaxAuthAgeDefault
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		slog.Warn("REMOTE_APPROVE_MAX_AUTH_AGE is not a positive duration; using 12h", "value", v)
+		return service.RemoteApproveMaxAuthAgeDefault
+	}
+	if d > service.RemoteApproveMaxAuthAgeMax {
+		slog.Warn("REMOTE_APPROVE_MAX_AUTH_AGE is capped at 18h", "value", v)
+		return service.RemoteApproveMaxAuthAgeMax
+	}
+	return d
 }
 
 // appPublicURL is AMP's public address, for links to pages in the UI:

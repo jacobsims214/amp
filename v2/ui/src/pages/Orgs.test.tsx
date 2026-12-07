@@ -340,3 +340,19 @@ describe('Teams & orgs > ?team= deep link (AMP #4910)', () => {
     }
   })
 })
+
+describe('Teams & orgs at phone width (AMP #6359)', () => {
+  // jsdom has no layout, so this pins the classes that stop /admin/orgs scrolling
+  // sideways at 390px: the page grid's column is minmax(0,1fr), the members table
+  // scrolls in its own box (it was overflow-hidden, which clipped but still widened
+  // the page), and on a phone the tab row scrolls instead of pushing the page wider.
+  it('keeps the page to the screen: grid column, table box and tab row', async () => {
+    mount(localDev, true)
+    await membersLoaded()
+    expect(screen.getByTestId('orgs-body')).toHaveClass('grid', 'grid-cols-[minmax(0,1fr)]', 'px-3', 'sm:px-7')
+    expect(screen.getByRole('table').parentElement).toHaveClass('overflow-x-auto')
+    const tabs = screen.getByTestId('org-tabs')
+    expect(tabs).toHaveClass('max-sm:overflow-x-auto')
+    for (const tab of within(tabs).getAllByRole('button')) expect(tab).toHaveClass('max-sm:flex-shrink-0', 'max-sm:whitespace-nowrap', '-mb-px')
+  })
+})

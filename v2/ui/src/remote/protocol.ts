@@ -17,6 +17,7 @@ const subtle = () => globalThis.crypto.subtle
 
 export const ENVELOPE_PREFIX = 'amp-rc/1 envelope\n'
 export const PAIR_REQUEST_PREFIX = 'amp-rc/1 pair-request\n'
+export const DEVICE_REQUEST_PREFIX = 'amp-rc/1 device-request\n'
 const PAIRING_ID_PREFIX = 'amp-rc/1 pairing-id\n'
 const ECDSA = { name: 'ECDSA', namedCurve: 'P-256' } as const
 const ES256 = { name: 'ECDSA', hash: 'SHA-256' } as const
@@ -124,6 +125,11 @@ export function envelopeSigningInput(env: object): Uint8Array<ArrayBuffer> {
 
 export function pairRequestSigningInput(request: object): Uint8Array<ArrayBuffer> {
   return utf8(PAIR_REQUEST_PREFIX + jcs(request))
+}
+
+/** "amp-rc/1 device-request\n" ‖ JCS(request) (protocol 7.8.2). */
+export function deviceRequestSigningInput(request: object): Uint8Array<ArrayBuffer> {
+  return utf8(DEVICE_REQUEST_PREFIX + jcs(request))
 }
 
 // ── Keys and fingerprints (protocol 2) ──────────────────────────────────────
@@ -267,3 +273,21 @@ export interface PairRequest {
 }
 
 export interface PairMessage { request: PairRequest; mac: string; sig: string }
+
+/** The 10-member device request a browser sends to amp-api to be approved in AMP (protocol 7.8.2). */
+export interface DeviceRequestBody {
+  type: 'device_request'
+  v: 1
+  /** 16 random bytes, b64u (22 chars); the harness's `pair_result` carries it as `pairing_id`. */
+  request_id: string
+  session_id: string
+  harness_id: string
+  device_id: string
+  device_pub: string
+  device_name: string
+  ts: number
+  nonce: string
+}
+
+/** `POST /api/remote/device-requests` body: the request and the device key's signature over it. */
+export interface DeviceRequestMessage { request: DeviceRequestBody; sig: string }

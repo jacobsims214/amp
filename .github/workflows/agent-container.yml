@@ -1,0 +1,192 @@
+name: Agent container
+
+# Builds the always-online agent image (v2/agent-container/Dockerfile: `amp-harness serve`, AMP KB
+# how-to/agent-container-build.md, ticket #6289) for linux/amd64 and linux/arm64 and pushes it to
+# GHCR as ghcr.io/<owner>/amp/agent.
+#
+# Each platform builds natively on its own runner (ubuntu-24.04 / ubuntu-24.04-arm): the image
+# compiles amp-harness from source, and Rust under QEMU emulation is many times slower. Each leg
+# pushes its image by digest only; `merge` then makes one multi-arch manifest list and tags it.
+#
+# Tags pushed (same scheme as build-images.yml / harness-release.yml):
+#   - sha-<7>       every push to main and every harness-v* tag
+#   - <version>     on a harness-v* tag (harness-v0.4.0 -> 0.4.0, harness-v0.4.0-rc.1 -> 0.4.0-rc.1)
+# Pull requests build both platforms without logging in or pushing; `merge` doesn't run.
+#
+# Build context is v2/ with v2/agent-container/Dockerfile.dockerignore (allowlist). The context has
+# no .git, so the commit is passed as AMP_HARNESS_BUILD_COMMIT for `amp-harness --version`.
+# Layer cache: GitHub Actions cache, one scope per platform. The Dockerfile's cargo cache mounts
+# are not exported to it, so a cache miss on the cargo layer is a full release build.
+#
+# Actions are pinned to full commit SHAs with a `# vX.Y.Z` comment, as in harness-release.yml
+# (#2614): this image runs agents with credentials. Bump them the way that file describes.
+
+on:
+  push:
+    branches: [main]
+    # Path filters don't apply to tag pushes: every harness-v* tag builds.
+    tags: ["harness-v*"]
+    paths:
+      - "v2/harness/**"
+      - "v2/agent-container/**"
+      - ".github/workflows/agent-container.yml"
+  pull_request:
+    paths:
+      - "v2/harness/**"
+      - "v2/agent-container/**"
+      - ".github/workflows/agent-container.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-container-${{ github.ref }}
+  # Superseded PR builds are cancelled; pushes to main and tags always finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  # Pushes happen only on main, harness-v* tags and manual runs; never from a pull request.
+  PUSH: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # GHCR names must be lowercase. The commit stamp is the PR head on pull requests (GITHUB_SHA
+      # is the merge commit there), otherwise the pushed/tagged commit.
+      - name: Image name and build commit
+        env:
+          OWNER: ${{ github.repository_owner }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          owner=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
+          {
+            echo "IMAGE=$REGISTRY/$owner/amp/agent"
+            echo "BUILD_COMMIT=${HEAD_SHA:0:7}"
+          } >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Labels only here (OCI source/revision/created); tags are applied to the manifest in `merge`.
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ env.IMAGE }}
+
+      - name: Build (and push by digest)
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: v2
+          file: v2/agent-container/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            AMP_HARNESS_BUILD_COMMIT=${{ env.BUILD_COMMIT }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # A PR keeps the result in the build cache only.
+          outputs: ${{ env.PUSH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=agent-container-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=agent-container-${{ matrix.arch }}
+
+      - name: Export digest
+        if: env.PUSH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          test -n "$DIGEST" || { echo "::error::build-push-action returned no digest"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+          echo "${{ matrix.platform }}: $IMAGE@$DIGEST"
+
+      - name: Upload digest
+        if: env.PUSH == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agent-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # One manifest list over both platform digests, tagged sha-<7> (+ <version> on harness-v* tags).
+  merge:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Image name
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          owner=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "IMAGE=$REGISTRY/$owner/amp/agent" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: agent-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=match,pattern=harness-v(.*),group=1
+
+      - name: Create and push the manifest list
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          count=$(find . -maxdepth 1 -type f | wc -l)
+          test "$count" -eq 2 || { echo "::error::expected 2 platform digests, found $count"; ls -l; exit 1; }
+          args=()
+          while IFS= read -r tag; do args+=(-t "$tag"); done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          test "${#args[@]}" -gt 0 || { echo "::error::metadata-action produced no tags"; exit 1; }
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
+
+      - name: Inspect
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: docker buildx imagetools inspect "$IMAGE:$VERSION"

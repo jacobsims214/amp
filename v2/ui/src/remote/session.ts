@@ -4,8 +4,8 @@
  * outgoing commands. Pure, so it is tested without React.
  */
 import type {
-  AckBody, ByeBody, ChatEvent, Envelope, EventVerdict, HelloBody, PairResultBody, QueueItem, RefusedBody, RelayFrame,
-  SessionStatus, Usage, WorkerInfo,
+  AckBody, ByeBody, ChatEvent, CommandOp, CommandsBody, Envelope, EventVerdict, HelloBody, HistoryPageBody, PairResultBody, QuestionItem, QueueItem, RefusedBody, RelayFrame,
+  MessageAttachment, SessionStatus, Usage, WorkerInfo,
 } from './types'
 
 /** A run of thinking or text inside one assistant message, with when it started and ended
@@ -13,7 +13,9 @@ import type {
 export interface Block { kind: 'thinking' | 'text'; text: string; startedAt: number; endedAt: number | null }
 
 export type TranscriptItem =
-  | { kind: 'user'; key: string; prompt_id: string; text: string; origin: 'local' | 'remote'; device_id: string | null; device_name: string | null; at: number }
+  | { kind: 'user'; key: string; prompt_id: string; text: string; origin: 'local' | 'remote'; device_id: string | null; device_name: string | null; at: number
+      /** `user_message.attachments` (5.9.5): the files the prompt named, drawn by name only. */
+      attachments?: MessageAttachment[] | null }
   | { kind: 'assistant'; key: string; message_id: string; model: string; provider: string; blocks: Block[];
       done: boolean; stop_reason: string | null; error: string | null; usage: Usage | null; at: number
       /** The TUI's one sentence for `error` (#2388); null from an older harness. */
@@ -27,6 +29,10 @@ export type TranscriptItem =
   | { kind: 'retry'; key: string; attempt: number; max_retries: number; delay_ms: number; error: string; at: number }
   | { kind: 'gap'; key: string }
   | { kind: 'security'; key: string; verdict: EventVerdict }
+  /** A slash command this device ran and what it printed (`ack.output`, 5.9.2), or `/help` drawn here.
+   *  Only this device sees it: the harness's `remote_slash` notice is what every viewer gets.
+   *  `problem`: the laptop refused it (#6340), in words; the row then shows the refusal, not output. */
+  | { kind: 'command'; key: string; text: string; output: string; at: number; problem?: string }
 
 /** All the text of one kind in an assistant message. */
 export const blockText = (a: { blocks: Block[] }, kind: Block['kind']) => a.blocks.filter(b => b.kind === kind).map(b => b.text).join('')
@@ -38,16 +44,66 @@ const noTotals: Totals = { input: 0, output: 0, cache_read: 0, cache_write: 0, c
 /** A prompt or command this browser sent, until the harness answers. */
 export interface Outgoing {
   seq: number
-  op: 'prompt' | 'stop' | 'detach'
+  op: CommandOp
   client_msg_id: string | null
   text: string | null
   state: 'sending' | 'forwarded' | 'started' | 'queued' | 'done' | 'refused' | 'no_answer' | 'failed'
   prompt_id: string | null
   /** Why it failed, in words for people. */
   problem: string | null
+  /** An `answer` (5.9.4): the question it answers, so its card shows sending / refused. */
+  question_id?: string
+  /** A prompt that certainly never ran (refused, or never accepted by the relay): it offers Send again (#6366). */
+  resendable?: boolean
+  /** A prompt whose POST failed on the network: the relay may have taken it. It becomes resendable only
+   *  after the event stream has been live for the ack timeout with no answer for its seq (#6366). */
+  unsure?: boolean
 }
 
+/** A question this device answered and the harness took (`ack` done), until the question closes. */
+export interface AnsweredQuestion { question_id: string; asked_at_ms: number | null; choice: string; at: number }
+
 export type Connection = 'connecting' | 'live' | 'reconnecting'
+
+/**
+ * History from the laptop's session file (protocol 6.6). The latest page (the snapshot on attach)
+ * replaces the transcript; older pages are prepended one at a time, on the reader's action.
+ */
+export interface HistoryState {
+  /** A fresh latest page is due (6.6.4): attached without a resume point, a relay gap,
+   *  `events_dropped`, or a seq reset. The page sends it once `history` is advertised. */
+  wanted: boolean
+  /** Which request is out, and its command seq (its answer is the `history_page` that refs it). */
+  loading: 'latest' | 'older' | null
+  pendingSeq: number | null
+  /** The last request failed: `text` is the laptop's refusal in words, or null for "no answer in 10 s". */
+  error: { kind: 'latest' | 'older'; text: string | null } | null
+  /** A latest page has been applied since the page opened. */
+  loaded: boolean
+  /** Where the next older page ends (null: none, or the start was reached). */
+  cursor: string | null
+  startReached: boolean
+  /** How many items at the top of `items` came from history (the rest arrived live). */
+  count: number
+}
+
+export const initialHistory: HistoryState = {
+  wanted: false, loading: null, pendingSeq: null, error: null, loaded: false, cursor: null, startReached: false, count: 0,
+}
+
+/**
+ * The first latest page is due (#6337): the transcript the relay's replayed ring built is not
+ * shown yet. The page supersedes every live event before it (6.6.4), the ring's notices included
+ * (they aren't session-file entries), so painting that tail first only flashes rows that then
+ * vanish. `canRequest`: this page can ask for history now (advertised, paired, live, online,
+ * not ended). The hold ends with the page, a refusal or the 10 s timeout (the tail then shows
+ * under the error row), or when the page can no longer ask. Later re-snapshots (gap,
+ * events_dropped) don't hold: the reader already has a transcript to look at.
+ */
+export function holdsReplayedTail(s: SessionState, canRequest: boolean): boolean {
+  const h = s.history
+  return canRequest && !h.loaded && !h.error && (h.wanted || h.loading === 'latest')
+}
 
 export interface SessionState {
   hello: HelloBody | null
@@ -76,12 +132,20 @@ export interface SessionState {
    *  event older than what's shown is ignored, so a relay can't replay a stale status (#2393). */
   helloSeq: number
   statusSeq: number
+  history: HistoryState
+  /** The latest `commands` event (5.9.1), and the seq it came in (an older one is ignored, like status). */
+  commands: CommandsBody | null
+  commandsSeq: number
+  /** The open questions (5.9.4), the latest `questions` snapshot. Untrusted text: drawn as plain text. */
+  questions: QuestionItem[]
+  /** This device's accepted answers to questions that are still listed as open. */
+  answered: AnsweredQuestion[]
 }
 
 export const initialSessionState: SessionState = {
   hello: null, status: null, items: [], queue: [], workers: [], outgoing: [], online: null,
   connection: 'connecting', running: null, runStartedAt: null, totals: noTotals, workersAt: null, compaction: null, ended: null, versionMismatch: false, lastAppliedSeq: 0,
-  helloSeq: 0, statusSeq: 0,
+  helloSeq: 0, statusSeq: 0, history: initialHistory, commands: null, commandsSeq: 0, questions: [], answered: [],
 }
 
 export type SessionAction =
@@ -95,7 +159,19 @@ export type SessionAction =
   | { type: 'outgoing'; out: Outgoing }
   | { type: 'outgoing_update'; seq: number; patch: Partial<Outgoing> }
   | { type: 'outgoing_timeout'; seq: number }
+  /** A row given up for Send again (#6366): the resend is a new row under a new seq. */
+  | { type: 'outgoing_remove'; seq: number }
   | { type: 'ended'; reason: string }
+  /** The harness's seq went back (5.7 step 8, #6304): `seq` is the resetting hello's, applied next. */
+  | { type: 'seq_reset'; seq: number; ts: number }
+  /** Attached without a resume point: ask for the latest history page (6.6.4). */
+  | { type: 'history_wanted' }
+  /** A signed `history` command went out (or is about to). */
+  | { type: 'history_request'; seq: number; before: string | null }
+  /** It couldn't be sent, or nothing answered it in 10 s (`problem` null). */
+  | { type: 'history_failed'; seq: number; problem: string | null }
+  /** A command answered by this page itself (`/help`, 5.9.1): shown like a slash command's output. */
+  | { type: 'local_command'; text: string; output: string }
 
 let keyCounter = 0
 const nextKey = (p: string) => `${p}-${++keyCounter}`
@@ -111,6 +187,15 @@ export function refusalText(code: string, message?: string | null): string {
     stale_ts: 'This device\'s clock is off by more than a minute.',
     session_ended: 'This session has ended.',
     too_large: 'That message is too large.',
+    history_unavailable: 'The laptop couldn\'t read its session file.',
+    bad_cursor: 'The laptop didn\'t recognise where to continue from.',
+    local_only: 'That command works only at the laptop.',
+    unknown_command: 'The laptop doesn\'t know that command.',
+    invalid_args: 'The laptop doesn\'t take that argument for this command.',
+    busy: 'The agent is busy. Try that command again when the run ends.',
+    unknown_question: 'That question isn\'t open any more: it may have been answered at the laptop or in AMP.',
+    answer_failed: 'AMP didn\'t take the answer, or the laptop couldn\'t reach it. Try again, or answer in AMP.',
+    invalid_body: 'The laptop didn\'t accept that answer.',
   }
   return known[code] ?? (message ? message : `The laptop refused it (${code}).`)
 }
@@ -135,6 +220,8 @@ function resyncAfterGap(s: SessionState, ev: Extract<ChatEvent, { type: 'notice'
   })
   return {
     ...s, running: null, runStartedAt: null, compaction: null,
+    // The laptop's own transcript fills in what was dropped (6.6.4).
+    history: { ...s.history, wanted: true },
     items: [...items, { kind: 'notice', key: nextKey('n'), level: ev.level, code: ev.code ?? null, text: ev.text, at: ts }],
   }
 }
@@ -166,7 +253,7 @@ function applyChat(s: SessionState, ev: ChatEvent, ts: number): SessionState {
       return {
         ...s,
         items: [...items, { kind: 'user', key: nextKey('u'), prompt_id: ev.prompt_id, text: ev.text, origin: ev.origin,
-          device_id: ev.device_id ?? null, device_name: ev.device_name ?? null, at: ts }],
+          device_id: ev.device_id ?? null, device_name: ev.device_name ?? null, at: ts, attachments: ev.attachments ?? null }],
         // Our own prompt is now in the transcript: drop its outgoing placeholder.
         outgoing: s.outgoing.filter(o => o.prompt_id !== ev.prompt_id),
       }
@@ -242,9 +329,59 @@ function applyChat(s: SessionState, ev: ChatEvent, ts: number): SessionState {
       return { ...s, workers: Array.isArray(ev.workers) ? ev.workers : [], workersAt: ts }
     case 'compaction':
       return { ...s, compaction: ev.active ? { manual: !!ev.manual, since: ts } : null }
+    case 'questions': {
+      const questions = cleanQuestions(ev.items)
+      // An answer is shown on its card only while that question (same id, same asking) is open.
+      const answered = s.answered.filter(a => questions.some(q => sameAsking(q, a)))
+      return { ...s, questions, answered }
+    }
     default:
       return s // unknown types are ignored (6.4)
   }
+}
+
+const QUESTION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const str = (v: unknown, max: number): string | null => typeof v === 'string' ? v.slice(0, max) : null
+
+/**
+ * A `questions` snapshot (5.9.4), checked member by member: the items come from the harness and
+ * their texts from a worker, so anything malformed is dropped, and only a `true` `answerable` counts.
+ */
+export function cleanQuestions(raw: unknown): QuestionItem[] {
+  if (!Array.isArray(raw)) return []
+  const out: QuestionItem[] = []
+  for (const q of raw.slice(0, 32)) {
+    if (!q || typeof q !== 'object') continue
+    const r = q as Record<string, unknown>
+    if (typeof r.question_id !== 'string' || !QUESTION_ID_RE.test(r.question_id) || typeof r.text !== 'string') continue
+    const options = (Array.isArray(r.options) ? r.options : [])
+      .filter((o): o is { label: string; consequence?: unknown } => !!o && typeof (o as { label?: unknown }).label === 'string')
+      .slice(0, 4)
+      .map(o => ({ label: o.label.slice(0, 200), consequence: str(o.consequence, 1000) }))
+    const rec = r.recommended
+    out.push({
+      question_id: r.question_id,
+      kind: typeof r.kind === 'string' ? r.kind : 'ticket_question',
+      answerable: r.answerable === true,
+      task_id: Number.isSafeInteger(r.task_id) ? r.task_id as number : null,
+      title: str(r.title, 200),
+      text: r.text.slice(0, 4096),
+      options,
+      recommended: Number.isSafeInteger(rec) && (rec as number) >= 0 && (rec as number) < options.length ? rec as number : null,
+      asked_at_ms: Number.isSafeInteger(r.asked_at_ms) ? r.asked_at_ms as number : null,
+    })
+  }
+  return out
+}
+
+/** The same question, asked the same time: a ticket asked again later keeps its id but not its `asked_at_ms`. */
+export const sameAsking = (q: { question_id: string; asked_at_ms: number | null }, a: { question_id: string; asked_at_ms: number | null }) =>
+  q.question_id === a.question_id && q.asked_at_ms === a.asked_at_ms
+
+/** What an answer says, as the harness puts it in AMP (5.9.4): `Chose: <label>`, the text, or both. */
+export function answerChoice(q: QuestionItem, option: number | null, text: string | null): string {
+  const label = option !== null ? q.options[option]?.label : undefined
+  return [label !== undefined ? `Chose: ${label}` : null, text].filter(Boolean).join('\n')
 }
 
 /**
@@ -264,6 +401,18 @@ function applyHelloOrStatus(s: SessionState, env: Envelope): SessionState {
   return { ...s, hello, helloSeq: env.seq, ...(newer ? { status: hello.status!, statusSeq: env.seq } : {}) }
 }
 
+/** A `commands` event or snapshot (5.9.1). Malformed rows are dropped; an older one than shown is ignored. */
+function applyCommands(s: SessionState, env: Envelope): SessionState {
+  if (env.seq < s.commandsSeq) return s
+  const b = env.body as Partial<CommandsBody> | null
+  const commands = (Array.isArray(b?.commands) ? b.commands : [])
+    .filter(c => c && typeof c.name === 'string' && typeof c.usage === 'string' && typeof c.summary === 'string'
+      && (c.args === 'none' || c.args === 'optional' || c.args === 'required'))
+    .slice(0, 64)
+  const local_only = (Array.isArray(b?.local_only) ? b.local_only : []).filter((n): n is string => typeof n === 'string').slice(0, 64)
+  return { ...s, commands: { commands, local_only }, commandsSeq: env.seq }
+}
+
 function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): SessionState {
   const base = { ...s, lastAppliedSeq: env.seq }
   switch (env.op) {
@@ -275,19 +424,40 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
     case 'ack': {
       const b = env.body as AckBody
       if (!myDeviceId || env.device_id !== myDeviceId || b.ref?.device_id !== myDeviceId) return base
-      return { ...base, outgoing: base.outgoing.map(o => o.seq === b.ref.seq
-        ? { ...o, state: b.result, prompt_id: b.prompt_id ?? o.prompt_id, problem: null } : o)
+      // A slash command that printed: its output goes under the command it ran (5.9.2), for this device only.
+      const out = base.outgoing.find(o => o.seq === b.ref.seq)
+      const printed = out?.op === 'slash' && typeof b.output === 'string' && b.output.trim() !== ''
+        ? [{ kind: 'command' as const, key: nextKey('c'), text: out.text ?? `/${b.op}`, output: b.output, at: env.ts }] : []
+      if (out?.op === 'answer' && out.question_id && b.result === 'done') return applyAnswered(base, out, env.ts, b.ref.seq)
+      return { ...base, items: printed.length ? [...base.items, ...printed] : base.items, outgoing: base.outgoing.map(o => o.seq === b.ref.seq
+        ? { ...o, state: b.result, prompt_id: b.prompt_id ?? o.prompt_id, problem: null, resendable: false, unsure: false } : o)
         // stop/detach results need no placeholder once answered
         .filter(o => !(o.seq === b.ref.seq && o.op !== 'prompt')) }
     }
     case 'refused': {
       const b = env.body as RefusedBody
       if (!myDeviceId || env.device_id !== myDeviceId || !b.ref || b.ref.device_id !== myDeviceId) return base
+      if (b.op === 'history' || b.ref.seq === base.history.pendingSeq) {
+        if (b.ref.seq !== base.history.pendingSeq) return base
+        const kind = base.history.loading ?? 'latest'
+        return { ...base, history: { ...base.history, loading: null, pendingSeq: null, error: { kind, text: refusalText(b.code, b.message) } } }
+      }
+      const problem = refusalText(b.code, b.message)
+      // A refused slash command is over (#6340): it leaves the outbox, which renders after the
+      // transcript, and becomes a transcript row where it happened, so later turns go below it.
+      const cmd = base.outgoing.find(o => o.seq === b.ref!.seq && o.op === 'slash')
+      if (cmd) return { ...base, outgoing: base.outgoing.filter(o => o !== cmd),
+        items: [...base.items, { kind: 'command', key: nextKey('c'), text: cmd.text ?? '/', output: '', at: env.ts, problem }] }
+      // A refused command never ran (5.2), so a refused prompt can be sent again (#6366).
       return { ...base, outgoing: base.outgoing.map(o => o.seq === b.ref!.seq
-        ? { ...o, state: 'refused', problem: refusalText(b.code, b.message) } : o) }
+        ? { ...o, state: 'refused', problem, resendable: o.op === 'prompt', unsure: false } : o) }
     }
     case 'bye':
       return { ...base, ended: { reason: (env.body as ByeBody).reason ?? 'harness_ended' } }
+    case 'history_page':
+      return applyHistoryPage(base, env, myDeviceId)
+    case 'commands':
+      return applyCommands(base, env)
     case 'pair_result': {
       // This device's own pairing is handled by the pairing screen (usePairing). Here, tell
       // the reader when the laptop accepted another device, so a pairing they didn't make shows.
@@ -301,6 +471,63 @@ function applyEvent(s: SessionState, env: Envelope, myDeviceId: string | null): 
   }
 }
 
+/**
+ * The harness took this device's answer (5.9.4, `ack` done, once AMP accepted it): its card shows
+ * it as answered until the question closes, and the transcript keeps a line saying so.
+ */
+function applyAnswered(s: SessionState, out: Outgoing, ts: number, seq: number): SessionState {
+  const q = s.questions.find(x => x.question_id === out.question_id)
+  const choice = out.text ?? ''
+  const where = q?.task_id != null ? ` on #${q.task_id}` : ''
+  const answered = q ? [...s.answered.filter(a => !sameAsking(q, a)), { question_id: q.question_id, asked_at_ms: q.asked_at_ms, choice, at: ts }] : s.answered
+  return {
+    ...s, answered,
+    outgoing: s.outgoing.filter(o => o.seq !== seq),
+    items: [...s.items, { kind: 'notice', key: nextKey('n'), level: 'info', code: 'answered', at: ts,
+      text: `You answered the question${where} from this device: ${choice.replace(/\s+/g, ' ').slice(0, 160)}` }],
+  }
+}
+
+/** The transcript a history page's events make on their own (6.6.1 types, plus the live tail). */
+function replay(events: ChatEvent[], ts: number, outgoing: Outgoing[]): SessionState {
+  let s: SessionState = { ...initialSessionState, outgoing }
+  for (const ev of Array.isArray(events) ? events : []) s = applyChat(s, ev, ts)
+  return s
+}
+
+/**
+ * A `history_page` (6.6.4, 6.6.5). Only this device's own pages count; another viewer's only
+ * advances the seq. The latest page (`through_seq` set) replaces the transcript and the live state
+ * it carries, older pages included, and keeps this browser's unanswered outgoing rows. An older
+ * page is prepended, but only when it continues from the cursor shown now: one that answers a
+ * request made before a re-snapshot is stale.
+ */
+function applyHistoryPage(s: SessionState, env: Envelope, myDeviceId: string | null): SessionState {
+  const b = env.body as HistoryPageBody
+  if (!myDeviceId || env.device_id !== myDeviceId || b?.ref?.device_id !== myDeviceId) return s
+  const h = s.history
+  const answered = b.ref.seq === h.pendingSeq
+  const settled = answered ? { loading: null, pendingSeq: null, error: null } : {}
+  const cursor = typeof b.cursor === 'string' ? b.cursor : null
+  const ts = typeof env.ts === 'number' ? env.ts : Date.now()
+  if (b.through_seq != null) {
+    const page = replay(b.events, ts, s.outgoing)
+    return {
+      ...s, items: page.items, outgoing: page.outgoing, running: page.running, runStartedAt: page.runStartedAt, queue: page.queue,
+      workers: page.workers, workersAt: page.workersAt, compaction: page.compaction, totals: page.totals,
+      // The latest page carries the open questions when there are any (6.6.4 item 3): none means none.
+      questions: page.questions, answered: s.answered.filter(a => page.questions.some(q => sameAsking(q, a))),
+      history: { ...h, ...settled, loaded: true, cursor, startReached: cursor === null, count: page.items.length },
+    }
+  }
+  if (!h.loaded || b.before == null || b.before !== h.cursor) return answered ? { ...s, history: { ...h, ...settled } } : s
+  const older = replay(b.events, ts, []).items
+  return {
+    ...s, items: [...older, ...s.items],
+    history: { ...h, ...settled, cursor, startReached: cursor === null, count: h.count + older.length },
+  }
+}
+
 export function sessionReducer(s: SessionState, a: SessionAction): SessionState {
   switch (a.type) {
     case 'event':
@@ -310,13 +537,14 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
       return { ...s, lastAppliedSeq: Math.max(s.lastAppliedSeq, a.seq) }
     case 'snapshot':
       // Snapshots restore the status bar; they never move lastAppliedSeq (5.7).
-      return a.env.op === 'hello' || a.env.op === 'status' ? applyHelloOrStatus(s, a.env) : s
+      return a.env.op === 'hello' || a.env.op === 'status' ? applyHelloOrStatus(s, a.env)
+        : a.env.op === 'commands' ? applyCommands(s, a.env) : s
     case 'relay': {
       const f = a.frame
       if (f.type === 'attached') return { ...s, online: f.online, connection: 'live' }
       if (f.type === 'online') return { ...s, online: true }
       if (f.type === 'offline') return { ...s, online: false, running: null, runStartedAt: null, compaction: null }
-      if (f.type === 'gap') return { ...s, items: [...s.items, { kind: 'gap', key: nextKey('g') }] }
+      if (f.type === 'gap') return { ...s, history: { ...s.history, wanted: true }, items: [...s.items, { kind: 'gap', key: nextKey('g') }] }
       if (f.type === 'ended') return { ...s, ended: { reason: f.reason } }
       return s
     }
@@ -331,11 +559,36 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
     case 'outgoing_update':
       return { ...s, outgoing: s.outgoing.map(o => o.seq === a.seq ? { ...o, ...a.patch } : o)
         .filter(o => !(o.seq === a.seq && a.patch.state === 'done' && o.op !== 'prompt')) }
+    case 'outgoing_remove':
+      return { ...s, outgoing: s.outgoing.filter(o => o.seq !== a.seq) }
     case 'outgoing_timeout':
       return { ...s, outgoing: s.outgoing.map(o => o.seq === a.seq && (o.state === 'sending' || o.state === 'forwarded')
         ? { ...o, state: 'no_answer', problem: 'No answer from the laptop.' } : o) }
     case 'ended':
       return { ...s, ended: { reason: a.reason } }
+    case 'seq_reset': {
+      // Resync as on events_dropped (5.7 step 8): nothing open before the reset is still going, and the
+      // new hello/status count even though their seqs are below the ones shown.
+      const items: TranscriptItem[] = s.items.map(it => {
+        if (it.kind === 'assistant' && !it.done) return { ...it, blocks: it.blocks.map(b => b.endedAt == null ? { ...b, endedAt: a.ts } : b) }
+        if (it.kind === 'tool' && !it.result && it.endedAt == null) return { ...it, endedAt: a.ts }
+        return it
+      })
+      return { ...s, items, running: null, runStartedAt: null, compaction: null, lastAppliedSeq: a.seq - 1, helloSeq: 0, statusSeq: 0, commandsSeq: 0,
+        history: { ...s.history, wanted: true } }
+    }
+    case 'history_wanted':
+      return { ...s, history: { ...s.history, wanted: true } }
+    case 'history_request':
+      return { ...s, history: { ...s.history, wanted: a.before === null ? false : s.history.wanted,
+        loading: a.before === null ? 'latest' : 'older', pendingSeq: a.seq, error: null } }
+    case 'local_command':
+      return { ...s, items: [...s.items, { kind: 'command', key: nextKey('c'), text: a.text, output: a.output, at: Date.now() }] }
+    case 'history_failed': {
+      const h = s.history
+      if (a.seq !== h.pendingSeq) return s
+      return { ...s, history: { ...h, loading: null, pendingSeq: null, error: { kind: h.loading ?? 'latest', text: a.problem } } }
+    }
   }
 }
 
@@ -382,6 +635,9 @@ export function endReasonText(reason: string, idleTimeoutS?: number | null): str
       : 'The session ended after its idle time without remote activity (your org sets it).',
     expired: 'The session reached the time limit your organization set.',
     killed: 'An admin ended this session.',
+    token_revoked: 'The agent token this session connected with was revoked.',
+    superseded: 'The agent restarted and opened a new session, which replaced this one.',
+    unproven: 'The session ended because the harness never proved its key after registering.',
   }
   return m[reason] ?? 'This session has ended.'
 }
@@ -399,6 +655,9 @@ export function endReasonLabel(reason: string | null | undefined): string {
     idle: 'Idle timeout',
     expired: 'Time limit',
     killed: 'Ended by an admin',
+    token_revoked: 'Agent token revoked',
+    superseded: 'Replaced by a new session',
+    unproven: 'Never verified',
   }
   return (reason && m[reason]) || 'Ended'
 }

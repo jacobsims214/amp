@@ -68,6 +68,21 @@ function setup(available = true, others: SessionSummary[] = [{ ...other }]) {
 }
 
 describe('Sessions page', () => {
+  it('puts a device waiting for approval above the live sessions (#6275)', async () => {
+    server.use(http.get('*/api/remote/device-requests', () => HttpResponse.json({ requests: [{
+      request_id: 'dr_1', state: 'pending', harness: { harness_id: 'h2', host: 'build-box', label: '' }, session_id: null, project: null,
+      device_id: 'dev1', device_fp_display: '7F3A 91C2 04BE D5E8', device_name: 'Safari on iPhone', user_agent: '',
+      created_at_ms: Date.now() - 30_000, expires_at_ms: Date.now() + 600_000,
+    }] })))
+    setup()
+    const card = await screen.findByTestId('device-request')
+    expect(card).toHaveTextContent('A new device wants to control build-box')
+    expect(within(card).getByTestId('device-key')).toHaveTextContent('7F3A 91C2 04BE D5E8')
+    const rows = await screen.findAllByTestId('session-row')
+    expect(card.compareDocumentPosition(rows[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    server.resetHandlers()
+  })
+
   it('is a top-level nav entry and lists every live session with its state', async () => {
     setup()
     const nav = screen.getByRole('complementary', { name: 'Main' })
@@ -93,6 +108,17 @@ describe('Sessions page', () => {
     expect(within(box).getByText('8F1D-02AA-71C3-9E40')).toBeInTheDocument()
     expect(screen.queryByText(/Ended sessions aren't listed/)).toBeNull()
     expect(screen.getByText(/Ended sessions stay listed for 7 days/)).toBeInTheDocument()
+  })
+
+  it('lists a session under its label with the host beside it, else under the host (#6354)', async () => {
+    setup(true, [{ ...other, host: 'bc6cf6ceccf4', label: 't6294-agent-container', mode: 'daemon' }, { ...legacy, label: '' }])
+    const rows = await screen.findAllByTestId('session-row')
+    const box = rows.find(r => within(r).queryByText('t6294-agent-container'))!
+    expect(within(box).getByRole('link', { name: 't6294-agent-container' })).toBeInTheDocument()
+    expect(within(box).getByTestId('session-host')).toHaveTextContent('bc6cf6ceccf4')
+    const plain = rows.find(r => within(r).queryByText('legacy-box'))!
+    expect(within(plain).getByRole('link', { name: 'legacy-box' })).toBeInTheDocument()
+    expect(within(plain).queryByTestId('session-host')).toBeNull()
   })
 
   it('shows the model, current ticket and paired devices of each session', async () => {

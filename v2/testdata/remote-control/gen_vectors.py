@@ -34,6 +34,8 @@ ALG = "ES256"
 SIG_PREFIX_ENVELOPE = b"amp-rc/1 envelope\n"
 SIG_PREFIX_PAIR = b"amp-rc/1 pair-request\n"
 SIG_PREFIX_TOKEN = b"amp-rc/1 token\n"
+SIG_PREFIX_DECISION = b"amp-rc/1 device-decision\n"
+SIG_PREFIX_RESULT = b"amp-rc/1 device-result\n"
 PAIRING_ID_PREFIX = b"amp-rc/1 pairing-id\n"
 HKDF_INFO_MAC = b"amp-rc/1 pair-mac"
 HKDF_INFO_SAS = b"amp-rc/1 sas"
@@ -1172,6 +1174,269 @@ def token_file():
     }
 
 
+# ---------------------------------------------------------------------------------------------
+# Keyboard device decisions (protocol.md 8.5.3, #6307)
+# ---------------------------------------------------------------------------------------------
+
+DECISION_PROOF_FIELDS = ["v", "alg", "request_id", "harness_id", "decision", "ts", "nonce", "sig"]
+DEVICE_REQUEST_ID = b64u(label_bytes("device request 1", 16))
+DEVICE_REQUEST_ID_OTHER = b64u(label_bytes("device request 2", 16))
+
+
+def decision_proof(signer: Key, *, decision="approve", request_id=DEVICE_REQUEST_ID, harness=HARNESS, ts=NOW_MS - 500,
+                   nonce_label="d1", v=VERSION, alg=ALG):
+    proof = {"v": v, "alg": alg, "request_id": request_id, "harness_id": harness.fp, "decision": decision, "ts": ts,
+             "nonce": nonce(nonce_label)}
+    proof["sig"] = b64u(signer.sign(SIG_PREFIX_DECISION + jcs(proof).encode("utf-8")))
+    return proof
+
+
+def check_decision(text: str, rx: dict) -> str:
+    """amp-api's keyboard-decision proof check, in the normative order of protocol.md 8.5.3, for a request
+    that exists and is the caller's (that 404 sits between the request_id check and wrong_harness)."""
+    if len(text.encode("utf-8")) > 8 * 1024:
+        return "too_large"
+    try:
+        body = strict_parse(text)
+    except (ValueError, Malformed):
+        return "malformed"
+    if not isinstance(body, dict) or set(body.keys()) != {"proof"}:
+        return "malformed"
+    p = body["proof"]
+    if not isinstance(p, dict) or set(p.keys()) != set(DECISION_PROOF_FIELDS):
+        return "malformed"
+    for k in DECISION_PROOF_FIELDS:
+        if k in ("v", "ts"):
+            if not isinstance(p[k], int) or isinstance(p[k], bool):
+                return "malformed"
+        elif not isinstance(p[k], str):
+            return "malformed"
+    if not NONCE_RE.match(p["nonce"]) or p["decision"] not in ("approve", "deny"):
+        return "malformed"
+    if p["v"] != VERSION:
+        return "unsupported_version"
+    if p["alg"] != ALG:
+        return "unsupported_alg"
+    if p["request_id"] != rx["path_request_id"]:
+        return "malformed"
+    if p["harness_id"] != rx["harness_id"]:
+        return "wrong_harness"
+    unsigned = {k: v for k, v in p.items() if k != "sig"}
+    try:
+        sig = b64u_dec(p["sig"])
+    except ValueError:
+        return "bad_signature"
+    if len(sig) != 64 or not verify(b64u_dec(rx["harness_pub"]), SIG_PREFIX_DECISION + jcs(unsigned).encode("utf-8"), sig):
+        return "bad_signature"
+    if abs(p["ts"] - rx["now_ms"]) > TS_WINDOW_MS:
+        return "stale_ts"
+    if p["nonce"] in rx["seen_nonces"]:
+        return "replayed_nonce"
+    return "ok"
+
+
+def device_decision_file():
+    rx = {"now_ms": NOW_MS, "path_request_id": DEVICE_REQUEST_ID, "harness_id": HARNESS.fp,
+          "harness_pub": b64u(HARNESS.pub_raw), "seen_nonces": []}
+    vectors = []
+
+    def add(name, proof_or_text, expect, note, **over):
+        text = proof_or_text if isinstance(proof_or_text, str) else json.dumps({"proof": proof_or_text}, separators=(", ", ": "))
+        r = dict(rx, **over)
+        got = check_decision(text, r)
+        if got != expect:
+            raise SystemExit("device_decision vector %s: got %s want %s" % (name, got, expect))
+        vectors.append({"name": name, "note": note, "receiver": r, "body": text, "expect": expect})
+
+    good = decision_proof(HARNESS)
+    deny = decision_proof(HARNESS, decision="deny", nonce_label="d2")
+    unsigned = {k: v for k, v in good.items() if k != "sig"}
+    add("valid_approve", good, "ok", "The owner typed y at the harness's keyboard; signed by the request's harness key.")
+    add("valid_approve_high_s", _high_s(good), "ok", "The same proof with s replaced by n - s: verifiers accept high-S.")
+    add("valid_deny", deny, "ok", "The owner typed N.")
+    add("valid_deny_high_s", _high_s(deny), "ok", "The deny proof with a high-S signature.")
+    add("malformed_extra_member", '{"proof": %s, "x": 1}' % json.dumps(good), "malformed", "A member besides proof.")
+    add("malformed_missing_decision", {k: v for k, v in good.items() if k != "decision"}, "malformed", "No decision.")
+    add("malformed_unknown_decision", decision_proof(HARNESS, decision="allow", nonce_label="d3"), "malformed",
+        "decision is neither approve nor deny.")
+    add("malformed_bad_nonce", decision_proof(HARNESS, nonce_label="d4") | {"nonce": "short"}, "malformed",
+        "The nonce isn't 16 bytes of b64u.")
+    add("malformed_float_ts", '{"proof": %s}' % json.dumps(good).replace('"ts": %d' % good["ts"], '"ts": %d.0' % good["ts"]),
+        "malformed", "ts written as a float (profile 3.3).")
+    add("unsupported_version", decision_proof(HARNESS, v=2, nonce_label="d5"), "unsupported_version", "v is 2.")
+    add("unsupported_alg", decision_proof(HARNESS, alg="EdDSA", nonce_label="d6"), "unsupported_alg", "alg isn't ES256.")
+    add("malformed_request_id_not_path", decision_proof(HARNESS, request_id=DEVICE_REQUEST_ID_OTHER, nonce_label="d7"),
+        "malformed", "A proof for another request than the one in the path (it can't be replayed onto another request).")
+    add("wrong_harness", decision_proof(HARNESS_OTHER, harness=HARNESS_OTHER, nonce_label="d8"), "wrong_harness",
+        "Another harness's own proof: the request belongs to HARNESS.")
+    add("bad_signature_other_key", decision_proof(HARNESS_OTHER, nonce_label="d9"), "bad_signature",
+        "Claims the request's harness_id but is signed by another harness's key (a leaked token without the key).")
+    add("bad_signature_token_prefix", unsigned | {"sig": b64u(HARNESS.sign(SIG_PREFIX_TOKEN + jcs(unsigned).encode("utf-8")))},
+        "bad_signature", "Signed under the token-refresh prefix, not the device-decision prefix (domain separation).")
+    add("bad_signature_flipped_decision", good | {"decision": "deny"}, "bad_signature",
+        "An approve proof whose decision was changed to deny after signing.")
+    add("stale_ts", decision_proof(HARNESS, ts=NOW_MS - 61_000, nonce_label="d10"), "stale_ts", "61 s old.")
+    add("stale_ts_future", decision_proof(HARNESS, ts=NOW_MS + 61_000, nonce_label="d11"), "stale_ts", "61 s ahead.")
+    add("replayed_nonce", good, "replayed_nonce", "A proof whose nonce amp-api already accepted for this harness within 120 s "
+        "(the cache 8.5.1's identity publish shares).", seen_nonces=[good["nonce"]])
+    return {
+        "description": "Keyboard device-decision proofs (protocol.md 8.5.3, #6307): the body of POST "
+        "/harness/v1/device-requests/:request_id/decision. Run each `body` through amp-api's proof check with `receiver` "
+        "(now_ms, the request_id in the path, the request's harness_id, that harness's registered key, the nonces seen for "
+        "it in the last 120 s) and expect `expect`. The request is taken to exist and to be the caller's (else 404 "
+        "not_found between the request_id check and wrong_harness). Signing input: \"amp-rc/1 device-decision\\n\" + "
+        "JCS(proof without sig).",
+        "signing_input": (SIG_PREFIX_DECISION + jcs(unsigned).encode("utf-8")).decode("utf-8"),
+        "vectors": vectors,
+    }
+
+
+# ---------------------------------------------------------------------------------------------
+# Device request results (protocol.md 8.5.3, #6322)
+# ---------------------------------------------------------------------------------------------
+
+RESULT_PROOF_FIELDS = ["v", "alg", "request_id", "harness_id", "result", "code", "pinned_until_ms", "ts", "nonce", "sig"]
+RESULT_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+PINNED_UNTIL_MS = NOW_MS + 30 * 24 * 3600 * 1000
+
+
+def result_proof(signer: Key, *, result="pinned", code=None, pinned_until_ms=PINNED_UNTIL_MS, request_id=DEVICE_REQUEST_ID,
+                 harness=HARNESS, ts=NOW_MS - 500, nonce_label="r1", v=VERSION, alg=ALG):
+    proof = {"v": v, "alg": alg, "request_id": request_id, "harness_id": harness.fp, "result": result, "code": code,
+             "pinned_until_ms": pinned_until_ms, "ts": ts, "nonce": nonce(nonce_label)}
+    proof["sig"] = b64u(signer.sign(SIG_PREFIX_RESULT + jcs(proof).encode("utf-8")))
+    return proof
+
+
+def _int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def check_result(text: str, rx: dict) -> str:
+    """amp-api's result proof check (protocol.md 8.5.3), in the same order as the decision proof's, for a request
+    that exists and is the caller's."""
+    if len(text.encode("utf-8")) > 8 * 1024:
+        return "too_large"
+    try:
+        body = strict_parse(text)
+    except (ValueError, Malformed):
+        return "malformed"
+    if not isinstance(body, dict) or set(body.keys()) != {"proof"}:
+        return "malformed"
+    p = body["proof"]
+    if not isinstance(p, dict) or set(p.keys()) != set(RESULT_PROOF_FIELDS):
+        return "malformed"
+    for k in ("v", "ts"):
+        if not _int(p[k]):
+            return "malformed"
+    for k in ("alg", "request_id", "harness_id", "result", "nonce", "sig"):
+        if not isinstance(p[k], str):
+            return "malformed"
+    if not NONCE_RE.match(p["nonce"]):
+        return "malformed"
+    if p["result"] == "pinned":
+        if p["code"] is not None or not _int(p["pinned_until_ms"]) or p["pinned_until_ms"] <= 0:
+            return "malformed"
+    elif p["result"] == "failed":
+        if not isinstance(p["code"], str) or not RESULT_CODE_RE.match(p["code"]) or p["pinned_until_ms"] is not None:
+            return "malformed"
+    else:
+        return "malformed"
+    if p["v"] != VERSION:
+        return "unsupported_version"
+    if p["alg"] != ALG:
+        return "unsupported_alg"
+    if p["request_id"] != rx["path_request_id"]:
+        return "malformed"
+    if p["harness_id"] != rx["harness_id"]:
+        return "wrong_harness"
+    unsigned = {k: v for k, v in p.items() if k != "sig"}
+    try:
+        sig = b64u_dec(p["sig"])
+    except ValueError:
+        return "bad_signature"
+    if len(sig) != 64 or not verify(b64u_dec(rx["harness_pub"]), SIG_PREFIX_RESULT + jcs(unsigned).encode("utf-8"), sig):
+        return "bad_signature"
+    if abs(p["ts"] - rx["now_ms"]) > TS_WINDOW_MS:
+        return "stale_ts"
+    if p["nonce"] in rx["seen_nonces"]:
+        return "replayed_nonce"
+    return "ok"
+
+
+def device_result_file():
+    rx = {"now_ms": NOW_MS, "path_request_id": DEVICE_REQUEST_ID, "harness_id": HARNESS.fp,
+          "harness_pub": b64u(HARNESS.pub_raw), "seen_nonces": []}
+    vectors = []
+
+    def add(name, proof_or_text, expect, note, **over):
+        text = proof_or_text if isinstance(proof_or_text, str) else json.dumps({"proof": proof_or_text}, separators=(", ", ": "))
+        r = dict(rx, **over)
+        got = check_result(text, r)
+        if got != expect:
+            raise SystemExit("device_result vector %s: got %s want %s" % (name, got, expect))
+        vectors.append({"name": name, "note": note, "receiver": r, "body": text, "expect": expect})
+
+    pinned = result_proof(HARNESS)
+    failed = result_proof(HARNESS, result="failed", code="wrong_user", pinned_until_ms=None, nonce_label="r2")
+    unsigned = {k: v for k, v in pinned.items() if k != "sig"}
+    decision_sig = b64u(HARNESS.sign(SIG_PREFIX_DECISION + jcs(unsigned).encode("utf-8")))
+    add("valid_pinned", pinned, "ok", "The harness pinned an approved device (7.8.5 step 8); signed by the request's harness key.")
+    add("valid_pinned_high_s", _high_s(pinned), "ok", "The same proof with s replaced by n - s: verifiers accept high-S.")
+    add("valid_failed", failed, "ok", "7.8.5 steps 1-7 failed with wrong_user (a 9.3 code).")
+    add("valid_failed_high_s", _high_s(failed), "ok", "The failed proof with a high-S signature.")
+    add("valid_failed_amp_approval_disabled",
+        result_proof(HARNESS, result="failed", code="amp_approval_disabled", pinned_until_ms=None, nonce_label="r3"), "ok",
+        "The harness's config says device_approval keyboard (7.8.4): it closes AMP requests as failed.")
+    add("malformed_extra_member", '{"proof": %s, "x": 1}' % json.dumps(pinned), "malformed", "A member besides proof.")
+    add("malformed_bare_body", json.dumps({"result": "failed", "code": "wrong_user", "pinned_until_ms": None}), "malformed",
+        "The old unsigned body (before #6322): no proof.")
+    add("malformed_missing_code", {k: v for k, v in pinned.items() if k != "code"}, "malformed",
+        "code left out instead of null: all 10 members are always present.")
+    add("malformed_unknown_result", result_proof(HARNESS, result="accepted", nonce_label="r4"), "malformed",
+        "result is neither pinned nor failed.")
+    add("malformed_pinned_with_code", result_proof(HARNESS, code="wrong_user", nonce_label="r5"), "malformed",
+        "A pinned result carries code null.")
+    add("malformed_pinned_without_until", result_proof(HARNESS, pinned_until_ms=None, nonce_label="r6"), "malformed",
+        "A pinned result carries pinned_until_ms.")
+    add("malformed_failed_without_code", result_proof(HARNESS, result="failed", pinned_until_ms=None, nonce_label="r7"),
+        "malformed", "A failed result needs its 9.3 code.")
+    add("malformed_failed_with_until", result_proof(HARNESS, result="failed", code="wrong_user", nonce_label="r8"),
+        "malformed", "A failed result carries pinned_until_ms null.")
+    add("malformed_failed_bad_code", result_proof(HARNESS, result="failed", code="Wrong User", pinned_until_ms=None,
+                                                  nonce_label="r9"), "malformed", "code isn't a 9.3-style code.")
+    add("malformed_bad_nonce", result_proof(HARNESS, nonce_label="r10") | {"nonce": "short"}, "malformed",
+        "The nonce isn't 16 bytes of b64u.")
+    add("unsupported_version", result_proof(HARNESS, v=2, nonce_label="r11"), "unsupported_version", "v is 2.")
+    add("unsupported_alg", result_proof(HARNESS, alg="EdDSA", nonce_label="r12"), "unsupported_alg", "alg isn't ES256.")
+    add("malformed_request_id_not_path", result_proof(HARNESS, request_id=DEVICE_REQUEST_ID_OTHER, nonce_label="r13"),
+        "malformed", "A proof for another request than the one in the path.")
+    add("wrong_harness", result_proof(HARNESS_OTHER, harness=HARNESS_OTHER, nonce_label="r14"), "wrong_harness",
+        "Another harness's own proof: the request belongs to HARNESS.")
+    add("bad_signature_other_key", result_proof(HARNESS_OTHER, nonce_label="r15"), "bad_signature",
+        "Claims the request's harness_id but is signed by another key (a leaked token without the harness key).")
+    add("bad_signature_decision_prefix", unsigned | {"sig": decision_sig}, "bad_signature",
+        "Signed under the device-decision prefix, not the device-result prefix (domain separation).")
+    add("bad_signature_pinned_to_failed",
+        pinned | {"result": "failed", "code": "wrong_user", "pinned_until_ms": None}, "bad_signature",
+        "A pinned proof changed to failed after signing.")
+    add("stale_ts", result_proof(HARNESS, ts=NOW_MS - 61_000, nonce_label="r16"), "stale_ts", "61 s old.")
+    add("stale_ts_future", result_proof(HARNESS, ts=NOW_MS + 61_000, nonce_label="r17"), "stale_ts", "61 s ahead.")
+    add("replayed_nonce", pinned, "replayed_nonce", "A proof whose nonce amp-api already accepted for this harness within "
+        "120 s (the per-harness cache 8.5.1 and the decision proof share).", seen_nonces=[pinned["nonce"]])
+    return {
+        "description": "Device request result proofs (protocol.md 8.5.3, #6322): the body of POST "
+        "/harness/v1/device-requests/:request_id/result. Run each `body` through amp-api's proof check with `receiver` "
+        "(now_ms, the request_id in the path, the request's harness_id, that harness's registered key, the nonces seen for "
+        "it in the last 120 s) and expect `expect`. The request is taken to exist and to be the caller's (else 404 "
+        "not_found between the request_id check and wrong_harness). Signing input: \"amp-rc/1 device-result\\n\" + "
+        "JCS(proof without sig). `signing_input` is valid_pinned's, byte for byte: a harness that signs that proof object "
+        "must produce exactly these bytes before ECDSA.",
+        "signing_input": (SIG_PREFIX_RESULT + jcs(unsigned).encode("utf-8")).decode("utf-8"),
+        "vectors": vectors,
+    }
+
+
 def generate() -> dict:
     files = {
         "keys.json": keys_file(),
@@ -1181,6 +1446,8 @@ def generate() -> dict:
         "events.json": events_file(),
         "pairing.json": pairing_file(),
         "token.json": token_file(),
+        "device_decision.json": device_decision_file(),
+        "device_result.json": device_result_file(),
     }
     gen = {"generator": "v2/testdata/remote-control/gen_vectors.py", "protocol": "v2/docs/remote-control/protocol.md", "protocol_version": VERSION}
     return {name: json.dumps(dict(_meta=gen, **body), indent=2, ensure_ascii=False) + "\n" for name, body in files.items()}

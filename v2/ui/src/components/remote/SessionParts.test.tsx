@@ -1,8 +1,9 @@
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { AmpConnectionBadge, Composer, WorkerChips } from './SessionParts'
+import { AmpConnectionBadge, Composer, TranscriptRow, WorkerChips } from './SessionParts'
 import type { AmpConnection, SessionStatus, WorkerInfo, WorkerState } from '../../remote/types'
+import type { TranscriptItem } from '../../remote/session'
 
 const NOW = 1_000_000_000_000
 
@@ -233,10 +234,12 @@ describe('AmpConnectionBadge: the phone dot still says what it means (#4960)', (
     expect(b).toHaveAccessibleName('AMP tools connected')
   })
 
-  it('keeps the phone layout exactly as the mockup drew it: the dot alone, the words from `sm` up', () => {
+  it('keeps the phone layout short: the AMP tag and the dot, the words from `sm` up', () => {
     badge({ state: 'slow', latency_ms: 812 })
     const b = screen.getByTestId('amp-connection')
-    expect(within(b).getByText('AMP')).toHaveClass('hidden', 'sm:inline')
+    // The tag shows at every width (#6360): a bare dot beside the presence pill read as a second
+    // presence dot on a phone.
+    expect(within(b).getByText('AMP')).not.toHaveClass('hidden')
     expect(within(b).getByText('slow 812 ms')).toHaveClass('hidden', 'sm:inline')
     // The dot is the one thing a phone shows, and it stays decorative: the name above is what speaks.
     const dot = b.querySelector('[aria-hidden="true"]')!
@@ -256,5 +259,69 @@ describe('AmpConnectionBadge: the phone dot still says what it means (#4960)', (
   it('renders nothing, and announces nothing, when the harness sends no connection', () => {
     const { container } = badge(null)
     expect(container).toBeEmptyDOMElement()
+  })
+})
+
+describe('Mobile layout and colour (#6263)', () => {
+  it('a user bubble is drawn in --bg on --ink, so it inverts with the theme (dark mode was white on white)', () => {
+    const item: TranscriptItem = { kind: 'user', key: 'u1', prompt_id: 'p1', text: 'hello', origin: 'local', device_id: null, device_name: null, at: 0 }
+    render(<TranscriptRow item={item} now={NOW} />)
+    const bubble = screen.getByText('hello')
+    expect(bubble).toHaveClass('bg-ink', 'text-bg')
+    expect(bubble).not.toHaveClass('text-on-ink')
+  })
+
+  it('the message box is 16px on a phone (no iOS focus zoom) and the dock clears the safe-area sides', () => {
+    render(<Composer disabled={false} disabledReason={null} busy={false} online onSend={() => {}} onStop={() => {}} />)
+    expect(screen.getByLabelText('Message')).toHaveClass('!text-[16px]', 'sm:!text-[14px]')
+    expect(screen.getByTestId('composer')).toHaveClass('px-safe-3', 'sm:px-safe-5')
+  })
+})
+
+describe('Attachments on a sent message (#6315)', () => {
+  const base: TranscriptItem = { kind: 'user', key: 'u1', prompt_id: 'p1', text: 'look at these', origin: 'remote', device_id: 'd1', device_name: 'Phone', at: 0 }
+
+  it('draws a chip per attachment under the bubble: name, size, and an image glyph only (no fetched thumbnail)', () => {
+    const item: TranscriptItem = { ...base, attachments: [
+      { upload_id: 'up1', name: 'screen.png', mime: 'image/png', size: 2048, image: true },
+      { upload_id: 'up2', name: 'notes.txt', mime: 'text/plain', size: 300, image: false },
+    ] }
+    render(<TranscriptRow item={item} now={NOW} />)
+    const chips = within(screen.getByRole('list', { name: 'Attachments' })).getAllByTestId('message-attachment')
+    expect(chips).toHaveLength(2)
+    expect(chips[0]).toHaveTextContent('screen.png')
+    expect(chips[0]).toHaveTextContent('2 KB · image')
+    expect(chips[0]).toHaveAttribute('data-image', 'true')
+    expect(chips[1]).toHaveTextContent('notes.txt')
+    expect(chips[1]).toHaveTextContent('300 B')
+    expect(screen.getByTestId('user-message').querySelector('img')).toBeNull()
+    expect(screen.getByText('look at these')).toBeInTheDocument()
+  })
+
+  it('draws no chips when the message has none (null, empty, or an older harness that omits the field)', () => {
+    for (const attachments of [undefined, null, []]) {
+      const { unmount } = render(<TranscriptRow item={{ ...base, attachments }} now={NOW} />)
+      expect(screen.queryByTestId('message-attachments')).toBeNull()
+      expect(screen.queryByTestId('message-attachment')).toBeNull()
+      unmount()
+    }
+  })
+
+  it('a files-only prompt shows the chips without an empty bubble', () => {
+    render(<TranscriptRow item={{ ...base, text: '', attachments: [{ upload_id: 'up1', name: 'a.pdf', mime: 'application/pdf', size: 5_000_000, image: false }] }} now={NOW} />)
+    expect(screen.getByTestId('message-attachment')).toHaveTextContent('4.8 MB')
+    expect(screen.getByTestId('user-message').querySelector('.bg-ink')).toBeNull()
+  })
+})
+
+describe('TranscriptRow: a refused slash command (#6340)', () => {
+  it('shows the command and the refusal in words, not as output', () => {
+    const item: TranscriptItem = { kind: 'command', key: 'c1', text: '/ticket abc', output: '', at: NOW,
+      problem: 'The laptop doesn\'t take that argument for this command.' }
+    render(<TranscriptRow item={item} now={NOW} />)
+    const row = screen.getByTestId('command-refused')
+    expect(row).toHaveTextContent('/ticket abc')
+    expect(row).toHaveTextContent('The laptop doesn\'t take that argument for this command.')
+    expect(screen.queryByTestId('command-output')).toBeNull()
   })
 })

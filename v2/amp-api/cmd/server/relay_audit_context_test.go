@@ -167,3 +167,77 @@ func auditByID(t *testing.T, e *relayEnv, action, session string, id int64) doma
 	t.Fatalf("no %s entry %d", action, id)
 	return domain.AuditEntry{}
 }
+
+// Every action protocol 12.4 says the relay records, with the detail members
+// the relay sends for it, is accepted by relay_record_audit as the relay's
+// role (AMP #6314); amp-api's own remote actions are not. A forwarded upload
+// is remote.upload {op, size} (migration 070), apart from remote.attach.
+func TestRelayRole_AuditSpecActions(t *testing.T) {
+	e := newRelayEnv(t, nil)
+	s := e.register(t, "alice")
+	_, dsn := relayRole(t, e.w.s.repo)
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	alice := e.w.alice.User.ID
+	record := func(actor, session any, action, details string) (int64, error) {
+		var id int64
+		err := conn.QueryRow(ctx, `SELECT audit_id FROM relay_record_audit($1, $2, $3, $4::jsonb, $5::jsonb)`,
+			actor, session, action, details, `{"client":"relay"}`).Scan(&id)
+		return id, err
+	}
+
+	dev := `"device_id":"dev-1","key_fp":"fp-1"`
+	accepted := []struct {
+		action  string
+		actor   any
+		session any
+		details string
+	}{
+		{domain.AuditRemoteEnable, alice, s.id, `{"op":"enable","auth":"oauth"}`},
+		{domain.AuditRemoteDisable, alice, s.id, `{"op":"end","reason":"disconnected"}`},
+		{domain.AuditRemoteDisable, nil, s.id, `{"op":"end","reason":"policy_off"}`},
+		{domain.AuditRemoteExpire, nil, s.id, `{"op":"end","reason":"idle"}`},
+		{domain.AuditRemotePair, alice, s.id, `{"op":"pair",` + dev + `}`},
+		{domain.AuditRemotePairReject, alice, s.id, `{"op":"pair",` + dev + `,"code":"rejected"}`},
+		{domain.AuditRemoteDeviceRevoke, alice, nil, `{"op":"revoke_all","devices":2,"sessions":1}`},
+		{domain.AuditRemoteDeviceRevoke, alice, nil, `{"op":"revoke_device","device_id":"dev-1","devices":1}`},
+		{domain.AuditRemoteAttach, alice, s.id, `{"op":"attach","channel":"ui"}`},
+		{domain.AuditRemoteDetach, alice, s.id, `{"op":"detach",` + dev + `}`},
+		{domain.AuditRemotePrompt, alice, s.id, `{"op":"prompt",` + dev + `,"len":12,"sha256":"abc"}`},
+		{domain.AuditRemoteStop, alice, s.id, `{"op":"stop",` + dev + `}`},
+		{domain.AuditRemoteRefused, alice, s.id, `{"op":"prompt",` + dev + `,"code":"stale_ts"}`},
+		{domain.AuditRemoteSlash, alice, s.id, `{"op":"slash",` + dev + `,"name":"compact"}`},
+		{domain.AuditRemoteAnswer, alice, s.id, `{"op":"answer",` + dev + `,"len":3}`},
+		{domain.AuditRemoteHistory, alice, s.id, `{"op":"history",` + dev + `,"before_present":false,"limit":200}`},
+		{domain.AuditRemoteUpload, alice, s.id, `{"op":"attach",` + dev + `,"size":1234}`},
+	}
+	for _, c := range accepted {
+		if _, err := record(c.actor, c.session, c.action, c.details); err != nil {
+			t.Errorf("%s %s: refused: %v", c.action, c.details, err)
+		}
+	}
+	id, err := record(alice, s.id, domain.AuditRemoteUpload, `{"op":"attach","size":99}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := auditByID(t, e, domain.AuditRemoteUpload, s.id, id); a.Details["size"] != float64(99) ||
+		a.Details["op"] != "attach" || a.Details["session_id"] != s.id || a.Client != domain.AuditClientRelay {
+		t.Fatalf("remote.upload entry: %+v", a)
+	}
+
+	// amp-api records these itself, never through the relay's function.
+	for _, action := range []string{domain.AuditRemotePolicySet, domain.AuditRemoteKill, "remote.device.request",
+		"remote.device.approve", "remote.device.deny", "agent_token.create", "agent_token.revoke"} {
+		if _, err := record(alice, s.id, action, `{}`); err == nil {
+			t.Errorf("%s: relay_record_audit accepted it", action)
+		}
+	}
+	// remote.upload is about a session like the other forwarded commands.
+	if _, err := record(alice, nil, domain.AuditRemoteUpload, `{"size":1}`); err == nil {
+		t.Error("remote.upload without a session was accepted")
+	}
+}

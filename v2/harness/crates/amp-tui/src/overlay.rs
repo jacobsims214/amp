@@ -624,6 +624,22 @@ impl Panel {
             .cloned()
     }
 
+    /// The open panel as plain text at `width` (#6266: a remote `slash` command's output): its
+    /// title, every row (not only the ones in view, and without the selection marker's colours)
+    /// and its note; no key hint, since the keys are the laptop's.
+    pub fn text(&self, width: usize) -> Option<String> {
+        let state = self.state()?;
+        let data = self.chrome.data();
+        let (rows, _, _) = layout(&state, data.as_ref(), &palette(), width.max(20));
+        let mut lines = vec![panel_title(&state, data.as_ref())];
+        lines.extend(rows.iter().map(|l| chrome::plain(l).trim_end().to_owned()));
+        if let Some((note, _)) = &state.note {
+            lines.push(String::new());
+            lines.push(note.clone());
+        }
+        Some(lines.join("\n").trim_end().to_owned())
+    }
+
     /// The component for the panel slot: the rows for the inside of a box ([`Self::titles`]).
     pub fn component(&self) -> Arc<dyn Component> {
         Arc::new(PanelView(self.clone()))

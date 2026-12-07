@@ -4,7 +4,8 @@
 //! harness_id`, every event envelope verified with the registered key (section 5.7 steps 1-7)
 //! and contiguous seqs (`409 seq_gap`), `410 session_ended` after the end. A test plays the
 //! browser by pushing frames (`command`, `pair_request`, `viewers`, `device_revoked`, `end`) onto
-//! the command stream.
+//! the command stream. It also serves amp-api's `/harness/v1/` (8.5, #6276): the harness
+//! identity and device requests, which a test adds and decides as the browser and the AMP UI.
 
 #![allow(
     clippy::result_large_err,
@@ -23,7 +24,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -46,6 +47,9 @@ pub struct MockOptions {
     pub heartbeat_interval_s: i64,
     /// Answer every register with this status and code (a disabled org, an old AMP).
     pub refuse_register: Option<(u16, &'static str)>,
+    /// A relay that predates agent tokens (13.1, #6278): register and refresh answer an `aat_`
+    /// token `401 unauthenticated`, while `/harness/v1/` (amp-api) still accepts it.
+    pub old_relay: bool,
 }
 
 impl Default for MockOptions {
@@ -58,6 +62,7 @@ impl Default for MockOptions {
             connect_token_ttl_ms: 15 * 60 * 1000,
             heartbeat_interval_s: 20,
             refuse_register: None,
+            old_relay: false,
         }
     }
 }
@@ -70,6 +75,11 @@ struct Session {
     proof_nonces: Vec<String>,
     events: Vec<Value>,
     accepted_through: i64,
+    /// The relay knows `accepted_through` (#6304): false after [`MockRelay::forget_accepted`]
+    /// (a relay restart): the token refresh answers null and the next batch is a new start.
+    seq_known: bool,
+    /// The register body's `mode` (12.6), `None` when it had none.
+    mode: Option<String>,
     stream: Option<mpsc::UnboundedSender<Bytes>>,
     streams_opened: u32,
     ended: Option<String>,
@@ -83,6 +93,10 @@ struct Inner {
     sessions: HashMap<String, Session>,
     last: Option<String>,
     requests: Vec<String>,
+    /// amp-api's harness records (8.5.1): the key and the last proof.
+    harnesses: HashMap<String, (Vec<u8>, Value)>,
+    device_requests: Vec<MockDeviceRequest>,
+    decision_nonces: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -99,6 +113,8 @@ struct App {
     gone: Arc<std::sync::atomic::AtomicBool>,
     /// Added to the mock's clock (a laptop whose clock is off, #2399).
     clock_offset_ms: Arc<std::sync::atomic::AtomicI64>,
+    /// amp-api serves no `/harness/v1/` (an AMP before #6251, 13.1).
+    harness_gone: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// While the relay is "down", answer as Envoy does with no amp-relay behind it: `503`, a text
@@ -225,7 +241,7 @@ async fn register(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Re
     if token.starts_with("amp_") {
         return err(403, "token_not_allowed", json!({}));
     }
-    if token != app.opts.oauth_token {
+    if token != app.opts.oauth_token || (app.opts.old_relay && token.starts_with("aat_")) {
         return err(401, "unauthenticated", json!({}));
     }
     if let Some((status, code)) = app.opts.refuse_register {
@@ -252,6 +268,8 @@ async fn register(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Re
                 harness_id,
                 harness_pub,
                 tokens: vec![connect.clone()],
+                seq_known: true,
+                mode: v["mode"].as_str().map(str::to_owned),
                 ..Session::default()
             },
         );
@@ -289,7 +307,7 @@ async fn refresh(
     if token.starts_with("amp_") {
         return err(403, "token_not_allowed", json!({}));
     }
-    if token != app.opts.oauth_token {
+    if token != app.opts.oauth_token || (app.opts.old_relay && token.starts_with("aat_")) {
         return err(401, "unauthenticated", json!({}));
     }
     let connect = format!("rct_{}", crypto::b64u(&crypto::random_bytes(32)));
@@ -332,10 +350,13 @@ async fn refresh(
         return err(status, code, extra);
     }
     s.tokens.push(connect.clone());
+    // #6304: null when the holder doesn't know it.
+    let accepted = s.seq_known.then_some(s.accepted_through);
     ok(
         200,
         json!({"connect_token": connect,
-               "connect_token_expires_at_ms": now_ms() + app.opts.connect_token_ttl_ms}),
+               "connect_token_expires_at_ms": now_ms() + app.opts.connect_token_ttl_ms,
+               "accepted_through": accepted}),
     )
 }
 
@@ -387,6 +408,12 @@ async fn events(
         for (i, env) in list.iter().enumerate() {
             let text = env.to_string();
             let seq = env.get("seq").and_then(Value::as_i64).unwrap_or(0);
+            // #6304: a holder that doesn't know the session's seq takes the first one as a
+            // new start (section 11).
+            if !s.seq_known {
+                s.seq_known = true;
+                s.accepted_through = seq - 1;
+            }
             if seq <= s.accepted_through {
                 continue; // a retry
             }
@@ -407,7 +434,7 @@ async fn events(
             );
             let op = env.get("op").and_then(Value::as_str).unwrap_or_default();
             let device_ok = env.get("device_id").is_some_and(Value::is_null)
-                || matches!(op, "ack" | "refused" | "pair_result");
+                || matches!(op, "ack" | "refused" | "pair_result" | "history_page");
             if verdict != "ok" || !device_ok {
                 let code = if verdict == "ok" {
                     "malformed"
@@ -508,6 +535,7 @@ impl MockRelay {
             html: Default::default(),
             gone: Default::default(),
             clock_offset_ms: Default::default(),
+            harness_gone: Default::default(),
         };
         let router = Router::new()
             .route("/relay/v1/sessions", post(register))
@@ -517,6 +545,19 @@ impl MockRelay {
             .route("/relay/v1/sessions/{id}/heartbeat", post(heartbeat))
             .route("/relay/v1/sessions/{id}/pairings", post(pairings))
             .route("/relay/v1/sessions/{id}", delete(end))
+            .route("/harness/v1/harnesses/{id}", put(harness_publish))
+            .route(
+                "/harness/v1/harnesses/{id}/device-requests",
+                get(harness_device_requests),
+            )
+            .route(
+                "/harness/v1/device-requests/{id}/decision",
+                post(harness_decision),
+            )
+            .route(
+                "/harness/v1/device-requests/{id}/result",
+                post(harness_result),
+            )
             .route_layer(axum::middleware::from_fn_with_state(app.clone(), proxy))
             .with_state(app.clone())
             .merge(extra);
@@ -659,6 +700,21 @@ impl MockRelay {
         self.with_last(|s| s.pairing.clone()).flatten()
     }
 
+    /// The relay forgets the last session's `accepted_through`, as after a relay restart or a
+    /// failover (#6304): the next token refresh answers `accepted_through: null`.
+    pub fn forget_accepted(&self) {
+        self.with_last(|s| s.seq_known = false);
+    }
+
+    /// The `mode` the session `id` was registered with (12.6).
+    pub fn session_mode(&self, id: &str) -> Option<String> {
+        self.app
+            .lock()
+            .sessions
+            .get(id)
+            .and_then(|s| s.mode.clone())
+    }
+
     /// The requests seen, by kind (`register`, `token`, `commands`, `delete`).
     pub fn requests(&self) -> Vec<String> {
         self.app.lock().requests.clone()
@@ -703,6 +759,380 @@ impl MockRelay {
         })
         .await;
         found
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// amp-api's `/harness/v1/` (protocol 8.5.1 and 8.5.3, #6276), on the same origin: the harness's
+// identity and its device requests. A test plays the browser (`add_device_request`) and the
+// owner in the AMP UI (`decide_device_request`).
+
+/// One device request as amp-api holds it (8.5.4).
+#[derive(Debug, Clone)]
+struct MockDeviceRequest {
+    request_id: String,
+    harness_id: String,
+    state: String,
+    user_id: i64,
+    email: String,
+    request: Value,
+    sig: String,
+    expires_at_ms: i64,
+    decided_via: Option<String>,
+    result_code: Option<String>,
+    pinned_until_ms: Option<i64>,
+}
+
+impl MockDeviceRequest {
+    fn row(&self) -> Value {
+        json!({
+            "request_id": self.request_id, "state": self.state, "user_id": self.user_id,
+            "user_email": self.email, "request": self.request, "sig": self.sig,
+            "user_agent": "Mozilla/5.0 (iPhone)", "created_at_ms": self.expires_at_ms - 600_000,
+            "expires_at_ms": self.expires_at_ms, "decided_via": self.decided_via,
+            "decided_at_ms": null,
+        })
+    }
+}
+
+/// `/harness/v1/` isn't served (13.1): the web app's catch-all answers.
+fn harness_gone(app: &App, what: &str) -> Option<Response> {
+    if !app.harness_gone.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    app.note(format!("harness_gone:{what}"));
+    Some(
+        (
+            StatusCode::NOT_FOUND,
+            [("content-type", "text/html")],
+            "<!doctype html><title>AMP</title>",
+        )
+            .into_response(),
+    )
+}
+
+fn harness_auth(app: &App, headers: &HeaderMap) -> Option<Response> {
+    let token = bearer(headers);
+    if token.starts_with("amp_") {
+        return Some(err(403, "token_not_allowed", json!({})));
+    }
+    (token != app.opts.oauth_token).then(|| err(401, "unauthenticated", json!({})))
+}
+
+async fn harness_publish(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = harness_gone(&app, "publish").or_else(|| harness_auth(&app, &headers)) {
+        return r;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return err(400, "malformed", json!({}));
+    };
+    let proof = &v["proof"];
+    if v.as_object().map(|o| o.len()) != Some(1)
+        || proof.as_object().map(|o| o.len()) != Some(11)
+        || proof["harness_id"] != id.as_str()
+    {
+        return err(400, "malformed", json!({}));
+    }
+    let Some(raw) = proof["harness_pub"].as_str().and_then(crypto::b64u_decode) else {
+        return err(400, "malformed", json!({}));
+    };
+    if crypto::fingerprint(&raw) != id {
+        return err(400, "malformed", json!({}));
+    }
+    let Ok(input) = envelope::prefixed_signing_input(envelope::HARNESS_PROOF_PREFIX, proof) else {
+        return err(400, "malformed", json!({}));
+    };
+    if !crypto::verify(&raw, &input, proof["sig"].as_str().unwrap_or_default()) {
+        return err(403, "bad_signature", json!({}));
+    }
+    if (proof["ts"].as_i64().unwrap_or(0) - now_ms()).abs() > 60_000 {
+        return err(400, "stale_ts", json!({"now_ms": now_ms()}));
+    }
+    {
+        let mut inner = app.lock();
+        inner.harnesses.insert(id.clone(), (raw, proof.clone()));
+        inner.requests.push("harness_publish".into());
+    }
+    app.changed.notify_waiters();
+    let now = now_ms();
+    ok(
+        200,
+        json!({"harness_id": id, "first_seen_at_ms": now, "last_seen_at_ms": now}),
+    )
+}
+
+async fn harness_device_requests(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(r) = harness_gone(&app, "device_requests").or_else(|| harness_auth(&app, &headers))
+    {
+        return r;
+    }
+    let now = now_ms();
+    let rows: Vec<Value> = {
+        let mut inner = app.lock();
+        if !inner.harnesses.contains_key(&id) {
+            return err(404, "not_found", json!({}));
+        }
+        inner.requests.push("device_requests".into());
+        for r in inner.device_requests.iter_mut() {
+            if matches!(r.state.as_str(), "pending" | "approved") && r.expires_at_ms <= now {
+                r.state = "expired".into();
+            }
+        }
+        inner
+            .device_requests
+            .iter()
+            .filter(|r| {
+                r.harness_id == id && matches!(r.state.as_str(), "pending" | "approved" | "denied")
+            })
+            .map(MockDeviceRequest::row)
+            .collect()
+    };
+    app.changed.notify_waiters();
+    ok(200, json!({"requests": rows}))
+}
+
+async fn harness_decision(
+    State(app): State<App>,
+    Path(rid): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = harness_gone(&app, "decision").or_else(|| harness_auth(&app, &headers)) {
+        return r;
+    }
+    let verdict = {
+        let mut inner = app.lock();
+        inner.requests.push("decision".into());
+        let Some(req) = inner
+            .device_requests
+            .iter()
+            .find(|r| r.request_id == rid)
+            .cloned()
+        else {
+            return err(404, "not_found", json!({}));
+        };
+        let Some((harness_pub, _)) = inner.harnesses.get(&req.harness_id).cloned() else {
+            return err(404, "not_found", json!({}));
+        };
+        let nonces = &mut inner.decision_nonces;
+        let code = envelope::check_device_decision(
+            &body,
+            envelope::DecisionReceiver {
+                now_ms: now_ms(),
+                path_request_id: &rid,
+                request_harness_id: &req.harness_id,
+                harness_pub: &harness_pub,
+                seen: &mut |n: &str| {
+                    let hit = nonces.iter().any(|x| x == n);
+                    nonces.push(n.to_owned());
+                    hit
+                },
+            },
+        );
+        if code != "ok" {
+            let status = if code == "bad_signature" { 403 } else { 400 };
+            return err(status, code, json!({}));
+        }
+        let decision =
+            serde_json::from_slice::<Value>(&body).unwrap_or_default()["proof"]["decision"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+        let Some(r) = inner
+            .device_requests
+            .iter_mut()
+            .find(|r| r.request_id == rid)
+        else {
+            return err(404, "not_found", json!({}));
+        };
+        if r.state != "pending" {
+            return err(409, "already_decided", json!({"state": r.state}));
+        }
+        r.state = if decision == "approve" {
+            "approved"
+        } else {
+            "denied"
+        }
+        .into();
+        r.decided_via = Some("keyboard".into());
+        r.state.clone()
+    };
+    app.hint(&rid);
+    ok(200, json!({"state": verdict}))
+}
+
+async fn harness_result(
+    State(app): State<App>,
+    Path(rid): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = harness_gone(&app, "result").or_else(|| harness_auth(&app, &headers)) {
+        return r;
+    }
+    let state = {
+        let mut inner = app.lock();
+        inner.requests.push("result".into());
+        // The harness-key proof (#6322), in the decision's order.
+        let Some(req) = inner
+            .device_requests
+            .iter()
+            .find(|r| r.request_id == rid)
+            .cloned()
+        else {
+            return err(404, "not_found", json!({}));
+        };
+        let Some((harness_pub, _)) = inner.harnesses.get(&req.harness_id).cloned() else {
+            return err(404, "not_found", json!({}));
+        };
+        let nonces = &mut inner.decision_nonces;
+        let code = super::device_approval::check_device_result(
+            &body,
+            envelope::DecisionReceiver {
+                now_ms: now_ms(),
+                path_request_id: &rid,
+                request_harness_id: &req.harness_id,
+                harness_pub: &harness_pub,
+                seen: &mut |n: &str| {
+                    let hit = nonces.iter().any(|x| x == n);
+                    nonces.push(n.to_owned());
+                    hit
+                },
+            },
+        );
+        if code != "ok" {
+            let status = if code == "bad_signature" { 403 } else { 400 };
+            return err(status, code, json!({}));
+        }
+        let v = serde_json::from_slice::<Value>(&body).unwrap_or_default()["proof"].clone();
+        let Some(r) = inner
+            .device_requests
+            .iter_mut()
+            .find(|r| r.request_id == rid)
+        else {
+            return err(404, "not_found", json!({}));
+        };
+        match (v["result"].as_str(), r.state.as_str()) {
+            (Some("pinned"), "approved") => {
+                r.state = "pinned".into();
+                r.pinned_until_ms = v["pinned_until_ms"].as_i64();
+            }
+            (Some("failed"), "pending" | "approved") => {
+                r.state = "failed".into();
+                r.result_code = v["code"].as_str().map(str::to_owned);
+            }
+            _ => return err(409, "already_decided", json!({"state": r.state})),
+        }
+        r.state.clone()
+    };
+    app.changed.notify_waiters();
+    ok(200, json!({"state": state}))
+}
+
+impl App {
+    /// `event: device_request {request_id}` on the latest session's command stream (7.8.3).
+    fn hint(&self, request_id: &str) {
+        let data = json!({"request_id": request_id}).to_string();
+        let mut inner = self.lock();
+        if let Some(id) = inner.last.clone()
+            && let Some(s) = inner.sessions.get_mut(&id)
+            && let Some(tx) = &s.stream
+        {
+            let _ = tx.send(frame("device_request", &data));
+        }
+        drop(inner);
+        self.changed.notify_waiters();
+    }
+}
+
+impl MockRelay {
+    /// A browser's device request (7.8.2, `{request, sig}` from
+    /// [`envelope::sign_device_request`]) as amp-api stores it for `user_id`, then the hint.
+    /// Returns the request id.
+    pub fn add_device_request(&self, signed: &Value, user_id: i64, email: &str) -> String {
+        let request = signed["request"].clone();
+        let rid = request["request_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        self.app.lock().device_requests.push(MockDeviceRequest {
+            request_id: rid.clone(),
+            harness_id: request["harness_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            state: "pending".into(),
+            user_id,
+            email: email.to_owned(),
+            sig: signed["sig"].as_str().unwrap_or_default().to_owned(),
+            request,
+            expires_at_ms: now_ms() + 600_000,
+            decided_via: None,
+            result_code: None,
+            pinned_until_ms: None,
+        });
+        self.app.hint(&rid);
+        rid
+    }
+
+    /// The owner approves (`true`) or denies in the AMP UI (8.5.2): compare-and-set on
+    /// `pending`, then the hint. `Err(state)` when it was already decided.
+    pub fn decide_device_request(&self, request_id: &str, approve: bool) -> Result<(), String> {
+        {
+            let mut inner = self.app.lock();
+            let r = inner
+                .device_requests
+                .iter_mut()
+                .find(|r| r.request_id == request_id)
+                .ok_or_else(|| "not_found".to_owned())?;
+            if r.state != "pending" {
+                return Err(r.state.clone());
+            }
+            r.state = if approve { "approved" } else { "denied" }.into();
+            r.decided_via = Some("ui".into());
+        }
+        self.app.hint(request_id);
+        Ok(())
+    }
+
+    /// A device request as amp-api holds it: `{state, decided_via, result_code,
+    /// pinned_until_ms}`.
+    pub fn device_request(&self, request_id: &str) -> Option<Value> {
+        self.app
+            .lock()
+            .device_requests
+            .iter()
+            .find(|r| r.request_id == request_id)
+            .map(|r| {
+                json!({"state": r.state, "decided_via": r.decided_via,
+                       "result_code": r.result_code, "pinned_until_ms": r.pinned_until_ms})
+            })
+    }
+
+    /// The harness identity amp-api holds for `harness_id` (the last proof published).
+    pub fn harness_record(&self, harness_id: &str) -> Option<Value> {
+        self.app
+            .lock()
+            .harnesses
+            .get(harness_id)
+            .map(|(_, proof)| proof.clone())
+    }
+
+    /// Takes `/harness/v1/` away (`true`, an AMP before #6251: the web app's HTML `404`) or
+    /// brings it back.
+    pub fn set_harness_v1_gone(&self, on: bool) {
+        self.app
+            .harness_gone
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

@@ -108,6 +108,7 @@
 //!   client, secret redaction, the local off switches and [`remote::RemoteLink`].
 //!
 //! Depends on amp-mcp and rpi-ai/agent/tools/harness, never on amp-tui.
+#![forbid(unsafe_code)]
 
 pub mod agent;
 pub mod approval;

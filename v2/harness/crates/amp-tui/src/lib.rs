@@ -55,6 +55,7 @@
 //!
 //! [`install_theme`] installs the AMP theme; call it before the shell is built. Components read
 //! [`theme::palette`] for AMP colours.
+#![forbid(unsafe_code)]
 
 pub mod amp_render;
 pub mod chrome;

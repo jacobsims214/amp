@@ -198,3 +198,79 @@ async fn the_token_env_variable_is_removed_and_pass_to_bash_is_honoured() {
         "{names:?}"
     );
 }
+
+/// #6278 (protocol.md 8.4.3): AMP_AGENT_TOKEN is the harness's AMP credential (the mock AMP takes
+/// only it, and AMP_TOKEN holds a wrong token), and it never reaches bash, not even when
+/// `[secrets] pass_to_bash` names it: `main` removed it from the environment at start.
+#[tokio::test]
+async fn the_agent_token_is_used_for_mcp_and_never_reaches_bash() {
+    const AGENT: &str = "aat_dummyAgentToken6278xxxxxxxxxxxxxxxxxxxxxxx";
+    let amp = spawn(MockAmp::new(), Some(AGENT)).await;
+    let dir = setup(
+        "bash-env-agent-token",
+        "[secrets]\npass_to_bash = [\"AMP_AGENT_TOKEN\", \"DUMMY_EXTRA_PROVIDER_KEY\"]\n",
+    );
+    let out = run_env(
+        &dir,
+        &amp.url,
+        "worker-backend",
+        &[],
+        &[
+            ("AMP_AGENT_TOKEN", AGENT),
+            ("AMP_TOKEN", "dummy-wrong-amp-token-6278"),
+        ],
+    )
+    .await;
+    let (text, names) = env_names(&out, true);
+    assert_absent(
+        &out,
+        &text,
+        &names,
+        &[
+            ("AMP_AGENT_TOKEN", AGENT),
+            ("AMP_TOKEN", "dummy-wrong-amp-token-6278"),
+            ("OPENROUTER_API_KEY", OPENROUTER),
+        ],
+    );
+    assert!(
+        !out.stderr.contains(AGENT),
+        "the agent token is in the harness's stderr"
+    );
+    // The other pass_to_bash entry still works.
+    assert!(
+        text.contains(&format!("DUMMY_EXTRA_PROVIDER_KEY={EXTRA}")),
+        "{names:?}"
+    );
+}
+
+/// #6278: a bad AMP_AGENT_TOKEN is a clear error naming the variable, never its value: one that
+/// isn't an agent token at all, and one AMP refuses (revoked, expired or mistyped).
+#[tokio::test]
+async fn a_bad_agent_token_is_a_clear_error() {
+    const AGENT: &str = "aat_dummyAgentToken6278xxxxxxxxxxxxxxxxxxxxxxx";
+    let amp = spawn(MockAmp::new(), Some(AGENT)).await;
+    let dir = setup("bash-env-bad-agent-token", "");
+    for (value, wants) in [
+        ("amp_notAnAgentToken6278", "is not an AMP agent token"),
+        (
+            "aat_revokedAgentToken6278xxxxxxxxxxxxxxxxxxxxx",
+            "refused the token in AMP_AGENT_TOKEN",
+        ),
+    ] {
+        let out = run_env(
+            &dir,
+            &amp.url,
+            "worker-backend",
+            &[],
+            &[("AMP_AGENT_TOKEN", value)],
+        )
+        .await;
+        assert_ne!(out.code, 0, "{value}: the run must fail");
+        assert!(out.stderr.contains(wants), "{value}: {}", out.stderr);
+        assert!(out.stderr.contains("AMP_AGENT_TOKEN"), "{}", out.stderr);
+        assert!(
+            !out.stderr.contains(value) && !out.stdout.contains(value),
+            "the token's value is in the output"
+        );
+    }
+}

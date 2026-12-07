@@ -56,8 +56,10 @@ import (
 	"github.com/simstech/amp-api/internal/service"
 )
 
-// schemaVersion is the amp-api migration the relay needs.
-const schemaVersion = "031_remote_no_default_limits"
+// schemaVersion is the amp-api migration the relay needs (relay.SchemaVersion,
+// the one place to raise it): the relay waits for it at startup and /ready
+// fails whenever the database is below it (AMP #6312).
+const schemaVersion = relay.SchemaVersion
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})).With("service", "amp-relay"))
@@ -151,6 +153,9 @@ func run() error {
 	svc.Remote = service.RemoteConfig{InstanceEnabled: true, AuthEnabled: true}
 
 	var draining atomic.Bool
+	// Readiness keeps checking the schema after startup: a rollback of
+	// amp-api's migrations under a newer relay takes it out of service.
+	schema := &relay.SchemaGate{Version: schemaVersion, Applied: repo.MigrationApplied}
 	srv := relayserver.New(svc, relayserver.Options{
 		Relay:       relay.Config{AppURL: appURL, Cluster: node},
 		HarnessAuth: harnessVerifier.Middleware,
@@ -163,7 +168,7 @@ func run() error {
 			case !node.Alive():
 				return errors.New("no database heartbeat")
 			}
-			return nil
+			return schema.Check()
 		},
 	})
 	go srv.Run(ctx)

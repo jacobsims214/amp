@@ -14,6 +14,7 @@
 //!   (#2236) and Streamable HTTP with headers, bearer and OAuth ([`external::http`], #2237).
 //!
 //! This crate must never depend on rpi (D1).
+#![forbid(unsafe_code)]
 
 mod catalog;
 mod client;
@@ -62,8 +63,10 @@ pub use keychain::{
 pub use protocol::{Era, ProtocolMode};
 pub use redact::{REDACTED, redact_url, redact_urls, scrub_values};
 pub use settings::{
-    Auth, DEFAULT_MCP_URL, ENV_CA_FILE, ENV_MCP_URL, ENV_PROTOCOL, ENV_TOKEN, ENV_WEB_URL,
-    FileConfig, Overrides, ServerSection, Settings, Source, StaticToken, default_config_path,
+    AGENT_TOKEN_PREFIX, Auth, DEFAULT_MCP_URL, ENV_AGENT_TOKEN, ENV_CA_FILE, ENV_MCP_URL,
+    ENV_PROTOCOL, ENV_TOKEN, ENV_WEB_URL, FileConfig, Overrides, ServerSection, Settings, Source,
+    StaticToken, agent_token_env, agent_token_label, default_config_path, install_agent_token,
+    is_agent_token,
 };
 
 /// The rmcp crate this client is built on, re-exported so downstream crates use the pinned version.

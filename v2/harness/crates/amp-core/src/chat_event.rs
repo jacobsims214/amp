@@ -43,13 +43,17 @@ pub const PREVIEW_CHARS: usize = 80;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatEvent {
     /// A prompt the person sent, from the laptop or a paired device. `text` carries no
-    /// `[remote: …]` tag: viewers render the origin from the fields.
+    /// `[remote: …]` tag and no `[attached: …]` lines: viewers render the origin and the
+    /// attachments from the fields.
     UserMessage {
         prompt_id: String,
         text: String,
         origin: Origin,
         device_id: Option<String>,
         device_name: Option<String>,
+        /// The uploads the prompt named (5.9.5, AMP #6316); `null` without (and in history).
+        #[serde(default)]
+        attachments: Option<Vec<crate::remote::envelope::AttachmentInfo>>,
     },
     /// The agent started working on a prompt.
     RunStart { run_id: String, prompt_id: String },
@@ -305,6 +309,30 @@ impl ChatEvent {
             origin: origin.origin(),
             device_id: origin.device_id(),
             device_name: origin.device_name(),
+            attachments: None,
+        }
+    }
+
+    /// This `user_message` listing `attachments` (5.9.5); an empty list stays `null`. Any
+    /// other event is returned as is.
+    pub fn with_attachments(self, list: Vec<crate::remote::envelope::AttachmentInfo>) -> Self {
+        match self {
+            Self::UserMessage {
+                prompt_id,
+                text,
+                origin,
+                device_id,
+                device_name,
+                ..
+            } => Self::UserMessage {
+                prompt_id,
+                text,
+                origin,
+                device_id,
+                device_name,
+                attachments: (!list.is_empty()).then_some(list),
+            },
+            other => other,
         }
     }
 
@@ -664,6 +692,144 @@ pub fn chat_events_from_session_text(text: &str) -> Vec<ChatEvent> {
         .collect()
 }
 
+/// One session-file entry as history (protocol 6.6.1): a saved user turn, assistant message or
+/// tool result, and the ChatEvents it maps to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// The entry's 0-based position among the file's `"kind":"entry"` lines.
+    pub index: u64,
+    /// When it was saved (Unix ms): the line's `timestamp`, else its message's, else the one
+    /// before it.
+    pub saved_ms: Option<i64>,
+    /// Its events, with history-only ids (`hm_<index>`, `hp_<index>`).
+    pub events: Vec<ChatEvent>,
+}
+
+/// The `[remote: <device name>] ` tag the chat puts before a remote turn's text (R-M16).
+fn strip_remote_tag(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("[remote: ")?;
+    let end = rest.find("] ")?;
+    let name = &rest[..end];
+    (!name.is_empty() && !name.contains('\n')).then(|| (name, &rest[end + 2..]))
+}
+
+/// The session file's text as history entries (protocol 6.6.1), oldest first. Each entry is
+/// mapped on its own, so its ids come from its position, never colliding with the live `msg_N`
+/// / `p_N`. A user turn tagged `[remote: X]` reads as remote from device X (`device_id` null).
+/// A tool call without a result yet has no `tool_end` here (replay's synthetic one is dropped).
+/// Entries that map to nothing (custom entries) are left out, but they still count for the
+/// indices.
+pub fn session_history_entries(text: &str) -> Vec<HistoryEntry> {
+    let mut out = Vec::new();
+    let mut index = 0u64;
+    let mut last_ms: Option<i64> = None;
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value["kind"] != "entry" {
+            continue;
+        }
+        let this = index;
+        index += 1;
+        let saved = value["timestamp"]
+            .as_i64()
+            .or_else(|| value["message"]["timestamp"].as_i64())
+            .or(last_ms);
+        last_ms = saved;
+        if value["type"] != "message" {
+            continue;
+        }
+        let tool_result = value["message"]["role"] == "toolResult";
+        let mut mapper = ChatMapper::replay();
+        let events: Vec<ChatEvent> = crate::worker_session::replay_text(line)
+            .iter()
+            .filter(|(_, e)| tool_result || !matches!(e, AgentEvent::ToolExecutionEnd { .. }))
+            .flat_map(|(_, e)| mapper.map(e))
+            .map(|e| history_ids(e, this))
+            .collect();
+        if !events.is_empty() {
+            out.push(HistoryEntry {
+                index: this,
+                saved_ms: saved,
+                events,
+            });
+        }
+    }
+    out
+}
+
+/// A replayed entry's event with the history-only ids of entry `index` (6.6.1).
+fn history_ids(event: ChatEvent, index: u64) -> ChatEvent {
+    let hm = || format!("hm_{index}");
+    match event {
+        ChatEvent::UserMessage { text, .. } => {
+            let prompt_id = format!("hp_{index}");
+            match strip_remote_tag(&text) {
+                Some((name, rest)) => {
+                    // A remote prompt's files are `attachments`, as live, not path lines.
+                    let (rest, list) = crate::remote::history::split_attached(rest);
+                    ChatEvent::UserMessage {
+                        prompt_id,
+                        text: rest.to_owned(),
+                        origin: Origin::Remote,
+                        device_id: None,
+                        device_name: Some(name.to_owned()),
+                        attachments: (!list.is_empty()).then_some(list),
+                    }
+                }
+                None => ChatEvent::user_message(prompt_id, &text, &PromptOrigin::Local),
+            }
+        }
+        ChatEvent::MessageStart {
+            model, provider, ..
+        } => ChatEvent::MessageStart {
+            message_id: hm(),
+            model,
+            provider,
+        },
+        ChatEvent::TextDelta { delta, .. } => ChatEvent::TextDelta {
+            message_id: hm(),
+            delta,
+        },
+        ChatEvent::ThinkingDelta { delta, .. } => ChatEvent::ThinkingDelta {
+            message_id: hm(),
+            delta,
+        },
+        ChatEvent::ToolStart {
+            tool_call_id,
+            name,
+            arguments_json,
+            truncated,
+            ..
+        } => ChatEvent::ToolStart {
+            message_id: hm(),
+            tool_call_id,
+            name,
+            arguments_json,
+            truncated,
+        },
+        ChatEvent::MessageEnd {
+            stop_reason,
+            error,
+            model,
+            provider,
+            usage,
+            error_summary,
+            ..
+        } => ChatEvent::MessageEnd {
+            message_id: hm(),
+            stop_reason,
+            error,
+            model,
+            provider,
+            usage,
+            error_summary,
+        },
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -747,7 +913,7 @@ mod tests {
         assert_eq!(
             v,
             json!({"type": "user_message", "prompt_id": "p_1", "text": "hi", "origin": "local",
-                   "device_id": null, "device_name": null})
+                   "device_id": null, "device_name": null, "attachments": null})
         );
         let remote = PromptOrigin::Remote {
             device_id: "dev".into(),
@@ -1071,6 +1237,57 @@ mod tests {
             ChatEvent::MessageEnd { usage, .. } => assert_eq!(usage.cost_usd_micros, 2),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #6258 (6.6.1): one history entry per saved message, ids from the entry's position, a
+    /// remote turn's tag read back as its origin, and no synthetic end for an unanswered call.
+    #[test]
+    fn a_session_file_becomes_history_entries() {
+        let text = [
+            r#"{"kind":"session","version":1}"#,
+            r#"{"kind":"entry","type":"message","timestamp":900,"message":{"kind":"user","role":"user","content":"go","timestamp":900}}"#,
+            r#"{"kind":"entry","type":"model_change","timestamp":950}"#,
+            r#"{"kind":"entry","type":"message","timestamp":2500,"message":{"kind":"assistant","role":"assistant","content":[{"type":"text","text":"on it"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}}],"api":"openai-completions","provider":"faux","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"tooluse","timestamp":1000}}"#,
+            r#"{"kind":"entry","type":"message","timestamp":3000,"message":{"kind":"tool_result","role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"ok"}],"details":null,"isError":false,"timestamp":3000}}"#,
+            r#"{"kind":"entry","type":"message","timestamp":4000,"message":{"kind":"user","role":"user","content":"[remote: Safari on iPhone] status?","timestamp":4000}}"#,
+            r#"{"kind":"entry","type":"message","timestamp":5000,"message":{"kind":"assistant","role":"assistant","content":[{"type":"toolCall","id":"c2","name":"bash","arguments":{}}],"api":"openai-completions","provider":"faux","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"tooluse","timestamp":4500}}"#,
+        ]
+        .join("\n");
+        let entries = session_history_entries(&text);
+        let indices: Vec<u64> = entries.iter().map(|e| e.index).collect();
+        // The model_change entry counts for the indices but maps to nothing.
+        assert_eq!(indices, [0, 2, 3, 4, 5]);
+        assert_eq!(entries[1].saved_ms, Some(2500));
+        assert_eq!(
+            entries[0].events,
+            [ChatEvent::user_message("hp_0", "go", &PromptOrigin::Local)]
+        );
+        let tags: Vec<&str> = entries[1].events.iter().map(ChatEvent::type_tag).collect();
+        assert_eq!(
+            tags,
+            ["message_start", "text_delta", "message_end", "tool_start"]
+        );
+        for e in &entries[1].events {
+            let v = serde_json::to_value(e).unwrap();
+            assert_eq!(v["message_id"], "hm_2", "{v}");
+        }
+        assert!(
+            matches!(&entries[2].events[..], [ChatEvent::ToolEnd { tool_call_id, .. }] if tool_call_id == "c1")
+        );
+        assert_eq!(
+            entries[3].events,
+            [ChatEvent::UserMessage {
+                prompt_id: "hp_4".into(),
+                text: "status?".into(),
+                origin: Origin::Remote,
+                device_id: None,
+                device_name: Some("Safari on iPhone".into()),
+                attachments: None,
+            }]
+        );
+        // c2 has no result yet: its tool_start, and no made-up tool_end.
+        let last: Vec<&str> = entries[4].events.iter().map(ChatEvent::type_tag).collect();
+        assert_eq!(last, ["message_start", "message_end", "tool_start"]);
     }
 
     #[test]

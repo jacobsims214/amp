@@ -118,6 +118,7 @@ data:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
                             {{- include "amp.relayHarnessRoutes" . | nindent 28 }}
+                            {{- include "amp.harnessApiRoutes" . | nindent 28 }}
                             {{- include "amp.inboundHookRoutes" . | nindent 28 }}
                             {{- include "amp.receiptUploadRoutes" . | nindent 28 }}
                             # ---- Public: the home page, and what the app needs to load and check
@@ -148,6 +149,21 @@ data:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
                             - match: { path: "/favicon.svg" }
+                              route: { cluster: ui }
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
+                            # PWA manifest and its icons (#6250, #6370): browsers fetch <link rel="manifest">
+                            # without cookies, so these must load signed out or the app is not installable.
+                            # Not /sw.js, /offline-shell.html or workbox-*.js: the service worker sends cookies.
+                            - match: { path: "/manifest.webmanifest" }
+                              route: { cluster: ui }
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
+                            - match: { prefix: "/icons/" }
                               route: { cluster: ui }
                               typed_per_filter_config:
                                 envoy.filters.http.ext_authz:
@@ -334,6 +350,7 @@ data:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
                             {{- include "amp.relayHarnessRoutes" . | nindent 28 }}
+                            {{- include "amp.harnessApiRoutes" . | nindent 28 }}
                             {{- include "amp.inboundHookRoutes" . | nindent 28 }}
                             {{- include "amp.receiptUploadRoutes" . | nindent 28 }}
                             # ---- Public: the home page, and what the app needs to load and check
@@ -364,6 +381,21 @@ data:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
                             - match: { path: "/favicon.svg" }
+                              route: { cluster: ui }
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
+                            # PWA manifest and its icons (#6250, #6370): browsers fetch <link rel="manifest">
+                            # without cookies, so these must load signed out or the app is not installable.
+                            # Not /sw.js, /offline-shell.html or workbox-*.js: the service worker sends cookies.
+                            - match: { path: "/manifest.webmanifest" }
+                              route: { cluster: ui }
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
+                            - match: { prefix: "/icons/" }
                               route: { cluster: ui }
                               typed_per_filter_config:
                                 envoy.filters.http.ext_authz:

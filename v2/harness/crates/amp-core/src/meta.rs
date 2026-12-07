@@ -601,6 +601,65 @@ pub struct Question {
     pub name: String,
     #[serde(default)]
     pub question: String,
+    /// The options the agent gave with `amp_block_task` (#6341); empty for a question asked in
+    /// words only, or from an AMP whose board doesn't carry them. A malformed list reads as none,
+    /// so it never costs the rest of the board.
+    #[serde(default, deserialize_with = "lenient")]
+    pub options: Vec<QuestionOption>,
+    /// The 0-based index of the recommended option, if any (malformed reads as none).
+    #[serde(default, deserialize_with = "lenient")]
+    pub recommended: Option<u32>,
+}
+
+/// One option of a ticket's question, as AMP's board gives it (`{label, consequence}`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub consequence: String,
+}
+
+/// Reads a field that AMP may give in a shape this harness doesn't know as its default instead
+/// of failing the whole value.
+fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
+impl Question {
+    /// This question as an item of the remote link's `questions` event (5.9.4): `tq_<id>`,
+    /// answerable, with its options (an empty consequence left out) and the recommended one.
+    /// [`crate::remote::envelope::QuestionItem::ticket`] keeps it within the caps.
+    pub fn remote_item(&self) -> crate::remote::envelope::QuestionItem {
+        use crate::remote::envelope::{QuestionItem, QuestionOption as Opt};
+        let options = self
+            .options
+            .iter()
+            .filter(|o| !o.label.trim().is_empty())
+            .map(|o| Opt {
+                label: o.label.clone(),
+                consequence: Some(o.consequence.clone()).filter(|c| !c.trim().is_empty()),
+            })
+            .collect::<Vec<_>>();
+        // A recommendation only stands when every option survived: an index into a list with a
+        // gap would point at the wrong one.
+        let recommended = self
+            .recommended
+            .filter(|_| options.len() == self.options.len());
+        QuestionItem::ticket(
+            format!("tq_{}", self.id),
+            self.id,
+            &self.name,
+            &self.question,
+            options,
+            recommended,
+            None,
+        )
+    }
 }
 
 /// An in-progress ticket on the board (who runs it).
@@ -2456,6 +2515,77 @@ mod tests {
         assert_eq!(s.due(&iv, c, t0 + Duration::from_secs(90)), Topics::BOARD);
     }
 
+    /// #6341: a question blocked with options reaches the remote `questions` event with them,
+    /// and the recommended one; a malformed list never costs the rest of the board.
+    #[test]
+    fn board_question_options_reach_the_remote_item() {
+        use crate::remote::envelope::{QuestionKind, QuestionOption as Opt};
+        let v = json!({
+            "ready_to_dispatch": [], "in_progress": [],
+            "questions": [
+                {"id": 2, "name": "RCT two", "question": "Ship it?",
+                 "options": [{"label": "Approve", "consequence": "goes out today"},
+                             {"label": "Reject", "consequence": ""}],
+                 "recommended": 0},
+                {"id": 3, "name": "words", "question": "Anything else?"},
+                {"id": 4, "name": "odd", "question": "Odd?", "options": "nope", "recommended": -1}
+            ],
+            "waiting": 0, "scheduled": 0, "completed": 0
+        });
+        let b = Board::from_compact(&v).unwrap();
+        assert_eq!(b.question, 3, "a malformed question still counts");
+
+        let item = b.questions[0].remote_item();
+        assert_eq!(item.question_id, "tq_2");
+        assert_eq!(item.kind, QuestionKind::TicketQuestion);
+        assert!(item.answerable);
+        assert_eq!(item.task_id, Some(2));
+        assert_eq!(item.text, "Ship it?");
+        assert_eq!(
+            item.options,
+            [
+                Opt {
+                    label: "Approve".into(),
+                    consequence: Some("goes out today".into())
+                },
+                Opt {
+                    label: "Reject".into(),
+                    consequence: None
+                },
+            ]
+        );
+        assert_eq!(item.recommended, Some(0));
+        // The event's wire shape is what the UI's cleanQuestions reads.
+        let wire = serde_json::to_value(&item).unwrap();
+        assert_eq!(wire["options"][0]["label"], "Approve");
+        assert_eq!(wire["recommended"], 0);
+
+        for q in &b.questions[1..] {
+            let item = q.remote_item();
+            assert!(item.options.is_empty(), "{item:?}");
+            assert_eq!(item.recommended, None);
+        }
+
+        // A recommended index past the options is dropped, never sent.
+        let q = Question {
+            id: 5,
+            name: "n".into(),
+            question: "q".into(),
+            options: vec![
+                QuestionOption {
+                    label: "A".into(),
+                    consequence: String::new(),
+                },
+                QuestionOption {
+                    label: "B".into(),
+                    consequence: String::new(),
+                },
+            ],
+            recommended: Some(7),
+        };
+        assert_eq!(q.remote_item().recommended, None);
+    }
+
     #[test]
     fn board_from_compact_list_tasks() {
         let v = json!({
@@ -2483,6 +2613,7 @@ mod tests {
             (1, 2, 1, 1, 3, 9)
         );
         assert_eq!(b.questions[0].question, "Keychain or file?");
+        assert!(b.questions[0].options.is_empty());
         assert_eq!(b.in_progress_tickets.len(), 1);
         assert_eq!(
             b.in_progress_tickets[0].assigned_to.as_deref(),

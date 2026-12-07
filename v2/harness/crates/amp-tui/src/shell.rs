@@ -82,6 +82,7 @@ use std::{
 use amp_core::events::{RunEvent, Totals};
 use amp_core::meta::{MetaHandle, Topics};
 use amp_core::models::thinking_name;
+use amp_core::remote::{SlashOutcome, envelope::Code};
 use amp_core::supervisor::{DispatchMode, Supervisor};
 use amp_core::tickets::Status;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -497,6 +498,27 @@ fn worker_summaries(ends: &[amp_core::supervisor::LaunchEnd]) -> Option<String> 
 struct SecretEntry {
     args: String,
     buf: String,
+}
+
+/// A remote prompt's uploads on their way to the run (5.9.5, AMP #6316), and where the link
+/// hears which images the model got as a path only.
+struct RunAttachments {
+    list: Vec<amp_core::remote::uploads::PromptAttachment>,
+    reply: tokio::sync::oneshot::Sender<amp_core::remote::AttachedStart>,
+}
+
+/// What the transcript shows for a prompt with attachments: its text, then one
+/// `[attached: <name>]` line per file. Names only: the path is the model's (5.9.5).
+fn attached_display(text: &str, list: &[amp_core::remote::uploads::PromptAttachment]) -> String {
+    let lines: Vec<String> = list
+        .iter()
+        .map(|a| format!("[attached: {}]", a.info.name))
+        .collect();
+    if text.is_empty() {
+        lines.join("\n")
+    } else {
+        format!("{text}\n{}", lines.join("\n"))
+    }
 }
 
 /// A finished `prompt_text` call (`Err` also covers a run task that panicked).
@@ -1318,6 +1340,51 @@ struct BranchCompactions {
 /// restart, and counts only compactions that completed. The reason (manual vs automatic) is on
 /// the `step_attempt` record rpi writes after each entry; an entry without one counts as
 /// automatic.
+/// A remote `slash` command waiting for [`Shell::run_remote_commands`] (#6266).
+struct RemoteSlash {
+    name: String,
+    args: Option<String>,
+    device_name: String,
+    reply: tokio::sync::oneshot::Sender<SlashOutcome>,
+}
+
+/// A remote configuration command (`/model roles`, `/mcp`, `/agents`, `/skills`) whose reply is
+/// still to come: what it printed so far, and where its output goes.
+struct RemoteConfigWait {
+    command: String,
+    lines: Vec<String>,
+    reply: tokio::sync::oneshot::Sender<SlashOutcome>,
+}
+
+/// A remote command whose panel was still loading its AMP data when the command returned
+/// (`/plan`'s `amp_get_plan`, `/ticket <id>`'s ticket, #6339): the reply waits, bounded by
+/// `deadline`, for the data, then carries the loaded panel.
+struct RemotePanelWait {
+    /// The command, for the timeout note (`/plan`, `/ticket 1`).
+    command: String,
+    /// What the command printed before its panel.
+    lines: Vec<String>,
+    /// The panel the command opened; `/plan`'s result is filled in when it arrives.
+    state: PanelState,
+    /// The panel's text when the command returned (the `loading…` placeholder).
+    placeholder: String,
+    deadline: Instant,
+    reply: tokio::sync::oneshot::Sender<SlashOutcome>,
+}
+
+/// How long a remote command's reply waits for its panel's AMP data ([`RemotePanelWait`]):
+/// under the link's 30 s `SLASH_WAIT`, so the timeout note reaches the device.
+const REMOTE_PANEL_WAIT: Duration = Duration::from_secs(20);
+
+/// The width a panel is laid out at for a remote command's output.
+const REMOTE_PANEL_WIDTH: usize = 100;
+
+/// A remote command's captured lines as `ack.output`: `None` when it printed nothing.
+fn slash_output(lines: Vec<String>) -> Option<String> {
+    let text = lines.join("\n").trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
 async fn branch_compactions(harness: &AgentHarness) -> BranchCompactions {
     use rpi_harness::session::types::{
         BranchBounds, CompactionReason, EntryOrder, EntryQuery, LaneRecord, RecordQuery,
@@ -1524,6 +1591,18 @@ pub struct Shell {
     /// A slash command chosen in a configuration panel (Enter or a letter key), run by
     /// [`Shell::key`] / [`Shell::press`] (commands are async; the panel keys are not).
     pending_command: Option<String>,
+    /// Remote `slash` commands waiting for [`Shell::run_remote_commands`] (#6266): the link's
+    /// calls arrive in the synchronous [`Shell::poll`], and commands are async.
+    remote_slashes: std::collections::VecDeque<RemoteSlash>,
+    /// A remote `slash` command whose output is a configuration command's reply, still running.
+    remote_config: Option<RemoteConfigWait>,
+    /// Remote `slash` commands whose panel is still loading its AMP data (#6339).
+    remote_panels: Vec<RemotePanelWait>,
+    /// How long those wait ([`REMOTE_PANEL_WAIT`]; tests shorten it).
+    remote_panel_wait: Duration,
+    /// The `/…` text of the configuration command [`Shell::config_command`] last started, so a
+    /// remote command knows its output comes later.
+    config_launched: Option<String>,
     /// Until when the spinner line shows [`ESC_HINT`].
     esc_hint_until: Option<Instant>,
     /// Until when a second Ctrl+C on the empty editor quits ([`QUIT_HINT`]).
@@ -1704,6 +1783,11 @@ impl Shell {
                 config: None,
                 session_control: None,
                 pending_command: None,
+                remote_slashes: std::collections::VecDeque::new(),
+                remote_config: None,
+                remote_panels: Vec::new(),
+                remote_panel_wait: REMOTE_PANEL_WAIT,
+                config_launched: None,
                 esc_hint_until: None,
                 quit_hint_until: None,
                 ctrl_d_settle_until: None,
@@ -1792,11 +1876,37 @@ impl Shell {
         origin: amp_core::chat_event::PromptOrigin,
         prompt_id: Option<String>,
     ) -> bool {
+        self.send_prompt_attached(text, origin, prompt_id, None)
+    }
+
+    /// [`Shell::send_prompt_as`] for a remote prompt naming uploads (5.9.5, AMP #6316). Its text
+    /// may then be empty. The model gets the text, one `[attached: …]` line per file and, when
+    /// it takes image input, the images; the transcript and the feed's `user_message` show the
+    /// text only (the screen adds the file names, never their paths) and the feed lists the
+    /// attachments. False, and `attach.reply` dropped (`started: false`), when nothing starts.
+    fn send_prompt_attached(
+        &mut self,
+        text: &str,
+        origin: amp_core::chat_event::PromptOrigin,
+        prompt_id: Option<String>,
+        attach: Option<RunAttachments>,
+    ) -> bool {
         let text = text.trim();
+        let files = attach.as_ref().map_or(0, |a| a.list.len());
         // AMP #4301: nor while a reload runs (its policy swap would land inside the turn).
-        if text.is_empty() || self.running || self.compacting || self.reloading || self.switching {
+        if (text.is_empty() && files == 0)
+            || self.running
+            || self.compacting
+            || self.reloading
+            || self.switching
+        {
             return false;
         }
+        let shown = match &attach {
+            Some(a) if files > 0 => attached_display(text, &a.list),
+            _ => text.to_owned(),
+        };
+        let shown = shown.as_str();
         // #2376: a prompt from a paired device says so above its bubble. #2391 (L2): its text
         // came over the network, so escape sequences and invisible or bidi characters are
         // dropped from what shows here; the model gets the text as sent.
@@ -1807,11 +1917,11 @@ impl Shell {
                 };
                 let tag = format!("[remote: {}]", sanitize_for_terminal(device_name, 64));
                 self.view
-                    .add_user_tagged(&sanitize_text_for_terminal(text), Some(tag));
+                    .add_user_tagged(&sanitize_text_for_terminal(shown), Some(tag));
             }
-            amp_core::chat_event::PromptOrigin::Local => self.view.add_user_tagged(text, None),
+            amp_core::chat_event::PromptOrigin::Local => self.view.add_user_tagged(shown, None),
         }
-        self.start_run_as(text.to_owned(), origin, prompt_id);
+        self.start_run_with(text.to_owned(), origin, prompt_id, attach);
         true
     }
 
@@ -1858,6 +1968,7 @@ impl Shell {
                 .supervisor
                 .as_ref()
                 .map_or(0, |s| s.workers().len() as i64),
+            questions: remote_questions(meta.as_deref(), self.confirm.as_ref()),
             ..remote_status_more(meta.as_deref(), &self.info, &self.totals)
         };
         *cell.lock().unwrap_or_else(|e| e.into_inner()) = status;
@@ -1875,10 +1986,37 @@ impl Shell {
                 let started = self.send_prompt_as(&text, origin, Some(prompt_id));
                 let _ = reply.send(started);
             }
+            crate::remote::RemoteCall::StartAttached {
+                prompt_id,
+                text,
+                origin,
+                attachments,
+                reply,
+            } => {
+                // The run task replies once it has decided which images the model sees; a
+                // prompt that doesn't start drops `reply` (`started: false`).
+                self.send_prompt_attached(
+                    &text,
+                    origin,
+                    Some(prompt_id),
+                    Some(RunAttachments {
+                        list: attachments,
+                        reply,
+                    }),
+                );
+            }
             crate::remote::RemoteCall::Stop { reply } => {
                 // As Esc / `/abort`: the reply stops; what that does to the workers depends on
-                // the dispatch mode (AMP #2858).
-                if self.running {
+                // the dispatch mode (AMP #2858). While `/compact` runs it stops the compaction
+                // only, as Esc / `/stop` do (X1, protocol 5.9; AMP #6269).
+                if self.compacting {
+                    self.view.set_stopping(true);
+                    self.clear_esc_hint();
+                    let harness = Arc::clone(&self.harness);
+                    tokio::spawn(async move {
+                        let _ = harness.abort().await;
+                    });
+                } else if self.running {
                     self.warn_reply_stop();
                     self.view.set_stopping(true);
                     self.clear_esc_hint();
@@ -1892,8 +2030,244 @@ impl Shell {
                 }
                 let _ = reply.send(());
             }
+            crate::remote::RemoteCall::Slash {
+                name,
+                args,
+                device_name,
+                reply,
+            } => {
+                // Run by the next `run_remote_commands` (commands are async; `poll` is not).
+                self.remote_slashes.push_back(RemoteSlash {
+                    name,
+                    args,
+                    device_name,
+                    reply,
+                });
+            }
+            crate::remote::RemoteCall::Answer {
+                task_id,
+                answer,
+                device_name,
+                reply,
+            } => self.remote_answer(task_id, answer, device_name, reply),
         }
         self.refresh_remote_status();
+    }
+
+    /// Runs the remote `slash` commands the link handed over (5.9.2, #6266), in order. The
+    /// terminal loop (and the headless one) call it after every [`Shell::poll`]. Returns true when
+    /// one ran.
+    pub async fn run_remote_commands(&mut self) -> bool {
+        let mut ran = false;
+        while let Some(call) = self.remote_slashes.pop_front() {
+            Box::pin(self.remote_slash(call)).await;
+            ran = true;
+        }
+        if ran {
+            self.refresh_remote_status();
+        }
+        ran
+    }
+
+    /// One remote `slash` command, through the same [`Shell::command`] as typed: idle-only ones
+    /// are `busy` while a reply or a compaction runs; the TUI and every viewer get the
+    /// `remote_slash` notice; what it prints (notices, errors, the panel it opens) is captured
+    /// for the device's `ack.output` instead of drawn, and the panel the person had open stays.
+    async fn remote_slash(&mut self, call: RemoteSlash) {
+        let RemoteSlash {
+            name,
+            args,
+            device_name,
+            reply,
+        } = call;
+        let idle_only = amp_core::remote::envelope::slash_idle_only(&name, args.as_deref());
+        if (idle_only && (self.running || self.compacting)) || self.remote_config.is_some() {
+            let _ = reply.send(SlashOutcome::Refused(Code::Busy));
+            return;
+        }
+        let notice =
+            amp_core::remote::envelope::remote_slash_notice(&name, args.as_deref(), &device_name);
+        if let Some(text) = notice["text"].as_str() {
+            self.view.add_local_line(text, false);
+            self.view.feed_notice(
+                amp_core::chat_event::NoticeLevel::Info,
+                Some("remote_slash"),
+                text,
+            );
+        }
+        let arg = args.as_deref().map_or("", str::trim).to_owned();
+        let was_compacting = self.compacting;
+        self.config_launched = None;
+        let before = self.begin_capture();
+        let _ = self.command(&name, &arg).await;
+        let opened = self.view.panel().state();
+        let mut lines = self.end_capture(before);
+        if let Some(state) = opened.filter(|s| !self.panel_loaded(s)) {
+            // Its AMP data lands in a later `poll` (#6339): the output waits for it, bounded.
+            if let Some(placeholder) = lines.pop() {
+                let command = match arg.as_str() {
+                    "" => format!("/{name}"),
+                    a => format!("/{name} {a}"),
+                };
+                self.remote_panels.push(RemotePanelWait {
+                    command,
+                    lines,
+                    state,
+                    placeholder,
+                    deadline: Instant::now() + self.remote_panel_wait,
+                    reply,
+                });
+                return;
+            }
+        }
+        if let Some(command) = self.config_launched.take() {
+            // Its reply lands in a later `poll` (`ShellMsg::Config`): the output waits for it.
+            self.remote_config = Some(RemoteConfigWait {
+                command,
+                lines,
+                reply,
+            });
+            return;
+        }
+        let outcome = if self.compacting && !was_compacting {
+            SlashOutcome::Started
+        } else {
+            SlashOutcome::Done(slash_output(lines))
+        };
+        let _ = reply.send(outcome);
+    }
+
+    /// Starts capturing a remote command's output: the view keeps its notices, and the panel
+    /// slot is emptied so a panel the command opens can be taken as text. Returns the panel that
+    /// was open, for [`Self::end_capture`].
+    fn begin_capture(&mut self) -> Option<PanelState> {
+        let before = self.view.panel().state();
+        self.view.panel().close();
+        self.view.begin_capture();
+        before
+    }
+
+    /// The captured lines, the text of a panel the command opened last; the panel that was open
+    /// before (`before`) is put back.
+    fn end_capture(&mut self, before: Option<PanelState>) -> Vec<String> {
+        let mut lines = self.view.end_capture();
+        if let Some(text) = self.view.panel().text(REMOTE_PANEL_WIDTH) {
+            lines.push(text);
+        }
+        match before {
+            Some(state) => self.view.panel().open(state),
+            None => self.view.panel().close(),
+        }
+        lines
+    }
+
+    /// Whether a panel a remote command opened has its AMP data (#6339): `/plan`'s
+    /// `amp_get_plan` result, the `/ticket` panel's ticket (or the error reading it). Other
+    /// panels are complete when they open.
+    fn panel_loaded(&self, state: &PanelState) -> bool {
+        match state.kind {
+            PanelKind::Plan => state.plan.is_some(),
+            PanelKind::Ticket => {
+                let Some(meta) = &self.meta else {
+                    return true;
+                };
+                let m = meta.snapshot();
+                match m.ticket_id {
+                    None => true,
+                    Some(id) => {
+                        m.ticket.get().is_some_and(|t| t.id == id) || m.ticket.error.is_some()
+                    }
+                }
+            }
+            _ => true,
+        }
+    }
+
+    /// The text of `state` as a panel, without disturbing the panel the person has open.
+    fn panel_text_of(&mut self, state: PanelState) -> Option<String> {
+        let shown = self.view.panel().state();
+        self.view.panel().open(state);
+        let text = self.view.panel().text(REMOTE_PANEL_WIDTH);
+        match shown {
+            Some(s) => self.view.panel().open(s),
+            None => self.view.panel().close(),
+        }
+        text
+    }
+
+    /// Answers the remote commands whose panel data arrived (#6339), and those past their
+    /// deadline with the placeholder and a note saying it is still loading. Returns true when
+    /// one was answered.
+    fn settle_remote_panels(&mut self, now: Instant) -> bool {
+        if self.remote_panels.is_empty() {
+            return false;
+        }
+        let mut answered = false;
+        for wait in std::mem::take(&mut self.remote_panels) {
+            if wait.reply.is_closed() {
+                // The link stopped waiting (or the session ended).
+                continue;
+            }
+            let loaded = self.panel_loaded(&wait.state);
+            if !loaded && now < wait.deadline {
+                self.remote_panels.push(wait);
+                continue;
+            }
+            let RemotePanelWait {
+                command,
+                mut lines,
+                state,
+                placeholder,
+                reply,
+                ..
+            } = wait;
+            if loaded {
+                lines.push(self.panel_text_of(state).unwrap_or(placeholder));
+            } else {
+                lines.push(placeholder);
+                lines.push(format!(
+                    "(still loading from AMP after {} s; run {command} again in a moment)",
+                    self.remote_panel_wait.as_secs().max(1)
+                ));
+            }
+            let _ = reply.send(SlashOutcome::Done(slash_output(lines)));
+            answered = true;
+        }
+        answered
+    }
+
+    /// How long a remote `/plan` or `/ticket <id>` waits for its AMP data before it answers with
+    /// the `loading…` placeholder (default 20 s). For tests.
+    #[doc(hidden)]
+    pub fn set_remote_panel_wait(&mut self, wait: Duration) {
+        self.remote_panel_wait = wait;
+    }
+
+    /// A configuration command's reply: the waiting remote command's output when it is the one
+    /// a device ran, else shown as usual.
+    fn config_reply(&mut self, result: Result<ConfigReply, String>, command: String) {
+        let waiting = self
+            .remote_config
+            .as_ref()
+            .is_some_and(|w| w.command == command);
+        if !waiting {
+            self.apply_config(result, &command);
+            return;
+        }
+        let Some(wait) = self.remote_config.take() else {
+            return;
+        };
+        if wait.reply.is_closed() {
+            // The link stopped waiting (or the session ended): it shows here, as typed.
+            self.apply_config(result, &command);
+            return;
+        }
+        let before = self.begin_capture();
+        self.apply_config(result, &command);
+        let more = self.end_capture(before);
+        let mut lines = wait.lines;
+        lines.extend(more);
+        let _ = wait.reply.send(SlashOutcome::Done(slash_output(lines)));
     }
 
     /// Gives the chat its remote link for `/remote` (#2376), or why remote control can't be used
@@ -2371,6 +2745,10 @@ impl Shell {
         ));
         match (on.link, on.link_expires_at_ms) {
             (Some(url), Some(until)) if until > now => self.show_pairing_link(&url, until, now),
+            // #6347: a daemon opens no pairing window; AMP approves its devices.
+            _ if link.mode() == amp_core::remote::envelope::HarnessMode::Daemon => {
+                self.view.add_notice(crate::remote_ui::AMP_APPROVAL_HINT)
+            }
             _ => self
                 .view
                 .add_notice("No pairing link is open: /remote pair makes one."),
@@ -2489,7 +2867,12 @@ impl Shell {
                     ),
                 };
                 self.view.add_notice(&text);
-                self.show_pairing_link(&on.link, on.link_expires_at_ms, now);
+                match (on.link, on.link_expires_at_ms) {
+                    (Some(url), Some(until)) => self.show_pairing_link(&url, until, now),
+                    // #6347: a daemon opens no pairing window (7.6 step 13): no link, no QR
+                    // code and no "answer y here", only where its devices are approved.
+                    _ => self.view.add_notice(crate::remote_ui::AMP_APPROVAL_HINT),
+                }
             }
             RemoteReply::Enabled(Err(e)) => self.view.add_error(&format!("/remote: {}", e.message)),
             // The link says "Remote control is off." itself.
@@ -2521,6 +2904,9 @@ impl Shell {
                     amp_core::chat_event::NoticeLevel::Warn => self.view.add_warning(&text),
                     amp_core::chat_event::NoticeLevel::Error => self.view.add_error(&text),
                 },
+                crate::remote_ui::UiEvent::LocalLine(level, text) => self
+                    .view
+                    .add_local_line(&text, level != amp_core::chat_event::NoticeLevel::Info),
                 crate::remote_ui::UiEvent::Pairing => self.show_pairing_question(now),
                 crate::remote_ui::UiEvent::Badge(badge) => self.view.footer().set_badge(badge),
             }
@@ -3388,6 +3774,7 @@ impl Shell {
             format!("/{name} {arg}")
         };
         self.in_flight += 1;
+        self.config_launched = Some(command.clone());
         let tx = self.msgs_tx.clone();
         let job = control.run(name, arg);
         tokio::spawn(async move {
@@ -4401,6 +4788,16 @@ impl Shell {
         origin: amp_core::chat_event::PromptOrigin,
         prompt_id: Option<String>,
     ) {
+        self.start_run_with(prompt, origin, prompt_id, None);
+    }
+
+    fn start_run_with(
+        &mut self,
+        prompt: String,
+        origin: amp_core::chat_event::PromptOrigin,
+        prompt_id: Option<String>,
+        attach: Option<RunAttachments>,
+    ) {
         self.refresh_pending_plan();
         // A new turn: it says for itself whether it waits for approval when it ends (#2425).
         self.stop_approval_wait(None);
@@ -4416,12 +4813,18 @@ impl Shell {
         // can't cancel them.
         self.turn_live = self.live_tickets();
         self.prompts += 1;
+        // 5.9.5 (AMP #6316): the model gets one `[attached: …]` line per file after the text;
+        // the feed and the transcript don't.
+        let body = match &attach {
+            Some(a) => amp_core::remote::uploads::prompt_with_attachments(&prompt, &a.list),
+            None => prompt.clone(),
+        };
         // R-M16: the model sees where a remote turn came from; the feed shows the plain text.
         let model_text = match &origin {
             amp_core::chat_event::PromptOrigin::Remote { device_name, .. } => {
-                format!("[remote: {device_name}] {prompt}")
+                format!("[remote: {device_name}] {body}")
             }
-            amp_core::chat_event::PromptOrigin::Local => prompt.clone(),
+            amp_core::chat_event::PromptOrigin::Local => body,
         };
         // #2857: workers that ended since the last turn are delivered here, at the top of the turn
         // that starts now — and only here. Draining takes each end out of the supervisor's queue,
@@ -4434,12 +4837,14 @@ impl Shell {
         if self.view.feed().is_some() {
             let prompt_id = prompt_id.unwrap_or_else(|| format!("p_{}", self.prompts));
             let run_id = format!("run_{}", self.prompts);
-            self.view
-                .feed_push(amp_core::chat_event::ChatEvent::user_message(
-                    prompt_id.clone(),
-                    &prompt,
-                    &origin,
-                ));
+            let listed = attach
+                .as_ref()
+                .map(|a| a.list.iter().map(|f| f.info.clone()).collect())
+                .unwrap_or_default();
+            self.view.feed_push(
+                amp_core::chat_event::ChatEvent::user_message(prompt_id.clone(), &prompt, &origin)
+                    .with_attachments(listed),
+            );
             self.view
                 .feed_push(amp_core::chat_event::ChatEvent::RunStart {
                     run_id: run_id.clone(),
@@ -4452,9 +4857,23 @@ impl Shell {
         let harness = Arc::clone(&self.harness);
         let done = self.done_tx.clone();
         tokio::spawn(async move {
+            // 5.9.5 (AMP #6316): the images the model takes, decided against the model the run
+            // uses; the link hears which ones it got as a path only.
+            let images = match attach {
+                Some(RunAttachments { list, reply }) => {
+                    let model = harness.get_model().await.ok();
+                    let (images, not_shown) =
+                        crate::remote::model_images(model.as_ref(), &list).await;
+                    let _ = reply.send(amp_core::remote::AttachedStart {
+                        started: true,
+                        images_not_shown: not_shown,
+                    });
+                    images
+                }
+                None => Vec::new(),
+            };
             // The run gets its own task so a panic in it still reports back here.
-            let run =
-                tokio::spawn(async move { harness.prompt_text(&model_text, Vec::new()).await });
+            let run = tokio::spawn(async move { harness.prompt_text(&model_text, images).await });
             let result = match run.await {
                 Ok(Ok(r)) => Ok(r),
                 Ok(Err(e)) => Err(e.to_string()),
@@ -5774,6 +6193,44 @@ impl Shell {
         }
     }
 
+    /// A paired device's answer to ticket `task_id`'s question (5.9.4, #6272): sent with
+    /// `amp_answer_question` on the poller's connection, as `/questions` does, and the person at
+    /// the laptop is told which device answered. The answer itself isn't shown here.
+    fn remote_answer(
+        &mut self,
+        task_id: i64,
+        answer: String,
+        device_name: String,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        let Some(meta) = self.meta.clone() else {
+            let _ = reply.send(Err("this chat has no AMP connection".into()));
+            return;
+        };
+        let tx = self.msgs_tx.clone();
+        tokio::spawn(async move {
+            let result = meta
+                .call(
+                    "amp_answer_question",
+                    json!({"task_id": task_id, "answer": answer}),
+                    WRITE_TIMEOUT,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| crate::chrome::clean(&e));
+            let device = crate::chrome::clean(&device_name);
+            let (text, error) = match &result {
+                Ok(()) => (format!("answered #{task_id} from {device} (remote)"), false),
+                Err(e) => (
+                    format!("remote answer to #{task_id} from {device} failed: {e}"),
+                    true,
+                ),
+            };
+            let _ = tx.send(ShellMsg::Notice { text, error });
+            let _ = reply.send(result);
+        });
+    }
+
     /// Sends a confirmed answer with `amp_answer_question` on the poller's connection.
     fn send_answer(&mut self, ticket: i64, answer: String) {
         let Some(meta) = self.meta.clone() else {
@@ -5866,6 +6323,13 @@ impl Shell {
                 } => {
                     let current = self.meta.as_ref().and_then(|m| m.snapshot().project_id);
                     if current == Some(project_id) {
+                        // A remote `/plan` waiting for this read (#6339) gets it too.
+                        for wait in &mut self.remote_panels {
+                            if wait.state.kind == PanelKind::Plan && wait.state.plan.is_none() {
+                                wait.state.plan = Some(result.clone());
+                                wait.state.plan_blocked = blocked.clone();
+                            }
+                        }
                         self.view.panel().update(|s| {
                             if s.kind == PanelKind::Plan {
                                 s.plan = Some(result);
@@ -5910,7 +6374,7 @@ impl Shell {
                         self.refresh_remote_status();
                     }
                 }
-                ShellMsg::Config { result, command } => self.apply_config(result, &command),
+                ShellMsg::Config { result, command } => self.config_reply(result, command),
                 ShellMsg::RemoteDone(reply) => self.remote_done(reply),
                 ShellMsg::Sessions(listed) => self.apply_sessions(listed),
                 ShellMsg::Resumed(request, result) => {
@@ -5946,6 +6410,7 @@ impl Shell {
                 },
             }
         }
+        changed |= self.settle_remote_panels(Instant::now());
         self.refresh_remote_status();
         // The Done marker first (sync_meta), then let the finished ticket go.
         let synced = self.sync_meta();
@@ -7096,6 +7561,30 @@ fn clean_answer(text: &str) -> String {
 /// #2388: what the remote link's status carries besides the basics: the rest of the TUI's
 /// header (ticket name, state, epic › story, the AMP connection), footer (thinking, role, cwd,
 /// session tokens) and status line (board counts, plan approval).
+/// What is open for a person, for the link's `questions` event (5.9.4, #6272): a
+/// self-management confirm on screen first (local-only, no detail), then the project board's
+/// ticket questions (answerable, with the options and recommended one AMP's board carries,
+/// #6341).
+fn remote_questions(
+    meta: Option<&amp_core::meta::AmpMeta>,
+    confirm: Option<&PendingConfirm>,
+) -> Vec<amp_core::remote::envelope::QuestionItem> {
+    let mut items: Vec<_> = confirm
+        .filter(|c| !c.is_stale())
+        .map(|c| c.request.remote_question(None))
+        .into_iter()
+        .collect();
+    if let Some(board) = meta.and_then(|m| m.board.get()) {
+        items.extend(
+            board
+                .questions
+                .iter()
+                .map(amp_core::meta::Question::remote_item),
+        );
+    }
+    items
+}
+
 fn remote_status_more(
     meta: Option<&amp_core::meta::AmpMeta>,
     info: &ShellInfo,

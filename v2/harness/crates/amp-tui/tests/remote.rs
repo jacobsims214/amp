@@ -208,6 +208,7 @@ impl Rig {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             self.shell.poll();
+            self.shell.run_remote_commands().await;
             if cond(&self.mock) {
                 return true;
             }
@@ -266,6 +267,8 @@ impl Rig {
         assert!(
             enabled
                 .link
+                .as_deref()
+                .unwrap()
                 .starts_with("https://amp.example.test/sessions/rs_")
         );
         assert!(
@@ -273,7 +276,7 @@ impl Rig {
                 .await,
             "hello"
         );
-        let (secret, h) = pairing::parse_link_fragment(&enabled.link).unwrap();
+        let (secret, h) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
         assert_eq!(h, self.hid());
         assert_eq!(
             self.mock.pairing().unwrap().0,
@@ -855,7 +858,7 @@ async fn relay_end_pairing_no_and_refusals() {
         r.drive(WAIT, |m| m.events().iter().any(|e| e["op"] == "hello"))
             .await
     );
-    let (secret, _) = pairing::parse_link_fragment(&enabled.link).unwrap();
+    let (secret, _) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
     let device = KeyPair::generate();
     let msg = pairing::build_pair_request(&secret, &r.sid(), &r.hid(), &device, "Chrome", now_ms());
     assert!(
@@ -1109,11 +1112,11 @@ async fn local_only_ops_are_refused_and_slash_text_is_literal() {
         "set_tool_policy",
         "approve_plan",
         "approve_tool",
-        "answer",
+        // `answer` is an op now (#6272, `remote_answer_*` below).
         "set_model",
         "stop_worker",
         "cancel_queued",
-        "slash",
+        // `slash` is an op now (#6266, `remote_slash_commands_*` below); `command` never was.
         "command",
     ];
     for op in local_only {
@@ -1200,7 +1203,7 @@ async fn pairing_without_a_local_answer_pins_nothing() {
         r.drive(WAIT, |m| m.events().iter().any(|e| e["op"] == "hello"))
             .await
     );
-    let (secret, _) = pairing::parse_link_fragment(&enabled.link).unwrap();
+    let (secret, _) = pairing::parse_link_fragment(enabled.link.as_deref().unwrap()).unwrap();
     let device = KeyPair::generate();
     let msg = pairing::build_pair_request(&secret, &r.sid(), &r.hid(), &device, "Chrome", now_ms());
     assert!(r.mock.send_pair_request(msg, USER, "x@example.test"));
@@ -1976,4 +1979,456 @@ async fn a_long_outage_is_capped_and_the_page_resyncs() {
     );
     r.link.disable().await;
     assert_eq!(r.mock.ended().as_deref(), Some("harness_ended"));
+}
+
+/// #6266 (protocol 5.9.1-5.9.3): the harness advertises `slash` and sends `commands` right after
+/// `hello`; an allowlisted command runs through the shell's own handler with its output in
+/// `ack.output` and a `remote_slash` notice for everyone; local-only commands and forms, names off
+/// the allowlist and forms the table doesn't allow are refused with their codes, and nothing of
+/// them runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_slash_commands_run_or_are_refused() {
+    let opts = MockOptions::default();
+    let mut r = rig(opts.clone(), "slash", &opts.oauth_token).await;
+    let device = r.enable_and_pair().await;
+
+    // `hello.ops` has `slash`, and `commands` follows the hello.
+    let hello = r.hello();
+    assert!(
+        hello["body"]["ops"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("slash"))
+    );
+    let evs = r.mock.events();
+    let hello_at = evs.iter().position(|e| e["op"] == "hello").unwrap();
+    let commands_at = evs
+        .iter()
+        .position(|e| e["op"] == "commands")
+        .expect("a commands event");
+    assert!(commands_at > hello_at, "commands comes after hello");
+    let commands = &evs[commands_at]["body"];
+    let names: Vec<&str> = commands["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        envelope::REMOTE_SLASH_COMMANDS.to_vec(),
+        "the whole 5.9.3 allowlist"
+    );
+    assert!(
+        commands["local_only"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("connect"))
+    );
+    assert!(
+        commands["local_only"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("remote"))
+    );
+
+    let ack = |m: &MockRelay, seq: i64| {
+        m.events()
+            .into_iter()
+            .find(|e| e["op"] == "ack" && e["body"]["ref"]["seq"] == seq)
+    };
+    let refused = |m: &MockRelay, seq: i64| {
+        m.events()
+            .into_iter()
+            .find(|e| e["op"] == "refused" && e["body"]["ref"]["seq"] == seq)
+            .map(|e| e["body"]["code"].as_str().unwrap_or_default().to_owned())
+    };
+
+    // An allowed command runs: `/usage` prints, as typed, into `ack.output` only.
+    let mut seq = now_ms();
+    seq += 1;
+    let usage_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        seq,
+        "slash",
+        json!({"name": "usage", "args": null}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, usage_seq).is_some()).await,
+        "the /usage ack"
+    );
+    let a = ack(&r.mock, usage_seq).unwrap();
+    assert_eq!(a["device_id"], device.id());
+    assert_eq!(a["body"]["op"], "slash");
+    assert_eq!(a["body"]["result"], "done");
+    let output = a["body"]["output"].as_str().expect("usage prints");
+    assert!(output.contains("usage this session"), "{output}");
+    assert!(output.contains("tokens: input"), "{output}");
+    assert!(!output.contains('\u{1b}'), "no ANSI codes: {output:?}");
+    // Every viewer (and the TUI) learns what ran; the output itself is not a chat notice.
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| is_chat(e, "notice")
+            && e["body"]["code"] == "remote_slash"
+            && e["body"]["text"] == "/usage (from Safari on iPhone)"))
+            .await
+    );
+    assert_eq!(
+        r.count(|e| is_chat(e, "notice")
+            && e["body"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("usage this session"))),
+        0,
+        "the output goes to the device's ack only"
+    );
+
+    // A panel command answers with the panel as text, and the person's panel slot stays empty.
+    seq += 1;
+    let model_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        seq,
+        "slash",
+        json!({"name": "model", "args": null}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, model_seq).is_some()).await,
+        "/model ack"
+    );
+    let a = ack(&r.mock, model_seq).unwrap();
+    assert_eq!(a["body"]["result"], "done");
+    assert!(a["body"]["output"].as_str().is_some_and(|o| !o.is_empty()));
+    assert!(
+        !r.shell.view().panel().is_open(),
+        "no panel opened at the laptop"
+    );
+
+    // Refused, each with its code, and nothing ran.
+    let cases = [
+        (json!({"name": "connect", "args": null}), "local_only"),
+        (json!({"name": "remote", "args": "off"}), "local_only"),
+        (json!({"name": "quit", "args": null}), "local_only"),
+        (
+            json!({"name": "model", "args": "planner faux/x"}),
+            "local_only",
+        ),
+        (json!({"name": "mcp", "args": "restart amp"}), "local_only"),
+        (
+            json!({"name": "frobnicate", "args": null}),
+            "unknown_command",
+        ),
+        (json!({"name": "ticket", "args": "abc"}), "invalid_args"),
+        (json!({"name": "usage", "args": "now"}), "invalid_args"),
+    ];
+    let mut seqs = Vec::new();
+    for (body, _) in &cases {
+        seq += 1;
+        seqs.push(seq);
+        assert!(
+            r.mock
+                .send_command(&r.command(&device, seq, "slash", body.clone()))
+        );
+        let s = seq;
+        assert!(
+            r.drive(WAIT, |m| refused(m, s).is_some()).await,
+            "refused {body}"
+        );
+    }
+    for ((body, code), s) in cases.iter().zip(&seqs) {
+        assert_eq!(refused(&r.mock, *s).as_deref(), Some(*code), "{body}");
+        assert!(ack(&r.mock, *s).is_none(), "{body} has no ack");
+    }
+    assert_eq!(
+        r.count(|e| is_chat(e, "notice") && e["body"]["code"] == "remote_slash"),
+        2,
+        "only /usage and /model ran"
+    );
+    assert!(
+        r.link.is_on(),
+        "\"/remote off\" from a device changes nothing"
+    );
+    assert!(r.mock.ended().is_none());
+}
+
+/// Protocol 5.9 (AMP #6269): a remote `stop` while `/compact` runs stops the compaction, as Esc
+/// and `/stop` do: "compaction stopped", not an error, and no compaction entry is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_stop_during_compaction_stops_it() {
+    use rpi_harness::session::types::{Entry, EntryQuery};
+    let opts = MockOptions::default();
+    let mut r = rig(opts.clone(), "stop-compact", &opts.oauth_token).await;
+    let summary = (0..400)
+        .map(|i| format!("sum{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    r.script.set_responses(vec![
+        FauxStep::text("first answer"),
+        FauxStep::text(format!("SUMMARY-MARK {summary}")),
+    ]);
+    let device = r.enable_and_pair().await;
+
+    r.shell.submit("hello there").await;
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| is_chat(e, "run_end")))
+            .await,
+        "the first reply ends"
+    );
+    assert!(!r.shell.is_running());
+    r.shell.submit("/compact").await;
+    assert!(r.shell.is_compacting(), "/compact runs");
+    // Wait (bounded) until the summary's model call has taken its step and is streaming.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while r.script.pending_count() > 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never summarized");
+        r.drive(Duration::from_millis(10), |_| false).await;
+    }
+    r.drive(Duration::from_millis(50), |_| false).await;
+    assert!(r.shell.is_compacting(), "still summarizing");
+
+    let seq = now_ms() + 1;
+    assert!(
+        r.mock
+            .send_command(&r.command(&device, seq, "stop", json!({})))
+    );
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| e["op"] == "ack"
+            && e["body"]["ref"]["seq"] == seq
+            && e["body"]["op"] == "stop"
+            && e["body"]["result"] == "done"))
+            .await,
+        "the stop ack"
+    );
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while r.shell.is_compacting() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "remote stop never stopped the compaction"
+        );
+        r.drive(Duration::from_millis(20), |_| false).await;
+    }
+    let screen = r.shell.view().render_plain(100, 400).join("\n");
+    assert!(
+        screen.contains("compaction stopped — context unchanged"),
+        "{screen}"
+    );
+    assert!(!screen.contains("compaction failed"), "{screen}");
+    assert!(!screen.contains("compacted: ~"), "{screen}");
+    let compactions = r
+        .harness
+        .session()
+        .find_entries(&EntryQuery::default())
+        .await
+        .expect("entries")
+        .into_iter()
+        .filter(|e| matches!(e, Entry::Compaction(_)))
+        .count();
+    assert_eq!(compactions, 0, "nothing written");
+}
+
+/// #6272 (5.9.4), end to end through the TUI: the board's ticket questions are published in the
+/// `questions` event, a paired device's answer goes to AMP with `amp_answer_question` as
+/// `/questions` does, and an answer AMP refuses is `answer_failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_answer_goes_to_amp_and_drops_the_question() {
+    let opts = MockOptions::default();
+    let mut r = rig(opts.clone(), "answer", &opts.oauth_token).await;
+    let meta = amp_core::meta::MetaHandle::stub(
+        amp_tui::chrome::sample::meta(true),
+        Arc::new(|tool, args| match tool {
+            "amp_answer_question" if args["task_id"] == 2110 => {
+                Err("tools/call amp_answer_question: task 2110 is not blocked".into())
+            }
+            "amp_answer_question" => Ok(json!({"ok": true})),
+            other => Err(format!("{other}: not in the stub")),
+        }),
+    );
+    r.shell.set_meta(meta.clone());
+    let device = r.enable_and_pair().await;
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| is_chat(e, "questions")))
+            .await,
+        "{:?}",
+        r.mock.events()
+    );
+    let q = r
+        .mock
+        .events()
+        .into_iter()
+        .find(|e| is_chat(e, "questions"))
+        .unwrap();
+    let ids: Vec<&str> = q["body"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["question_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["tq_2107", "tq_2110"], "{q}");
+    assert_eq!(q["body"]["items"][0]["text"], "Overlay or inline?");
+    assert_eq!(q["body"]["items"][0]["answerable"], true);
+
+    let mut seq = now_ms();
+    seq += 1;
+    let ok_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        ok_seq,
+        "answer",
+        json!({"question_id": "tq_2107", "option": null, "text": "Overlay."}),
+    )));
+    seq += 1;
+    let bad_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        bad_seq,
+        "answer",
+        json!({"question_id": "tq_2110", "option": null, "text": "KB."}),
+    )));
+    let replied = |m: &MockRelay, s: i64| {
+        m.events()
+            .into_iter()
+            .find(|e| (e["op"] == "ack" || e["op"] == "refused") && e["body"]["ref"]["seq"] == s)
+    };
+    assert!(
+        r.drive(WAIT, |m| replied(m, ok_seq).is_some()
+            && replied(m, bad_seq).is_some())
+            .await,
+        "{:?}",
+        r.mock.events()
+    );
+    let ack = replied(&r.mock, ok_seq).unwrap();
+    assert_eq!(ack["op"], "ack", "{ack}");
+    assert_eq!(ack["body"]["result"], "done");
+    let refused = replied(&r.mock, bad_seq).unwrap();
+    assert_eq!(refused["body"]["code"], "answer_failed", "{refused}");
+    assert!(!refused.to_string().contains("KB."), "{refused}");
+    assert_eq!(
+        meta.stub_calls(),
+        vec![
+            (
+                "amp_answer_question".to_owned(),
+                json!({"task_id": 2107, "answer": "Overlay."})
+            ),
+            (
+                "amp_answer_question".to_owned(),
+                json!({"task_id": 2110, "answer": "KB."})
+            ),
+        ]
+    );
+    // The answered question leaves the snapshot for every viewer.
+    assert!(
+        r.drive(WAIT, |m| m.events().iter().any(|e| is_chat(e, "questions")
+            && e["body"]["items"].as_array().unwrap().len() == 1
+            && e["body"]["items"][0]["question_id"] == "tq_2110"))
+            .await,
+        "{:?}",
+        r.mock.events()
+    );
+}
+
+/// #6339: a remote `/plan` and `/ticket <id>` answer with the loaded panel, not the `loading…`
+/// line their AMP read shows until it lands in a later poll; a read that never lands is answered,
+/// bounded, with the placeholder and a note that it is still loading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_slash_plan_and_ticket_wait_for_their_amp_data() {
+    let opts = MockOptions::default();
+    let mut r = rig(opts.clone(), "slash-panels", &opts.oauth_token).await;
+    // A snapshot with no current ticket; the mock AMP answers `/plan`'s reads.
+    let meta = amp_core::meta::MetaHandle::stub(
+        amp_tui::chrome::sample::meta(false),
+        Arc::new(|tool, _args| match tool {
+            "amp_get_plan" => Ok(json!({"epics": [{
+                "id": 258,
+                "name": "E2E input parity",
+                "tickets": {},
+                "stories": [{"id": 760, "name": "Questions", "tickets": {}}],
+            }]})),
+            "amp_list_tasks" => Ok(json!({"tasks": []})),
+            other => Err(format!("{other}: not in the stub")),
+        }),
+    );
+    r.shell.set_meta(meta.clone());
+    let device = r.enable_and_pair().await;
+    let ack = |m: &MockRelay, seq: i64| {
+        m.events()
+            .into_iter()
+            .find(|e| e["op"] == "ack" && e["body"]["ref"]["seq"] == seq)
+    };
+    let output = |m: &MockRelay, seq: i64| {
+        let a = ack(m, seq).unwrap();
+        assert_eq!(a["body"]["result"], "done", "{a}");
+        a["body"]["output"].as_str().unwrap_or_default().to_owned()
+    };
+
+    // `/plan`: the plan tree, read after the command returned, is in the ack.
+    let mut seq = now_ms();
+    seq += 1;
+    let plan_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        plan_seq,
+        "slash",
+        json!({"name": "plan", "args": null}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, plan_seq).is_some()).await,
+        "/plan ack"
+    );
+    let plan = output(&r.mock, plan_seq);
+    assert!(plan.contains("E2E input parity"), "{plan}");
+    assert!(plan.contains("Questions"), "{plan}");
+    assert!(!plan.contains("loading the plan"), "{plan}");
+    assert!(!plan.contains("still loading"), "{plan}");
+    assert!(meta.stub_calls().iter().any(|(t, _)| t == "amp_get_plan"));
+
+    // `/ticket 2106`: the poller fetches the ticket a moment later; the ack waits for it.
+    seq += 1;
+    let ticket_seq = seq;
+    let poller = meta.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        poller.stub_update(|m| m.ticket = amp_tui::chrome::sample::meta(true).ticket);
+    });
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        ticket_seq,
+        "slash",
+        json!({"name": "ticket", "args": "2106"}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, ticket_seq).is_some()).await,
+        "/ticket ack"
+    );
+    let ticket = output(&r.mock, ticket_seq);
+    assert!(
+        ticket.contains("M3-3 Header and AMP status line"),
+        "{ticket}"
+    );
+    assert!(ticket.contains("state in_progress"), "{ticket}");
+    assert!(!ticket.contains("loading…"), "{ticket}");
+
+    // `/ticket 2999` never loads: the bounded wait answers with the placeholder and a note.
+    r.shell.set_remote_panel_wait(Duration::from_millis(300));
+    seq += 1;
+    let slow_seq = seq;
+    assert!(r.mock.send_command(&r.command(
+        &device,
+        slow_seq,
+        "slash",
+        json!({"name": "ticket", "args": "2999"}),
+    )));
+    assert!(
+        r.drive(WAIT, |m| ack(m, slow_seq).is_some()).await,
+        "the bounded /ticket ack"
+    );
+    let slow = output(&r.mock, slow_seq);
+    assert!(slow.contains("loading…"), "{slow}");
+    assert!(
+        slow.contains("still loading from AMP") && slow.contains("/ticket 2999"),
+        "{slow}"
+    );
+    assert!(
+        !r.shell.view().panel().is_open(),
+        "no panel opened at the laptop"
+    );
+    assert!(r.link.is_on());
 }

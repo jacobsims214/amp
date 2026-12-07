@@ -14,7 +14,7 @@
  * "—". A relay that predates #4898 also leaves out workers_running, which then shows "—" too.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { ChevronDown, ExternalLink, History, MonitorSmartphone, RefreshCw, ShieldOff, Unplug } from 'lucide-react'
+import { ChevronDown, ExternalLink, History, KeyRound, MonitorSmartphone, RefreshCw, ShieldOff, Unplug } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { PageHeader, Panel } from '../components/ui/PageHeader'
 import { ConfirmButton } from '../components/ui/ConfirmButton'
@@ -25,7 +25,10 @@ import { remoteAvailable, useRemote } from '../remote/remote-context'
 import type { SessionDevice, SessionSummary } from '../remote/types'
 import { ago, inTime } from '../remote/toolText'
 import { endReasonLabel, endReasonText } from '../remote/session'
+import { sessionHostAside, sessionName } from '../remote/sessionName'
 import { projectLink } from '../lib/projectLink'
+import { DeviceApprovalCards } from '../components/remote/DeviceApproval'
+import { RecentDevicesList } from '../components/remote/RecentDevicesBanner'
 
 const when = (ms: number) => new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
@@ -110,6 +113,9 @@ function SessionRow({ s, now, onDisconnect, busy }: { s: SessionSummary; now: nu
   const ended = isEnded(s)
   // A full page load (not client-side routing), so the session page gets its strict CSP header.
   const href = `/sessions/${encodeURIComponent(s.session_id)}`
+  // The label (AMP_HARNESS_LABEL) names the row when there is one, the host otherwise (#6354).
+  const name = sessionName(s)
+  const aside = sessionHostAside(s)
   return (
     <li className="px-3 sm:px-4 py-3 border-t border-line first:border-t-0 grid gap-2.5" data-testid={ended ? 'ended-session-row' : 'session-row'}>
       {/* The host and the actions share one line, so Open and Disconnect are visible targets with
@@ -119,9 +125,12 @@ function SessionRow({ s, now, onDisconnect, busy }: { s: SessionSummary; now: nu
         <MonitorSmartphone size={18} className={`${ended ? 'text-ink-3' : 'text-ink'} shrink-0`} aria-hidden="true" />
         <div className="min-w-0 flex-1 grid gap-0.5">
           {ended
-            ? <span className="text-[14.5px] font-semibold text-ink-2 truncate">{s.host}</span>
-            : <a href={href} className="text-[14.5px] font-semibold text-ink hover:underline truncate">{s.host}</a>}
-          <span className="text-[12px] text-ink-2 truncate">{s.project ? `${s.project.name} #${s.project.id}` : 'no project'}</span>
+            ? <span className="text-[14.5px] font-semibold text-ink-2 truncate">{name}</span>
+            : <a href={href} className="text-[14.5px] font-semibold text-ink hover:underline truncate">{name}</a>}
+          <span className="text-[12px] text-ink-2 truncate">
+            {aside && <span className="amp-num" data-testid="session-host">{aside} · </span>}
+            {s.project ? `${s.project.name} #${s.project.id}` : 'no project'}
+          </span>
         </div>
         {!ended && (
           <div className="flex items-center gap-1.5 shrink-0 [&_.amp-btn]:min-h-[40px] sm:[&_.amp-btn]:min-h-0 max-[359px]:w-full max-[359px]:order-last">
@@ -233,6 +242,7 @@ export function Sessions() {
         meta={<>Harness sessions you opened with <code className="font-mono">/remote</code>, in every project and org.</>}
         actions={<>
           <button type="button" className="amp-btn amp-btn-sm amp-btn-ghost" onClick={() => load()} aria-label="Refresh"><RefreshCw size={12} />Refresh</button>
+          <Link to="/settings/remote-control/agent-tokens" className="amp-btn amp-btn-sm amp-btn-ghost"><KeyRound size={12} />Agent tokens</Link>
           {!!live?.length && <ConfirmButton danger label="Revoke all" confirmLabel="End all and forget devices" icon={<ShieldOff size={12} />}
             busy={busy === 'all'} onConfirm={() => { revokeAll() }} />}
         </>} />
@@ -240,6 +250,8 @@ export function Sessions() {
       <div className="px-3 sm:px-7 py-4 sm:py-5 grid gap-4 max-w-[1100px]">
         {note && <p className="m-0 border-l-[3px] border-success bg-surface px-3 py-2 text-[13px] text-ink-2" role="status">{note}</p>}
         {error && <p className="m-0 border-l-[3px] border-danger bg-surface px-3 py-2 text-[13px] text-danger-ink" role="alert">{error}</p>}
+        {/* New devices waiting for your approval (protocol 7.8, #6275): first, since a phone is waiting on it. */}
+        <DeviceApprovalCards />
         <Panel label="Live" title={live == null ? 'Loading…' : live.length ? `${live.length} session${live.length === 1 ? '' : 's'}` : 'No live sessions'}
           right={live?.length ? <span>{online} online · {live.length - online} offline</span> : undefined}>
           {sessions == null && !error && <div className="flex justify-center py-8"><BandLoader label="Loading sessions" /></div>}
@@ -254,6 +266,8 @@ export function Sessions() {
         </Panel>
         {/* Ended sessions never share the live list: a week of history is one folded row (#4898). */}
         {!!ended.length && <EndedSessions sessions={ended} now={now} />}
+        {/* Devices approved through AMP in the last 7 days, with Revoke (#6319). */}
+        <RecentDevicesList />
         <p className="m-0 text-[12px] text-ink-3 max-w-[720px]">
           Ended sessions stay listed for 7 days. Disconnecting ends remote control; the session keeps running on the laptop.
         </p>

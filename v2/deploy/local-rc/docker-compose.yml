@@ -1,0 +1,434 @@
+# Local remote-control test env (epic 258, AMP #6244). DEV ONLY.
+#
+# One origin with sign-in ON, laid out like the Helm chart: Envoy in front,
+# ext_authz through oauth2-proxy, Dex for OIDC, amp-api, amp-relay,
+# amp-mcpoauth (so a harness can do its OAuth login), the UI, Postgres and
+# Valkey. Images are built from this repo (build context v2/). Typesense and
+# Ollama are left out: amp-api boots without them (KB search is then
+# unavailable; KB docs are still stored in Postgres).
+#
+# Host ports (all on 127.0.0.1 only; 8000 and 443 are taken on the dev Mac):
+#   18480  Envoy, the only browser/harness entry point: http://localhost:18480
+#            /            UI (sign in -> /oauth2/start -> Dex)
+#            /dex         Dex (issuer http://localhost:18480/dex)
+#            /mcp         amp-api MCP        /mcp-oauth   mcpoauth (DCR broker)
+#            /api         amp-api REST       /relay/, /api/sessions  amp-relay
+#            /harness/    amp-api MCP listener (harness API, bearer auth, no ext_authz)
+#   15480  Postgres (amp/amp, db amp), for debugging only
+# Nothing else is published. Inside the network: amp-api 3001/8000/3003,
+# amp-relay 3002/3003, dex 5556 (http) / 5557 (gRPC, plaintext), oauth2-proxy
+# 4180, mcpoauth 8091, ui 8080, valkey 6379.
+#
+# Sign-in (static Dex users, password "password" for both, see dex.yaml):
+#   admin@amp.local   global admin (BOOTSTRAP_ADMIN_EMAILS)
+#   member@amp.local  ordinary user
+# Dex then shows a "Grant Access" page (the offline_access scope); grant it.
+# A 500 "Invalid code_verifier" on /oauth2/callback means two sign-ins were
+# started in one browser: open /oauth2/start?rd=%2F again.
+#
+# Use "localhost", not 127.0.0.1, in the browser: the issuer, the oauth2-proxy
+# redirect URI and the relay's Origin check all name http://localhost:18480.
+#
+# Easiest: v2/deploy/local-rc/rc.sh up|seed|status|down|reset (seed turns
+# remote control on for a test org and prints the harness env). Or by hand,
+# from the repo root:
+#   docker compose -p amp-rc -f v2/deploy/local-rc/docker-compose.yml up -d --build
+#   docker compose -p amp-rc -f v2/deploy/local-rc/docker-compose.yml down        # keeps volumes
+# A harness on the Mac: MCP URL http://localhost:18480/mcp; remote control over
+# plain http needs AMP_HARNESS_REMOTE_INSECURE_LOOPBACK=1 (loopback only).
+# How-to: KB how-to/remote-control-local-env.md.
+
+name: amp-rc
+
+x-labels: &labels
+  amp.env: remote-control
+
+x-oidc-env: &oidc-env
+  OIDC_ISSUER_URL: http://localhost:18480/dex
+  OIDC_DISCOVERY_URL: http://dex:5556/dex
+  BOOTSTRAP_ADMIN_EMAILS: admin@amp.local
+  MCP_AUDIENCE: amp-mcp
+  REST_AUDIENCES: amp-ui
+  UI_CLIENT_ID: amp-ui
+  MCP_PUBLIC_URL: http://localhost:18480/mcp
+  # The web origin: links, and the relay's exact Origin check on browser POSTs.
+  APP_PUBLIC_URL: http://localhost:18480
+  # amp-api ends sessions on the relay with the relay's cluster token. Local
+  # value only (it must be long).
+  RELAY_CLUSTER_TOKEN: amp-rc-local-relay-cluster-token-0123456789abcdef
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    labels: *labels
+    environment:
+      POSTGRES_USER: amp
+      POSTGRES_PASSWORD: amp
+      POSTGRES_DB: amp
+    ports:
+      - "127.0.0.1:15480:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U amp"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    labels: *labels
+    volumes:
+      - valkeydata:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  dex:
+    image: ghcr.io/dexidp/dex:v2.42.0
+    labels: *labels
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    volumes:
+      - ./dex.yaml:/etc/dex/config.yaml:ro
+      - dex-data:/var/dex
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5556/dex/.well-known/openid-configuration"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  amp-api:
+    build:
+      context: ../..
+      dockerfile: amp-api/Dockerfile
+    image: amp-rc/amp-api:local
+    labels: *labels
+    environment:
+      <<: *oidc-env
+      DATABASE_URL: postgres://amp:amp@postgres:5432/amp?sslmode=disable
+      MCP_ADDR: :8000
+      API_ADDR: :3001
+      CLUSTER_ADDR: :3003
+      CLUSTER_ADVERTISE_ADDR: amp-api:3003
+      MCP_OAUTH_PUBLIC_URL: http://localhost:18480/mcp-oauth
+      MCP_ALLOWED_ORIGINS: http://localhost:18480
+      RELAY_ENABLED: "true"
+      REDIS_ADDR: valkey:6379
+      RECEIPT_DIR: /data/receipts
+    volumes:
+      - receipts:/data/receipts
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+      dex: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3001/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  # Same database and user as amp-api (the chart gives it its own role; the
+  # remote-dev override doesn't either). It waits for amp-api's migrations.
+  amp-relay:
+    build:
+      context: ../..
+      dockerfile: amp-api/Dockerfile.relay
+    image: amp-rc/amp-relay:local
+    labels: *labels
+    environment:
+      <<: *oidc-env
+      DATABASE_URL: postgres://amp:amp@postgres:5432/amp?sslmode=disable
+      RELAY_ADDR: :3002
+      CLUSTER_ADDR: :3003
+      CLUSTER_ADVERTISE_ADDR: amp-relay:3003
+    depends_on:
+      amp-api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3002/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # MCP OAuth broker: dynamic client registration for MCP clients (the
+  # harness's `amp-harness login`), backed by Dex's gRPC API.
+  mcpoauth:
+    build:
+      context: ../..
+      dockerfile: amp-api/Dockerfile.mcpoauth
+    image: amp-rc/amp-mcpoauth:local
+    labels: *labels
+    environment:
+      ADDR: :8091
+      MCP_OAUTH_PUBLIC_URL: http://localhost:18480/mcp-oauth
+      DEX_PUBLIC_URL: http://localhost:18480/dex
+      MCP_RESOURCE_URL: http://localhost:18480/mcp
+      MCP_AUDIENCE_CLIENT_ID: amp-mcp
+      DEX_GRPC_ADDR: dex:5557
+      DEX_GRPC_INSECURE: "true"
+    depends_on:
+      dex: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8091/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  ui:
+    build:
+      context: ../..
+      dockerfile: ui/Dockerfile
+    image: amp-rc/amp-ui:local
+    labels: *labels
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # Session cookie in the browser; Envoy asks it (/oauth2/auth) before every
+  # protected route and forwards the Dex token to amp-api / amp-relay.
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.7.1-alpine
+    labels: *labels
+    command:
+      - --provider=oidc
+      - --oidc-issuer-url=http://localhost:18480/dex
+      - --skip-oidc-discovery=true
+      - --login-url=http://localhost:18480/dex/auth
+      - --redeem-url=http://dex:5556/dex/token
+      - --oidc-jwks-url=http://dex:5556/dex/keys
+      - --redirect-url=http://localhost:18480/oauth2/callback
+      - --client-id=amp-ui
+      - --client-secret=amp-rc-local-ui-secret
+      # Local value only (32 bytes).
+      - --cookie-secret=amp-rc-local-cookie-secret-32byt
+      - --cookie-name=_amp_oauth2_proxy
+      - --cookie-secure=false
+      - --cookie-samesite=lax
+      - --email-domain=*
+      - --http-address=0.0.0.0:4180
+      - --upstream=static://200
+      - --pass-authorization-header=true
+      - --set-authorization-header=true
+      - --pass-access-token=true
+      - --skip-provider-button=true
+      - --silence-ping-logging=true
+      - --scope=openid email profile offline_access
+      - --cookie-refresh=1h
+      - --insecure-oidc-skip-nonce=false
+      - --code-challenge-method=S256
+    depends_on:
+      dex: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:4180/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  envoy:
+    image: envoyproxy/envoy:v1.31.10
+    labels: *labels
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "warn"]
+    configs:
+      - source: envoy
+        target: /etc/envoy/envoy.yaml
+    ports:
+      - "127.0.0.1:18480:8080"
+    depends_on:
+      amp-api: { condition: service_healthy }
+      amp-relay: { condition: service_healthy }
+      mcpoauth: { condition: service_healthy }
+      oauth2-proxy: { condition: service_healthy }
+      ui: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9901 && printf 'GET /ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q LIVE <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+# A fixed subnet: Docker's default address pools run out on a Mac with many
+# compose projects ("all predefined address pools have been fully subnetted"),
+# so amp-rc doesn't depend on them. Change it if it overlaps a network you use.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.248.80.0/24
+
+volumes:
+  pgdata:
+  valkeydata:
+  dex-data:
+  receipts:
+
+# Envoy's routes follow deploy/helm/amp/templates/envoy-configmap.yaml (the
+# plain-http listener) with relay.enabled. `$$` is a literal `$` for compose.
+configs:
+  envoy:
+    content: |
+      admin:
+        address:
+          socket_address: { address: 127.0.0.1, port_value: 9901 }
+      static_resources:
+        listeners:
+          - name: http_listener
+            address:
+              socket_address: { address: 0.0.0.0, port_value: 8080 }
+            filter_chains:
+              - filters:
+                  - name: envoy.filters.network.http_connection_manager
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                      stat_prefix: amp_http
+                      stream_idle_timeout: 3600s
+                      access_log:
+                        - name: envoy.access_loggers.stdout
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      route_config:
+                        name: amp_routes
+                        virtual_hosts:
+                          - name: amp
+                            domains: ["*"]
+                            routes:
+                              - match: { prefix: "/dex" }
+                                route: { cluster: dex_http }
+                                typed_per_filter_config: &noauth
+                                  envoy.filters.http.ext_authz:
+                                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                    disabled: true
+                              - match: { prefix: "/oauth2" }
+                                route: { cluster: oauth2_proxy }
+                                typed_per_filter_config: *noauth
+                              - match: { path: "/.well-known/oauth-protected-resource/mcp" }
+                                route: { cluster: mcp_oauth, prefix_rewrite: "/.well-known/oauth-protected-resource" }
+                                typed_per_filter_config: *noauth
+                              - match: { path: "/.well-known/oauth-protected-resource" }
+                                route: { cluster: mcp_oauth }
+                                typed_per_filter_config: *noauth
+                              - match: { path: "/.well-known/oauth-authorization-server/mcp-oauth" }
+                                route: { cluster: mcp_oauth, prefix_rewrite: "/.well-known/oauth-authorization-server" }
+                                typed_per_filter_config: *noauth
+                              - match: { path: "/mcp-oauth" }
+                                route: { cluster: mcp_oauth, prefix_rewrite: "/" }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/mcp-oauth/" }
+                                route: { cluster: mcp_oauth, prefix_rewrite: "/" }
+                                typed_per_filter_config: *noauth
+                              - match: { path: "/mcp" }
+                                route: { cluster: amp_api_mcp, prefix_rewrite: "/", timeout: 0s }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/mcp/" }
+                                route: { cluster: amp_api_mcp, prefix_rewrite: "/", timeout: 0s }
+                                typed_per_filter_config: *noauth
+                              # Relay, harness leg: the harness's bearer token is checked by amp-relay.
+                              - match: { safe_regex: { regex: "^/relay/v1/sessions/[^/]+/commands$$" } }
+                                route:
+                                  cluster: amp_relay
+                                  timeout: 0s
+                                  idle_timeout: 120s
+                                  max_stream_duration: { max_stream_duration: 43200s }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/relay/" }
+                                route: { cluster: amp_relay, timeout: 30s }
+                                typed_per_filter_config: *noauth
+                              # Harness API (#6251, #6313): amp-api's MCP listener checks the
+                              # harness's bearer (OAuth or aat_ agent token), so no ext_authz.
+                              - match: { prefix: "/harness/" }
+                                route: { cluster: amp_api_mcp, timeout: 30s }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/api/hooks/" }
+                                route: { cluster: amp_api_rest, timeout: 15s }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/api/receipt-uploads/" }
+                                route: { cluster: amp_api_rest, timeout: 3600s, idle_timeout: 120s }
+                                typed_per_filter_config: *noauth
+                              - match: { path: "/home" }
+                                redirect: { path_redirect: "/home/" }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/home/" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              - match: { path: "/" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/assets/" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              - match: { path: "/favicon.svg" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              # PWA manifest and icons load without cookies (#6370).
+                              - match: { path: "/manifest.webmanifest" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/icons/" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              # Behind the session from here on.
+                              - match: { path: "/api/events" }
+                                route: { cluster: amp_api_rest, timeout: 0s }
+                              # Relay, browser leg.
+                              - match: { safe_regex: { regex: "^/api/sessions/[^/]+/events$$" } }
+                                route:
+                                  cluster: amp_relay
+                                  timeout: 0s
+                                  idle_timeout: 120s
+                                  max_stream_duration: { max_stream_duration: 43200s }
+                              - match: { path: "/api/sessions" }
+                                route: { cluster: amp_relay, timeout: 30s }
+                              - match: { prefix: "/api/sessions/" }
+                                route: { cluster: amp_relay, timeout: 30s }
+                              - match: { prefix: "/api" }
+                                route: { cluster: amp_api_rest, timeout: 60s }
+                              - match: { prefix: "/" }
+                                route: { cluster: ui }
+                      http_filters:
+                        - name: envoy.filters.http.ext_authz
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                            transport_api_version: V3
+                            http_service:
+                              server_uri:
+                                uri: http://oauth2-proxy:4180
+                                cluster: oauth2_proxy
+                                timeout: 5s
+                              path_prefix: /oauth2/auth
+                              authorization_request:
+                                allowed_headers:
+                                  patterns:
+                                    - exact: cookie
+                                    - exact: authorization
+                              authorization_response:
+                                allowed_upstream_headers:
+                                  patterns:
+                                    - exact: authorization
+                                    - exact: x-auth-request-user
+                                    - exact: x-auth-request-email
+                                allowed_client_headers_on_success:
+                                  patterns:
+                                    - exact: set-cookie
+                            failure_mode_allow: false
+                        - name: envoy.filters.http.router
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+        clusters:
+          - { name: ui,           type: STRICT_DNS, load_assignment: { cluster_name: ui,           endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: ui,           port_value: 8080 } } } } ] } ] } }
+          - { name: amp_api_rest, type: STRICT_DNS, load_assignment: { cluster_name: amp_api_rest, endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: amp-api,      port_value: 3001 } } } } ] } ] } }
+          - { name: amp_api_mcp,  type: STRICT_DNS, load_assignment: { cluster_name: amp_api_mcp,  endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: amp-api,      port_value: 8000 } } } } ] } ] } }
+          - { name: amp_relay,    type: STRICT_DNS, load_assignment: { cluster_name: amp_relay,    endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: amp-relay,    port_value: 3002 } } } } ] } ] } }
+          - { name: mcp_oauth,    type: STRICT_DNS, load_assignment: { cluster_name: mcp_oauth,    endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: mcpoauth,     port_value: 8091 } } } } ] } ] } }
+          - { name: dex_http,     type: STRICT_DNS, load_assignment: { cluster_name: dex_http,     endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: dex,          port_value: 5556 } } } } ] } ] } }
+          - { name: oauth2_proxy, type: STRICT_DNS, load_assignment: { cluster_name: oauth2_proxy, endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: oauth2-proxy, port_value: 4180 } } } } ] } ] } }

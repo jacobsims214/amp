@@ -231,6 +231,17 @@ ampApi:
 # such as :8443, or a different public host).
 # Anything in front of Envoy (an ingress controller, a cloud LB) must not cut long SSE
 # streams either: see KB how-to/remote-control-local-test.md.
+# Remote control's harness API on amp-api (/harness/v1/, #6251): agent
+# tokens' harness identities and AMP device approval (protocol.md 8.4, 8.5).
+# harnessRoutes.enabled gives /harness/ its Envoy route to amp-api's MCP
+# listener, with ext_authz off (amp-api checks the harness's bearer token).
+# Off, /harness/ falls through to the web app and harnesses treat AMP device
+# approval as not available; link pairing still works.
+remoteControl:
+  harnessRoutes:
+    enabled: true
+    timeout: 30s
+
 relay:
   enabled: false
   image: amp-relay

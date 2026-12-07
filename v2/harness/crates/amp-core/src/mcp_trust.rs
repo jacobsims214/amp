@@ -814,7 +814,9 @@ pub fn check_repo_env(
     let refused: Vec<String> = server
         .env_reads()
         .into_iter()
-        .filter(|v| protected.contains(v) || v == amp_mcp::ENV_TOKEN)
+        .filter(|v| {
+            protected.contains(v) || v == amp_mcp::ENV_TOKEN || v == amp_mcp::ENV_AGENT_TOKEN
+        })
         .collect();
     if refused.is_empty() {
         return Ok(());

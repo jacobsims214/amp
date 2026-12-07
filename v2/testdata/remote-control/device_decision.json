@@ -1,0 +1,260 @@
+{
+  "_meta": {
+    "generator": "v2/testdata/remote-control/gen_vectors.py",
+    "protocol": "v2/docs/remote-control/protocol.md",
+    "protocol_version": 1
+  },
+  "description": "Keyboard device-decision proofs (protocol.md 8.5.3, #6307): the body of POST /harness/v1/device-requests/:request_id/decision. Run each `body` through amp-api's proof check with `receiver` (now_ms, the request_id in the path, the request's harness_id, that harness's registered key, the nonces seen for it in the last 120 s) and expect `expect`. The request is taken to exist and to be the caller's (else 404 not_found between the request_id check and wrong_harness). Signing input: \"amp-rc/1 device-decision\\n\" + JCS(proof without sig).",
+  "signing_input": "amp-rc/1 device-decision\n{\"alg\":\"ES256\",\"decision\":\"approve\",\"harness_id\":\"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\",\"nonce\":\"Z7EkDMNXpV0y5w_rRTY2Gg\",\"request_id\":\"33pW2_IFlS1aBqRWSJ8B2g\",\"ts\":1792948799500,\"v\":1}",
+  "vectors": [
+    {
+      "name": "valid_approve",
+      "note": "The owner typed y at the harness's keyboard; signed by the request's harness key.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"Z7EkDMNXpV0y5w_rRTY2Gg\", \"sig\": \"ctL4oX2sOgazv2-Gt2qr8LTf_F8vEAWAopnU0fQoJU-H5dFsdrOy1w7UND5rjs9NatUw6d9X-VHe-xfo16Y4lQ\"}}",
+      "expect": "ok"
+    },
+    {
+      "name": "valid_approve_high_s",
+      "note": "The same proof with s replaced by n - s: verifiers accept high-S.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"Z7EkDMNXpV0y5w_rRTY2Gg\", \"sig\": \"ctL4oX2sOgazv2-Gt2qr8LTf_F8vEAWAopnU0fQoJU-H5dFsdrOy1w7UND5rjs9NatUw6d9X-VHe-xfo16Y4lQ\"}}",
+      "expect": "ok"
+    },
+    {
+      "name": "valid_deny",
+      "note": "The owner typed N.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"deny\", \"ts\": 1792948799500, \"nonce\": \"1or_QQa_pfk-OBBxkfwUgw\", \"sig\": \"cqFaDFmYiZExex9VcR0pFrvcY67dVL8q0eTbtisil-iJjJ6jFpEj8Vq5bK1GJrvjoQpkRAsY2vU40ZZrnLRpww\"}}",
+      "expect": "ok"
+    },
+    {
+      "name": "valid_deny_high_s",
+      "note": "The deny proof with a high-S signature.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"deny\", \"ts\": 1792948799500, \"nonce\": \"1or_QQa_pfk-OBBxkfwUgw\", \"sig\": \"cqFaDFmYiZExex9VcR0pFrvcY67dVL8q0eTbtisil-iJjJ6jFpEj8Vq5bK1GJrvjoQpkRAsY2vU40ZZrnLRpww\"}}",
+      "expect": "ok"
+    },
+    {
+      "name": "malformed_extra_member",
+      "note": "A member besides proof.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"Z7EkDMNXpV0y5w_rRTY2Gg\", \"sig\": \"ctL4oX2sOgazv2-Gt2qr8LTf_F8vEAWAopnU0fQoJU-H5dFsdrOy1w7UND5rjs9NatUw6d9X-VHe-xfo16Y4lQ\"}, \"x\": 1}",
+      "expect": "malformed"
+    },
+    {
+      "name": "malformed_missing_decision",
+      "note": "No decision.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"ts\": 1792948799500, \"nonce\": \"Z7EkDMNXpV0y5w_rRTY2Gg\", \"sig\": \"ctL4oX2sOgazv2-Gt2qr8LTf_F8vEAWAopnU0fQoJU-H5dFsdrOy1w7UND5rjs9NatUw6d9X-VHe-xfo16Y4lQ\"}}",
+      "expect": "malformed"
+    },
+    {
+      "name": "malformed_unknown_decision",
+      "note": "decision is neither approve nor deny.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"allow\", \"ts\": 1792948799500, \"nonce\": \"c9AEl4YUT87zI9GFh3CWSw\", \"sig\": \"jK8tZCcZunnWrcFZ2ASw-ex3uxkXyl0Knlkim_gPdUceIZpjRnw7-IGlc4OjoR0-UkdHLZlZ4BCd1T_ln7M5dA\"}}",
+      "expect": "malformed"
+    },
+    {
+      "name": "malformed_bad_nonce",
+      "note": "The nonce isn't 16 bytes of b64u.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"short\", \"sig\": \"PbJ9nfvopwbEnj_0fKoDwHhYH1oLgYGvkzjtGAIrGCKxGWnGSFyFWTWONEglqDa3R7xzBdqRDN9XDxH0TBkCjQ\"}}",
+      "expect": "malformed"
+    },
+    {
+      "name": "malformed_float_ts",
+      "note": "ts written as a float (profile 3.3).",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500.0, \"nonce\": \"Z7EkDMNXpV0y5w_rRTY2Gg\", \"sig\": \"ctL4oX2sOgazv2-Gt2qr8LTf_F8vEAWAopnU0fQoJU-H5dFsdrOy1w7UND5rjs9NatUw6d9X-VHe-xfo16Y4lQ\"}}",
+      "expect": "malformed"
+    },
+    {
+      "name": "unsupported_version",
+      "note": "v is 2.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 2, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"o0mEsAdxfqjJNk6P5fP3vA\", \"sig\": \"GGnBKNAk9-ZlPmosZr5sgaD2Du19AyakAIKUw7G4DdTw-c9Nxa9A8rA8iobaGJLq5oHw3wBsEeud5YAaioeUiQ\"}}",
+      "expect": "unsupported_version"
+    },
+    {
+      "name": "unsupported_alg",
+      "note": "alg isn't ES256.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"EdDSA\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"v7s5oLRLHAXCwb9T-1YtNA\", \"sig\": \"iiP346vAd_TNRf0w8M74z2r6wjNqOcURtkiB_x_Dno6Fy6kjjmr9C_2LCZw6gxzeuSv42XUhG91NBffQY7Rbrw\"}}",
+      "expect": "unsupported_alg"
+    },
+    {
+      "name": "malformed_request_id_not_path",
+      "note": "A proof for another request than the one in the path (it can't be replayed onto another request).",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"YV3q2ueRF3earF1vP35ORA\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"2mJXUhBNNVxtvZIOINcADA\", \"sig\": \"J7B7zrD7vh0wu43uP0AE2hmSWFfMv_1aiaRbMJz69e-yDJbRZhTkT1u-OhBCTJjmHjMiXo5zHtef1mWJsvpLMQ\"}}",
+      "expect": "malformed"
+    },
+    {
+      "name": "wrong_harness",
+      "note": "Another harness's own proof: the request belongs to HARNESS.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"-DgqaaGm84DMGbygNGucJoOINe5X7GUwgOaIPfxEphM\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"BgTcVQrn--jrW5_J76zuig\", \"sig\": \"gdwRqTY-uqAvAXJSmTNQyVuOXE5KSsrvnaNqYU58YES1GU78Yl4xuqo9-xZ7T8s75gnBd3svwYPeUsIRja54gg\"}}",
+      "expect": "wrong_harness"
+    },
+    {
+      "name": "bad_signature_other_key",
+      "note": "Claims the request's harness_id but is signed by another harness's key (a leaked token without the key).",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"cHdb-XwE5ePGGglTT-GgMg\", \"sig\": \"0NTIHJfJ46n-WUL1476UxuxIiCWzJ-YPAkPWBAOoT4iAeT3NzTt2ZIS2sEVC1QZd3xgwR4-7I3bcf4tfZK-1BQ\"}}",
+      "expect": "bad_signature"
+    },
+    {
+      "name": "bad_signature_token_prefix",
+      "note": "Signed under the token-refresh prefix, not the device-decision prefix (domain separation).",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"Z7EkDMNXpV0y5w_rRTY2Gg\", \"sig\": \"b_Y8l7iMaExUx9KfLQpKon8RCCoac-2OCKN8GhXIYD_dBqXmsmeO60DqgR7Feb2bf8mgF7g6C46zlFT7bZ0How\"}}",
+      "expect": "bad_signature"
+    },
+    {
+      "name": "bad_signature_flipped_decision",
+      "note": "An approve proof whose decision was changed to deny after signing.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"deny\", \"ts\": 1792948799500, \"nonce\": \"Z7EkDMNXpV0y5w_rRTY2Gg\", \"sig\": \"ctL4oX2sOgazv2-Gt2qr8LTf_F8vEAWAopnU0fQoJU-H5dFsdrOy1w7UND5rjs9NatUw6d9X-VHe-xfo16Y4lQ\"}}",
+      "expect": "bad_signature"
+    },
+    {
+      "name": "stale_ts",
+      "note": "61 s old.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948739000, \"nonce\": \"o6MuB9N473GbmM_U7HIEKg\", \"sig\": \"WGmZQRlRBrmkgWsuRWEPBMh4NK7yd3bb4noukp6Nxos4XLX5MMQyE42lmE0gdOIR6ONJ-Yq6QPV5UWnIuOoPpA\"}}",
+      "expect": "stale_ts"
+    },
+    {
+      "name": "stale_ts_future",
+      "note": "61 s ahead.",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": []
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948861000, \"nonce\": \"Xg76MAGstgm1d4_Xmh917A\", \"sig\": \"9V5-uEVOpg_ihaOHdf-Ga7SbwT0bVCdXzes4aG92A5Aak2EJN06ZXlbREf4IaZj_7Eo-EFyzzikHObWwz2B7OQ\"}}",
+      "expect": "stale_ts"
+    },
+    {
+      "name": "replayed_nonce",
+      "note": "A proof whose nonce amp-api already accepted for this harness within 120 s (the cache 8.5.1's identity publish shares).",
+      "receiver": {
+        "now_ms": 1792948800000,
+        "path_request_id": "33pW2_IFlS1aBqRWSJ8B2g",
+        "harness_id": "KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY",
+        "harness_pub": "BFmykUTI3U73uc1ZQmpJ37t0-N5FYstMT3sSLzS42CUH_YHHlRDmGhqKfmLjtRlEqVqBnVfl7ixE0sDuL6h5uo8",
+        "seen_nonces": [
+          "Z7EkDMNXpV0y5w_rRTY2Gg"
+        ]
+      },
+      "body": "{\"proof\": {\"v\": 1, \"alg\": \"ES256\", \"request_id\": \"33pW2_IFlS1aBqRWSJ8B2g\", \"harness_id\": \"KcrmtQDCZstbc69koLwXJWQvwvQbZAufZBMxCffV6DY\", \"decision\": \"approve\", \"ts\": 1792948799500, \"nonce\": \"Z7EkDMNXpV0y5w_rRTY2Gg\", \"sig\": \"ctL4oX2sOgazv2-Gt2qr8LTf_F8vEAWAopnU0fQoJU-H5dFsdrOy1w7UND5rjs9NatUw6d9X-VHe-xfo16Y4lQ\"}}",
+      "expect": "replayed_nonce"
+    }
+  ]
+}

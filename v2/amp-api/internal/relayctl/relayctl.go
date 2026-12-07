@@ -206,3 +206,41 @@ func (n *EndNotifier) Notify(ended []domain.RemoteSession) {
 		wg.Wait()
 	}()
 }
+
+// DeviceRequestHint is the body of POST /internal/relay/ctl/device-request
+// (protocol 7.8.3, AMP #6268): session id names the session whose harness
+// gets `event: device_request` with {"request_id"}.
+type DeviceRequestHint struct {
+	ID        string `json:"id"`
+	RequestID string `json:"request_id"`
+}
+
+// HintDeviceRequest is amp-api's side of the device request hint: set as
+// service.Service.OnDeviceRequest. It tells the replica holding sess, in the
+// background, to send the harness the unsigned hint. A session with no
+// holder, a replica that's gone, or a failed call is left to the harness's
+// own poll (every 30 s while it knows of an open request, and on every
+// connection of its command stream).
+func (n *EndNotifier) HintDeviceRequest(sess domain.RemoteSession, requestID string) {
+	if sess.HolderNode == nil || *sess.HolderNode == "" {
+		return
+	}
+	node := *sess.HolderNode
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*CallTimeout)
+		defer cancel()
+		tok, err := n.clusterToken(ctx)
+		if err != nil {
+			slog.Warn("reading the relay cluster token failed; the harness's poll will find the device request", "err", err)
+			return
+		}
+		addr, alive, err := n.repo.NodeAddr(ctx, node, n.ttl)
+		if err != nil || !alive || addr == "" {
+			return
+		}
+		if err := Call(ctx, n.client, tok, addr, http.MethodPost, "device-request",
+			DeviceRequestHint{ID: sess.ID, RequestID: requestID}, nil); err != nil {
+			slog.Warn("sending the device request hint failed; the harness's poll will find it", "holder", node, "err", err)
+		}
+	}()
+}

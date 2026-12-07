@@ -45,6 +45,25 @@ func TestQuestions_OptionsAndRecommended(t *testing.T) {
 		t.Fatalf("amp_get_task has no question: %v", task)
 	}
 
+	// amp_list_tasks' compact questions row carries them too (#6341), so a
+	// client reading only the board (the harness's remote link) can offer
+	// the same one-tap choices.
+	board := alice.call(t, "amp_list_tasks", map[string]any{"project_id": float64(w.s.projectID), "owner": "any"})
+	var row map[string]any
+	for _, r := range board["questions"].([]any) {
+		if m := r.(map[string]any); m["id"] == float64(q) {
+			row = m
+		}
+	}
+	if row == nil {
+		t.Fatalf("amp_list_tasks doesn't list the question: %v", board["questions"])
+	}
+	opts, _ := row["options"].([]any)
+	if len(opts) != 3 || row["recommended"] != float64(1) || opts[1].(map[string]any)["label"] != "Pipedrive" ||
+		opts[0].(map[string]any)["consequence"] != "Holds the marketing contacts" {
+		t.Fatalf("compact questions row = %v", row)
+	}
+
 	// Re-setting the same question keeps its options.
 	alice.call(t, "amp_set_task_state", map[string]any{"task_id": float64(q), "state": "blocked", "reason": got.BlockReason})
 	if again, _ := w.s.repo.GetTask(ctx, q); again.Question == nil {
@@ -97,10 +116,35 @@ func TestQuestions_OptionsAndRecommended(t *testing.T) {
 	if body := comments[len(comments)-1].Body; body != "Chose: Daily" {
 		t.Fatalf("relayed choice = %q", body)
 	}
+	// The harness's remote link (#6341) answers an option it showed from the
+	// board in words, as "Chose: <label>" then the person's text: AMP records
+	// exactly that, the same comment as a choice by index.
+	alice.call(t, "amp_dispatch_task", map[string]any{"task_id": float64(q), "agent_id": "amp-worker"})
+	alice.call(t, "amp_block_task", map[string]any{"task_id": float64(q), "reason": "Daily or hourly?",
+		"options": []any{map[string]any{"label": "Daily"}, map[string]any{"label": "Hourly"}}, "recommended": float64(0)})
+	alice.call(t, "amp_answer_question", map[string]any{"task_id": float64(q), "answer": "Chose: Hourly\n\nfrom the phone"})
+	comments, _ = w.s.repo.GetComments(ctx, q)
+	if body := comments[len(comments)-1].Body; body != "Chose: Hourly\n\nfrom the phone" {
+		t.Fatalf("remote choice = %q", body)
+	}
+	if after, _ := w.s.repo.GetTask(ctx, q); after.State != "backlog" || after.Question != nil {
+		t.Fatalf("the remote choice left the question open: %s %+v", after.State, after.Question)
+	}
 	alice.call(t, "amp_dispatch_task", map[string]any{"task_id": float64(q), "agent_id": "amp-worker"})
 	alice.call(t, "amp_block_task", map[string]any{"task_id": float64(q), "reason": "Anything else?"})
 	if plain, _ := w.s.repo.GetTask(ctx, q); plain.Question != nil {
 		t.Fatalf("a question without options got some: %+v", plain.Question)
+	}
+	board = alice.call(t, "amp_list_tasks", map[string]any{"project_id": float64(w.s.projectID), "owner": "any"})
+	for _, r := range board["questions"].([]any) {
+		if m := r.(map[string]any); m["id"] == float64(q) {
+			if _, has := m["options"]; has {
+				t.Fatalf("a words-only question's row has options: %v", m)
+			}
+			if _, has := m["recommended"]; has {
+				t.Fatalf("a words-only question's row has recommended: %v", m)
+			}
+		}
 	}
 	// Old callers: an answer in words still works, and option is refused
 	// on a question that has none.

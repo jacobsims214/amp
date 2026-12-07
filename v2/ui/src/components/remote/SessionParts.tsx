@@ -11,17 +11,16 @@
  * - the shell's notices ("Stopped.", errors) as it phrases them; nothing for a completed run;
  * - the dock: the worker summary line (with a row per live worker; the sheet holds the rest), the
  *   working line with its timer (and the retry countdown), the queue, the message box with Send
- *   and Stop in one row, and the status line. Every dock row is `shrink-0`: the transcript is the
+ *   and Stop in one row (Composer.tsx), and the status line. Every dock row is `shrink-0`: the transcript is the
  *   only region that gives and takes, so a tall dock squeezes the chat, never the other way round.
  *
  * Everything from the harness is untrusted: text is shown as text or through SafeMarkdown,
  * never as HTML.
  */
 import { useEffect, useId, useRef, useState } from 'react'
-import { Check, ChevronRight, ChevronUp, Loader2, Minus, ShieldAlert, Square, TriangleAlert, X } from 'lucide-react'
+import { Check, ChevronRight, ChevronUp, File as FileIcon, Image as ImageIcon, Loader2, Minus, RotateCcw, ShieldAlert, TriangleAlert, X } from 'lucide-react'
 import { composing, useDialogFocus } from '../../hooks/useDialogFocus'
 import { SafeMarkdown } from './SafeMarkdown'
-import { promptProblem } from '../../remote/envelope'
 import { formatCost, sessionTokens, type Block, type Outgoing, type Totals, type TranscriptItem } from '../../remote/session'
 import {
   WORKER_TOOLS, clean, formatElapsed, formatSpan, latestSentence, parseArgs, resultDetail, resultSummary,
@@ -31,7 +30,7 @@ import {
   ampConnectionWord, compactionLabel, displayStateOf, epicStory, errorDetail, errorLine, planApprovalText, thinkingLabel,
   workerLine, workerState, workerUsage,
 } from '../../remote/transcriptView'
-import type { QueueItem, SessionStatus, WorkerInfo, WorkerState } from '../../remote/types'
+import type { MessageAttachment, QueueItem, SessionStatus, WorkerInfo, WorkerState } from '../../remote/types'
 import { StateDot, StateTag } from '../ui/StateTag'
 import { STATE_LABEL } from '../../lib/ticketState'
 
@@ -41,6 +40,28 @@ type Assistant = Extract<TranscriptItem, { kind: 'assistant' }>
 const formatBytes = (n: number) => n < 1024 ? `${n} B` : n < 1_048_576 ? `${Math.round(n / 1024)} KB` : `${(n / 1_048_576).toFixed(1)} MB`
 
 // ── User and assistant turns ────────────────────────────────────────────────
+
+/**
+ * A file a sent prompt named (`user_message.attachments`, 5.9.5), in the Composer's chip style but
+ * read-only. The event carries no thumbnail, so an image gets the image glyph; the page never fetches
+ * a file's bytes from the harness. Name and mime are untrusted and shown as plain text.
+ */
+function MessageAttachmentChip({ file }: { file: MessageAttachment }) {
+  const name = clean(String(file.name ?? '')) || 'file'
+  const size = Number.isFinite(file.size) && file.size >= 0 ? formatBytes(file.size) : null
+  const Icon = file.image ? ImageIcon : FileIcon
+  return (
+    <li className="flex min-w-0 max-w-[240px] items-center gap-2 border border-line bg-surface-2 py-[5px] pl-[5px] pr-2.5"
+      style={{ borderRadius: 'var(--radius)' }} data-testid="message-attachment" data-image={file.image ? 'true' : 'false'}>
+      <div className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center ${file.image ? 'bg-[linear-gradient(135deg,#2a2d31_0_55%,#3a3f45_55%)] text-[#C9CDD2]' : 'bg-surface-3 text-ink-2'}`}
+        style={{ borderRadius: 'var(--radius)' }} aria-hidden="true"><Icon size={16} /></div>
+      <div className="grid min-w-0 leading-[1.25]">
+        <span className="truncate text-[12px] font-semibold text-ink" title={name}>{name}</span>
+        <span className="amp-num whitespace-nowrap text-[11px] text-ink-3">{[size, file.image ? 'image' : null].filter(Boolean).join(' · ') || 'file'}</span>
+      </div>
+    </li>
+  )
+}
 
 function UserMessage({ item, myDeviceId }: { item: Extract<TranscriptItem, { kind: 'user' }>; myDeviceId: string | null }) {
   const remote = item.origin === 'remote'
@@ -52,7 +73,12 @@ function UserMessage({ item, myDeviceId }: { item: Extract<TranscriptItem, { kin
           <span className="amp-label !text-[9.5px]">Remote</span>{item.device_name ?? 'a paired device'}{mine ? ' (this device)' : ''}
         </span>
       )}
-      <div className="max-w-[min(85%,680px)] bg-ink text-on-ink px-3 py-2 text-[14px] leading-6 whitespace-pre-wrap break-words">{item.text}</div>
+      {item.text && <div className="max-w-[min(85%,680px)] bg-ink text-bg px-3 py-2 text-[14px] leading-6 whitespace-pre-wrap break-words">{item.text}</div>}
+      {!!item.attachments?.length && (
+        <ul className={`m-0 flex max-w-[min(85%,680px)] list-none flex-wrap justify-end gap-1.5 p-0 ${item.text ? 'mt-1.5' : ''}`} aria-label="Attachments" data-testid="message-attachments">
+          {item.attachments.map((f, i) => <MessageAttachmentChip key={`${f.upload_id}-${i}`} file={f} />)}
+        </ul>
+      )}
       {!remote && <span className="text-[10.5px] text-ink-3 mt-1">typed on the laptop</span>}
     </div>
   )
@@ -253,6 +279,21 @@ export function TranscriptRow({ item, now, myDeviceId = null }: { item: Transcri
           <span>Untrusted data from the relay was dropped ({item.verdict.replace(/_/g, ' ')}).</span>
         </div>
       )
+    case 'command':
+      // A slash command the laptop refused (#6340): drawn like the outgoing row it was, with the refusal under it.
+      if (item.problem !== undefined) return (
+        <div className="flex flex-col items-end" data-testid="command-refused">
+          <div className="max-w-[min(85%,680px)] px-3 py-2 font-mono text-[13px] leading-6 whitespace-pre-wrap break-words border border-danger bg-surface text-ink">{item.text}</div>
+          <span className="text-[11px] mt-1 text-danger-ink">{item.problem}</span>
+        </div>
+      )
+      // A slash command this device ran and what it printed (5.9.2): untrusted plain text, under the command.
+      return (
+        <div className="grid gap-1 min-w-0" data-testid="command-output">
+          <span className="font-mono text-[12px] font-semibold text-ink-2 truncate">{item.text}</span>
+          <pre className="m-0 p-2 bg-surface border border-line font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words max-h-96 overflow-auto text-ink">{item.output}</pre>
+        </div>
+      )
   }
 }
 
@@ -261,15 +302,25 @@ const OUT_LABEL: Record<Outgoing['state'], string> = {
   refused: 'Not sent', no_answer: 'No answer from the laptop', failed: 'Not sent',
 }
 
-/** Our own prompts that the transcript doesn't show yet. Queued ones live in the queue strip. */
-export function OutgoingRow({ out }: { out: Outgoing }) {
+/**
+ * Our own prompts that the transcript doesn't show yet. Queued ones live in the queue strip. A prompt
+ * that certainly never ran offers Send again (mockup 238 v1 "Send error", #6366); one the relay may
+ * have taken (no answer from the laptop, or a network failure still being checked) does not.
+ */
+export function OutgoingRow({ out, onResend }: { out: Outgoing; onResend?: (seq: number) => void }) {
   const bad = out.state === 'refused' || out.state === 'failed' || out.state === 'no_answer'
+  const again = !!onResend && !!out.resendable && (out.state === 'refused' || out.state === 'failed')
   return (
     <div className="flex flex-col items-end" data-testid="outgoing">
-      {out.text && <div className={`max-w-[min(85%,680px)] px-3 py-2 text-[14px] leading-6 whitespace-pre-wrap break-words border ${bad ? 'border-danger bg-surface text-ink' : 'border-line-str bg-surface-3 text-ink-2'}`}>{out.text}</div>}
-      <span className={`text-[11px] mt-1 ${bad ? 'text-danger-ink' : 'text-ink-3'}`}>
-        {out.op !== 'prompt' && `${out.op === 'stop' ? 'Stop' : 'Disconnect'}: `}{bad && out.problem ? out.problem : OUT_LABEL[out.state]}
+      {out.text && <div className={`max-w-[min(85%,680px)] px-3 py-2 ${out.op === 'slash' ? 'font-mono text-[13px]' : 'text-[14px]'} leading-6 whitespace-pre-wrap break-words border ${bad ? 'border-danger bg-surface text-ink' : 'border-line-str bg-surface-3 text-ink-2'}`}>{out.text}</div>}
+      <span className={`text-[11px] mt-1 max-w-[min(85%,680px)] text-right ${bad ? 'text-danger-ink' : 'text-ink-3'}`} role={again ? 'alert' : undefined}>
+        {out.op === 'stop' ? 'Stop: ' : out.op === 'detach' ? 'Disconnect: ' : ''}{bad && out.problem ? out.problem : OUT_LABEL[out.state]}{again && ' Nothing ran.'}
       </span>
+      {again && (
+        <button type="button" className="amp-btn amp-btn-sm mt-1.5 min-h-9" onClick={() => onResend(out.seq)} data-testid="send-again">
+          <RotateCcw size={13} aria-hidden="true" />Send again
+        </button>
+      )}
     </div>
   )
 }
@@ -282,7 +333,7 @@ export function QueueStrip({ queue, myDeviceId, online, onClear }: {
   const [armed, setArmed] = useState(false)
   if (!queue.length) return null
   return (
-    <div className="shrink-0 border-t border-line bg-surface-2 px-3 sm:px-5 py-2 grid gap-1.5" aria-label="Queued messages">
+    <div className="shrink-0 border-t border-line bg-surface-2 px-safe-3 sm:px-safe-5 py-2 grid gap-1.5" aria-label="Queued messages">
       <div className="flex items-center gap-2 flex-wrap">
         <span className="amp-label">Queued ({queue.length})</span>
         <span className="text-[11.5px] text-ink-3">Runs when the agent finishes.</span>
@@ -342,7 +393,7 @@ function WorkerRow({ w, now, full = false }: { w: WorkerInfo; now: number; full?
   const ticket = displayStateOf(w.ticket_state)
   const tone = WORKER_TONE[w.state] ?? 'border-line'
   const dot = ticket && <span title={`Ticket: ${STATE_LABEL[ticket]}`} className="inline-flex shrink-0"><StateDot state={ticket} size={7} /></span>
-  const id = <span className="amp-num font-semibold text-accent shrink-0">#{w.task_id}</span>
+  const id = <span className="amp-num font-semibold text-accent-ink shrink-0">#{w.task_id}</span>
   const state = <span className={`amp-num shrink-0 ${WORKER_STATE_INK[w.state] ?? 'text-ink-2'}`} data-testid="worker-state">· {workerState(w, now)}</span>
   if (full) return (
     <div data-testid="roster-row" data-state={w.state} data-ticket={w.task_id} title={workerLine(w, now, true)}
@@ -409,7 +460,7 @@ function RosterSheet({ id, workers, now, counts, onClose }: {
             {counts.map(c => `${c.n} ${WORKER_STATE_WORD[c.state]}`).join(' · ')}
           </span>
           <button ref={close} type="button" onClick={onClose} aria-label="Close roster"
-            className="ml-auto shrink-0 inline-flex items-center justify-center w-8 h-8 border border-transparent text-ink-2 hover:bg-surface-3 hover:text-ink">
+            className="ml-auto shrink-0 inline-flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 border border-transparent text-ink-2 hover:bg-surface-3 hover:text-ink">
             <X size={15} aria-hidden="true" />
           </button>
         </div>
@@ -454,7 +505,7 @@ export function WorkerChips({ workers, now }: { workers: WorkerInfo[]; now: numb
     <div className="shrink-0 border-t border-line bg-surface" aria-label="Workers">
       <button type="button" onClick={() => setOpen(true)} aria-expanded={open} aria-controls={sheetId}
         data-testid="roster-summary" data-worst={worst}
-        className={`flex items-center gap-2 w-full min-w-0 px-3 sm:px-5 py-2 text-left hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent ${WORKER_STATE_INK[worst] ?? 'text-ink-2'}`}>
+        className={`flex items-center gap-2 w-full min-w-0 px-safe-3 sm:px-safe-5 py-2 text-left hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent ${WORKER_STATE_INK[worst] ?? 'text-ink-2'}`}>
         {/* The worst state present colours the line: a blocked or failed worker is never hidden
             behind a running one. Each count then keeps its own state's ink, as the mockup's do, so
             `3 running · 1 blocked` shows both at a glance while the line as a whole is alarm-red. */}
@@ -472,7 +523,7 @@ export function WorkerChips({ workers, now }: { workers: WorkerInfo[]; now: numb
         </span>
       </button>
       {live.length > 0 && (
-        <div className="grid gap-1 px-3 sm:px-5 pb-2">
+        <div className="grid gap-1 px-safe-3 sm:px-safe-5 pb-2">
           {live.map(w => <WorkerRow key={w.task_id} w={w} now={now} />)}
         </div>
       )}
@@ -495,7 +546,7 @@ export function WorkingLine({ busy, runStartedAt, retry, compaction = null, now 
     ? `Retrying (${retry.attempt}/${retry.max_retries}) in ${left}s…`
     : `Working…${runStartedAt ? ` ${runningElapsed(now - runStartedAt) || ''}` : ''}`
   return (
-    <div className="shrink-0 flex items-center gap-2 px-3 sm:px-5 py-1.5 border-t border-line bg-surface text-[12.5px] min-w-0" role="status" data-testid="working" data-compaction={compaction ? 'true' : undefined}>
+    <div className="shrink-0 flex items-center gap-2 px-safe-3 sm:px-safe-5 py-1.5 border-t border-line bg-surface text-[12.5px] min-w-0" role="status" data-testid="working" data-compaction={compaction ? 'true' : undefined}>
       <Loader2 size={13} className={`shrink-0 animate-spin ${retry ? 'text-warning-ink' : 'text-st-prog'}`} aria-hidden="true" />
       <span className={retry ? 'text-warning-ink' : 'text-ink-2'}>{text.trim()}</span>
       {retry && !compaction && <span className="truncate min-w-0 text-ink-3">{clean(retry.error)}</span>}
@@ -533,7 +584,7 @@ export function StatusLine({ status, totals, startedAt, workers, now }: {
   const plan = planApprovalText(s?.plan_approval)
   const counts: [keyof NonNullable<SessionStatus['board']>, 'prog' | 'ready' | 'sched'][] = [['in_progress', 'prog'], ['ready', 'ready'], ['scheduled', 'sched']]
   return (
-    <div className="shrink-0 border-t border-line bg-surface-2 px-3 sm:px-5 py-1.5 grid gap-1" data-testid="status-line">
+    <div className="shrink-0 border-t border-line bg-surface-2 px-safe-3 sm:px-safe-5 py-1.5 grid gap-1" data-testid="status-line">
       <dl className="m-0 flex flex-wrap gap-x-4 gap-y-0.5 text-[11.5px]" aria-label="Session status">
         {parts.map(([k, v, title]) => (
           <div key={k} className="flex items-baseline gap-1.5 min-w-0" title={title}>
@@ -559,8 +610,8 @@ export function StatusLine({ status, totals, startedAt, workers, now }: {
 }
 
 /** The page's header facts (the TUI's header and footer): project, working directory (its
- *  last component only), branch, role and OS. */
-export function HeaderFacts({ status, os }: { status: SessionStatus | null; os: string | null }) {
+ *  last component only), branch, role, host (when the title is the label, #6354) and OS. */
+export function HeaderFacts({ status, os, host = null }: { status: SessionStatus | null; os: string | null; host?: string | null }) {
   const s = status
   const facts: string[] = []
   if (s?.project) facts.push(`${s.project.name} #${s.project.id}`)
@@ -571,15 +622,16 @@ export function HeaderFacts({ status, os }: { status: SessionStatus | null; os: 
   const where = cwd && branch ? `${cwd} (${branch})` : cwd || branch
   if (where) facts.push(where)
   if (s?.role) facts.push(clean(s.role))
+  if (host) facts.push(clean(host))
   if (os) facts.push(os)
   if (!facts.length) return null
-  // A phone has one header row for the back link, the host, these facts, the AMP dot, presence and
-  // the ⋯ menu (mockup item 1). It keeps the project — the one fact that says *where* this laptop
-  // is working — and the rest of the detail waits for `sm` up, so the host never has to truncate.
+  // A phone keeps only the project — the one fact that says *where* this laptop is working — on its
+  // own line under the label (#6360; the header's first row holds back, label, AMP, presence and
+  // the ⋯ menu). The rest of the detail waits for `sm` up.
   const first = facts[0]
   return (
     <>
-      <span className="amp-num text-[11.5px] text-ink-2 truncate min-w-0 sm:hidden" data-testid="header-facts-short">{first}</span>
+      <span className="amp-num text-[11.5px] leading-tight text-ink-2 truncate min-w-0 sm:hidden" data-testid="header-facts-short">{first}</span>
       <span className="amp-num text-[11.5px] text-ink-2 truncate min-w-0 hidden sm:inline" data-testid="header-facts">{facts.join(' · ')}</span>
     </>
   )
@@ -599,7 +651,7 @@ export function TicketLine({ status }: { status: SessionStatus | null }) {
   const st = displayStateOf(s.ticket_state)
   const es = epicStory(s.epic, s.story)
   return (
-    <div className="hidden sm:flex bg-surface border-b border-line px-3 sm:px-5 py-1.5 items-center gap-2 min-w-0 text-[12.5px]" data-testid="ticket-line">
+    <div className="hidden sm:flex bg-surface border-b border-line px-safe-3 sm:px-safe-5 py-1.5 items-center gap-2 min-w-0 text-[12.5px]" data-testid="ticket-line">
       {st && <StateTag state={st} />}
       <span className="amp-num font-semibold text-ink shrink-0">#{s.ticket_id}</span>
       {s.ticket_name && <span className="truncate min-w-0 text-ink">{clean(s.ticket_name)}</span>}
@@ -627,10 +679,12 @@ export function TicketChip({ status }: { status: SessionStatus | null }) {
 
 /** The harness's own AMP connection (the TUI header's `● connected`), when its status carries it.
  *
- * A phone gets the dot alone, the mockup's own `narrow` rule for this badge: the full word is the
- * widest thing in a one-row header (`slow 812 ms`, `disconnected · retrying…`) and the row has to
- * hold back, host, facts, this, presence and the ⋯ menu. The dot keeps the tone colour, so a slow
- * or lost connection is never invisible, and the word stays in the title and the accessible name.
+ * A phone gets the `AMP` tag and the dot, the mockup's own `narrow` rule for this badge: the full
+ * word is the widest thing in a one-row header (`slow 812 ms`, `disconnected · retrying…`) and the
+ * row has to hold back, host, this, presence and the ⋯ menu. The tag stays (#6360): a bare green dot
+ * beside the `● Laptop online` pill read as a second presence dot. The dot keeps the tone colour,
+ * so a slow or lost connection is never invisible, and the word stays in the title and the
+ * accessible name.
  *
  * On a phone the dot is the *only* thing left, so the colour cannot be the whole message (#4960):
  * an `aria-label` on a bare `<span>` is prohibited on a generic role and drops out of the
@@ -641,15 +695,32 @@ export function TicketChip({ status }: { status: SessionStatus | null }) {
  * beside it is already the polite live region for the connection, and a second one driven by every
  * `status` poll would announce the AMP link on top of it. The name is always exposed, so a reader
  * that explores the header still hears it on a phone; the words stay in the DOM on desktop, where
- * they are visible as before. */
-export function AmpConnectionBadge({ status }: { status: SessionStatus | null }) {
+ * they are visible as before.
+ *
+ * `stale` (#6361): the value is the last one the laptop sent, so once the laptop is offline (or
+ * this page is reconnecting) it describes a connection nobody can vouch for. A green `connected`
+ * beside `Laptop offline` was a claim the page could not back. While stale the badge keeps its
+ * place (the header doesn't jump) but shows a muted dot and `unknown`, and its name says why; the
+ * live value comes back as soon as the laptop is online again. */
+export function AmpConnectionBadge({ status, stale = null }: { status: SessionStatus | null; stale?: 'offline' | 'reconnecting' | null }) {
   const c = ampConnectionWord(status?.amp_connection)
   if (!c) return null
+  if (stale) {
+    const why = stale === 'reconnecting' ? 'while this page reconnects' : 'while the laptop is offline'
+    return (
+      <span className="inline-flex items-center gap-1.5 text-[11.5px] whitespace-nowrap text-ink-3" data-testid="amp-connection" data-stale="true" role="img"
+        title={`The laptop's own connection to AMP (its AMP tools): unknown ${why}`} aria-label={`AMP tools: unknown ${why}`}>
+        <span className="amp-label !text-[9.5px]">AMP</span>
+        <span className="w-1.5 h-1.5 rounded-full border border-current" aria-hidden="true" />
+        <span className="hidden sm:inline">unknown</span>
+      </span>
+    )
+  }
   const cls = c.tone === 'ok' ? 'text-success-ink' : c.tone === 'warn' ? 'text-warning-ink' : 'text-danger-ink'
   return (
     <span className="inline-flex items-center gap-1.5 text-[11.5px] whitespace-nowrap text-ink-2" data-testid="amp-connection" role="img"
       title="The laptop's own connection to AMP (its AMP tools), as the harness header shows it" aria-label={`AMP tools ${c.word}`}>
-      <span className="amp-label !text-[9.5px] hidden sm:inline">AMP</span>
+      <span className="amp-label !text-[9.5px]">AMP</span>
       <span className={`w-1.5 h-1.5 rounded-full bg-current ${cls}`} aria-hidden="true" />
       <span className={`hidden sm:inline ${c.tone === 'ok' ? '' : cls}`}>{c.word}</span>
     </span>
@@ -667,67 +738,13 @@ export function PresenceBadge({ online, connection }: { online: boolean | null; 
   )
 }
 
-export function Composer({ disabled, disabledReason, busy, queued = 0, online, onSend, onStop, safeArea = false }: {
-  disabled: boolean; disabledReason: string | null; busy: boolean
-  /** Messages already waiting behind the running one, for the reason line. */
-  queued?: number
-  online: boolean; onSend: (text: string) => void; onStop: () => void
-  /** True when the composer is the bottom dock row (keyboard up): it then carries the phone's
-   *  safe-area inset, which otherwise sits on the status line below it (audit #3026 F6). */
-  safeArea?: boolean
-}) {
-  const [text, setText] = useState('')
-  const [problem, setProblem] = useState<string | null>(null)
-  const submit = () => {
-    const p = promptProblem(text)
-    if (p) { setProblem(p); return }
-    setProblem(null)
-    onSend(text)
-    setText('')
-  }
-  // One line above the row saying what a press will do (the mockup's dock note): why this message
-  // queues, or why it cannot be sent at all. Nothing when a plain message simply sends.
-  const reason = disabled ? disabledReason
-    : busy ? `Agent busy — your message joins the queue${queued > 0 ? ` (${queued} ahead)` : ''}.`
-    : null
-  return (
-    // `shrink-0`: the transcript is the dock's only flexible row (audit F2), so a tall dock never
-    // squeezes the chat and the chat never squeezes the rows you type and steer with.
-    <div className={`shrink-0 border-t border-line bg-surface px-3 sm:px-5 pt-2 pb-2.5 grid gap-1.5${safeArea ? ' pb-[calc(0.625rem+env(safe-area-inset-bottom))]' : ''}`} data-testid="composer">
-      {reason && <p className="m-0 px-0.5 text-[11px] text-ink-3" data-testid="composer-reason">{reason}</p>}
-      <form className="flex gap-2 items-end" onSubmit={e => { e.preventDefault(); submit() }}>
-        <label htmlFor="remote-message" className="sr-only">Message</label>
-        {/* Never user-resizable (audit F5): `resize-none` beats preflight's `textarea{resize:vertical}`
-            (it sits in the utilities layer, which is ordered after base) and `.amp-input` sets no
-            `resize` of its own, so no UA grip can appear — computed `resize` is `none` in Chromium at
-            390 and 1200 px. `field-sizing-content` grows the box with what is typed, capped at 12rem,
-            so the box no longer changes height on the first keystroke; when the composer is blocked
-            the placeholder is left empty, because the reason above the row already says why. */}
-        <textarea id="remote-message" rows={1} value={text} disabled={disabled}
-          placeholder={disabled ? '' : 'Message the agent…'}
-          onChange={e => setText(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit() } }}
-          className="amp-input flex-1 min-w-0 resize-none field-sizing-content min-h-[42px] max-h-48 text-[14px] leading-6 py-2" />
-        <button type="submit" className="amp-btn amp-btn-primary h-[42px] shrink-0" disabled={disabled}>{busy ? 'Queue' : 'Send'}</button>
-        {/* Stop rides in the row, not as a full-width bar under it (audit F3: it was the biggest
-            target on the screen, a mis-tap away from Send). Still cheap: enabled whenever the laptop
-            is online, even mid-run (R-M7), and it is never disabled to save space. One glyph in every
-            state — the mockup's solid square — so the button never changes meaning mid-run. */}
-        <button type="button" onClick={onStop} disabled={!online}
-          className="amp-btn amp-btn-accent h-[42px] w-[42px] shrink-0 px-0" aria-label="Stop the agent"
-          title={online ? 'Stop the agent' : 'The laptop is offline, so it cannot be stopped from here'} data-testid="stop-inline">
-          <Square size={14} fill="currentColor" strokeWidth={0} aria-hidden="true" />
-        </button>
-      </form>
-      {problem && <p className="m-0 text-[12px] text-danger-ink" role="alert">{problem}</p>}
-    </div>
-  )
-}
+// The message box (and its `/` menu) lives in Composer.tsx (#6267); re-exported so the page's imports stay put.
+export { Composer } from './Composer'
 
 export function Banner({ tone, children }: { tone: 'danger' | 'warn' | 'info'; children: React.ReactNode }) {
   const cls = tone === 'danger' ? 'border-danger text-danger-ink' : tone === 'warn' ? 'border-warning text-warning-ink' : 'border-line-str text-ink-2'
   return (
-    <div className={`flex items-start gap-2 border-l-[3px] bg-surface px-3 py-2 text-[13px] ${cls}`} role="status">
+    <div className={`flex items-start gap-2 shrink-0 border-l-[3px] bg-surface px-safe-3 py-2 text-[13px] ${cls}`} role="status">
       <TriangleAlert size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
       <div className="min-w-0">{children}</div>
     </div>

@@ -11,15 +11,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"unicode/utf8"
 
 	"github.com/simstech/amp-api/internal/authz"
 	"github.com/simstech/amp-api/internal/domain"
+	"github.com/simstech/amp-api/internal/repository"
 	"github.com/simstech/amp-api/internal/service"
 )
+
+// sessionMode is the session's registration mode, interactive by default.
+func sessionMode(sess *domain.RemoteSession) string {
+	if sess.Mode == "" {
+		return domain.RemoteModeInteractive
+	}
+	return sess.Mode
+}
 
 // RegisterBrowser registers the browser leg on the REST mux.
 func (rl *Relay) RegisterBrowser(mux *http.ServeMux) {
@@ -33,8 +44,11 @@ func (rl *Relay) browserMux() *http.ServeMux {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /api/sessions", rl.ui(rl.listSessions))
 	m.HandleFunc("POST /api/sessions/revoke-all", rl.ui(rl.revokeAll))
+	m.HandleFunc("DELETE /api/sessions/devices/{device_id}", rl.ui(rl.revokeDevice))
 	m.HandleFunc("GET /api/sessions/{id}", rl.ui(rl.getSession))
-	m.HandleFunc("GET /api/sessions/{id}/events", rl.ui(rl.eventStream))
+	// GET /api/sessions/{id}/events and GET /api/sessions/by-harness/{harness_id}
+	// (#6251, 12.6) overlap as ServeMux patterns, so one pattern serves both.
+	m.HandleFunc("GET /api/sessions/{id}/{sub}", rl.ui(rl.sessionSubGet))
 	m.HandleFunc("POST /api/sessions/{id}/commands", rl.ui(rl.postCommand))
 	m.HandleFunc("POST /api/sessions/{id}/pair", rl.ui(rl.pair))
 	m.HandleFunc("POST /api/sessions/{id}/disconnect", rl.ui(rl.disconnect))
@@ -105,6 +119,52 @@ func (rl *Relay) ownSession(w http.ResponseWriter, r *http.Request, p authz.Prin
 	return sess, true
 }
 
+// sessionSubGet routes GET /api/sessions/{id}/{sub}: a session's event
+// stream, or the by-harness lookup.
+func (rl *Relay) sessionSubGet(w http.ResponseWriter, r *http.Request, p authz.Principal) {
+	switch {
+	case r.PathValue("id") == "by-harness":
+		rl.byHarness(w, r, p)
+	case r.PathValue("sub") == "events":
+		rl.eventStream(w, r, p)
+	default:
+		writeErr(w, errf(404, domain.RemoteCodeNotFound, "not found"))
+	}
+}
+
+// byHarness is GET /api/sessions/by-harness/:harness_id?project_id=N (12.6,
+// #6305): the caller's newest live proven session of that harness (and
+// project), so /sessions/h/:harness_id finds a daemon after it registered a
+// new session. An unproven session is never the answer: a registration that
+// can't sign a hello can't capture the address. Owner only, and the same 404
+// whether there is no session or it's someone else's.
+func (rl *Relay) byHarness(w http.ResponseWriter, r *http.Request, p authz.Principal) {
+	harnessID := r.PathValue("sub")
+	if raw, err := b64uDecode(harnessID); err != nil || len(raw) != 32 {
+		writeErr(w, errf(404, domain.RemoteCodeNotFound, "remote session not found"))
+		return
+	}
+	projectID := 0
+	if s := r.URL.Query().Get("project_id"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n <= 0 {
+			writeErr(w, errf(400, CodeMalformed, "project_id must be a positive integer"))
+			return
+		}
+		projectID = n
+	}
+	id, err := rl.repo.LatestProvenRemoteSession(r.Context(), p.UserID, harnessID, projectID)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeErr(w, errf(404, domain.RemoteCodeNotFound, "remote session not found"))
+		return
+	}
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session_id": id})
+}
+
 // sessionView is a session as GET /api/sessions shows it (metadata only).
 // devices maps harness_id to the devices paired with it; a harness missing
 // from it is looked up.
@@ -153,6 +213,11 @@ func (rl *Relay) sessionView(ctx context.Context, sess *domain.RemoteSession, na
 		// #2389, additive: state, end reason, model, devices and current ticket.
 		"state": sess.State, "end_reason": sess.EndReason, "ended_at_ms": endedAt,
 		"model": sess.Model, "ticket": ticket, "devices": devOut,
+		// #6251 (12.6), additive: the registration mode and label.
+		"mode": sessionMode(sess), "label": sess.Label,
+		// #6251 (8.3), additive: the credential of the latest register or
+		// refresh, "oauth" or "agent_token".
+		"auth": sess.Auth(),
 	}
 	if withPub {
 		v["harness_pub"] = sess.HarnessPub
@@ -259,7 +324,7 @@ func (rl *Relay) eventStream(w http.ResponseWriter, r *http.Request, p authz.Pri
 	initial := []frame{relayFrame(map[string]any{
 		"type": "attached", "online": live.online, "oldest_seq": nullable(oldest), "latest_seq": nullable(live.acceptedThrough),
 	})}
-	for _, snap := range [][]byte{live.hello, live.status} {
+	for _, snap := range [][]byte{live.hello, live.status, live.commands} {
 		if snap != nil {
 			initial = append(initial, frame{event: "snapshot", data: snap})
 		}
@@ -375,9 +440,16 @@ func (rl *Relay) postCommand(w http.ResponseWriter, r *http.Request, p authz.Pri
 	}
 
 	live.mu.Lock()
+	// Rate buckets (section 10): prompts; attach chunks have their own
+	// (#6249, 5.9.5), read from body.phase and nothing else of the body;
+	// every other op (stop, detach, history, slash, answer, attach start and
+	// cancel) is an "other op".
 	limiter := live.ops
-	if env.Op == "prompt" {
+	switch {
+	case env.Op == "prompt":
 		limiter = live.prompts
+	case env.Op == "attach" && env.Body["phase"] == "chunk":
+		limiter = live.chunks
 	}
 	if ok, wait := limiter.take(now); !ok {
 		live.mu.Unlock()
@@ -402,6 +474,32 @@ func (rl *Relay) postCommand(w http.ResponseWriter, r *http.Request, p authz.Pri
 		a.Action = domain.AuditRemoteStop
 	case "detach":
 		a.Action = domain.AuditRemoteDetach
+	case "slash":
+		// The command's name, never its args (12.4).
+		name, _ := env.Body["name"].(string)
+		a.Action, a.Extra = domain.AuditRemoteSlash, map[string]any{"name": clipRunes(name, 32)}
+	case "answer":
+		// The text's length, never the text or the question id.
+		text, _ := env.Body["text"].(string)
+		a.Action, a.Extra = domain.AuditRemoteAnswer, map[string]any{"len": len(text)}
+	case "attach":
+		// Once per upload, on start, as remote.upload (AMP #6314; remote.attach
+		// is an event stream opened): its size, never its name or content.
+		// Chunks and cancel aren't audited.
+		if env.Body["phase"] == "start" {
+			size, _ := env.Body["size"].(int64)
+			a.Action, a.Extra = domain.AuditRemoteUpload, map[string]any{"size": size}
+		}
+	case "history":
+		// Sampled like remote.refused: one a minute per session (6.6.6).
+		live.mu.Lock()
+		if live.history.IsZero() || now.Sub(live.history) >= refusedAuditGap {
+			live.history = now
+			_, before := env.Body["before"].(string)
+			limit, _ := env.Body["limit"].(int64)
+			a.Action, a.Extra = domain.AuditRemoteHistory, map[string]any{"before_present": before, "limit": limit}
+		}
+		live.mu.Unlock()
 	}
 	if a.Action != "" {
 		rl.svc.RecordRemote(ctx, p, sess, a)
@@ -570,7 +668,7 @@ func (rl *Relay) revokeAll(w http.ResponseWriter, r *http.Request, p authz.Princ
 		return
 	}
 	for i := range list {
-		rl.deviceRevoked(ctx, &list[i]) // on the replica holding it
+		rl.deviceRevoked(ctx, &list[i], "") // on the replica holding it
 	}
 	ended, devices, err := rl.svc.RevokeAllRemote(ctx, p)
 	if err != nil {
@@ -578,4 +676,40 @@ func (rl *Relay) revokeAll(w http.ResponseWriter, r *http.Request, p authz.Princ
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ended": len(ended), "devices_revoked": devices})
+}
+
+// deviceIDRE is a device id: fp(device_pub), b64u of 32 bytes.
+var deviceIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+
+// revokeDevice is DELETE /api/sessions/devices/:device_id (#6308): every live
+// harness of the caller gets device_revoked {device_id} and unpins it, and
+// the caller's remote_devices rows for it are revoked, so the relay refuses
+// its commands early (unknown_device). Sessions stay up. 200
+// {"devices_revoked": m}, 0 when the device wasn't paired. Audited
+// remote.device.revoke (device_id), best effort.
+func (rl *Relay) revokeDevice(w http.ResponseWriter, r *http.Request, p authz.Principal) {
+	ctx := r.Context()
+	if err := rl.checkOrigin(r, true); err != nil {
+		writeErr(w, err)
+		return
+	}
+	deviceID := r.PathValue("device_id")
+	if !deviceIDRE.MatchString(deviceID) {
+		writeErr(w, errf(400, CodeMalformed, "device_id is not a device fingerprint"))
+		return
+	}
+	list, err := rl.repo.ListActiveRemoteSessions(ctx, p.UserID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	for i := range list {
+		rl.deviceRevoked(ctx, &list[i], deviceID) // on the replica holding it
+	}
+	n, err := rl.svc.RevokeRemoteDevice(ctx, p, deviceID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices_revoked": n})
 }

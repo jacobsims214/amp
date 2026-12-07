@@ -49,6 +49,8 @@ use std::{
 
 use amp_core::{
     agent::{ResumeError, resume_session},
+    policy::ToolPolicy,
+    remote::uploads::{UPLOADS_DIR, session_uploads_dir},
     session_index::{self, EntryStatus},
     session_lock::{self, SessionBusy},
     worker_session::{self, TimedEvent},
@@ -80,6 +82,9 @@ struct Switch {
     /// The file this chat writes right now, marked `· current` and unpickable. Behind a lock because
     /// a successful switch replaces it without rebuilding this control.
     current: Arc<Mutex<Option<PathBuf>>>,
+    /// The chat's tool policy and the state directory, when the chat reads its own remote
+    /// uploads: a switch moves the fence's own directory to the resumed file's (#6332).
+    uploads: Option<(Arc<ToolPolicy>, PathBuf)>,
 }
 
 /// The chat's `/sessions` control for one role in one directory (AMP #3012).
@@ -111,7 +116,16 @@ impl ChatSessions {
             agent_id: agent_id.to_owned(),
             model,
             current,
+            uploads: None,
         })
+    }
+
+    /// A successful switch also points `policy`'s uploads fence at the resumed file's directory
+    /// (`<state_dir>/uploads/<stem>`, [`session_uploads_dir`]), the one the remote link fills
+    /// for the chat from then on (#6332). `None`: the chat reads no uploads (not a primary role).
+    pub fn with_uploads_fence(mut self, policy: Option<Arc<ToolPolicy>>, state_dir: &Path) -> Self {
+        self.0.uploads = policy.map(|p| (p, state_dir.to_path_buf()));
+        self
     }
 
     /// This chat's own file, as the picker marks it.
@@ -210,6 +224,13 @@ impl Switch {
         // The resumed file is the one this chat writes from now on.
         if let Ok(mut current) = self.current.lock() {
             *current = Some(resumed.clone());
+        }
+        // ...and its uploads directory is the chat's own (#6332).
+        if let Some((policy, state)) = &self.uploads {
+            policy.set_uploads(
+                state.join(UPLOADS_DIR),
+                session_uploads_dir(state, &resumed),
+            );
         }
         Ok(Resumed {
             messages: message_count(&transcript),
@@ -500,6 +521,82 @@ mod tests {
             resumed.model.as_deref(),
             Some("faux/faux"),
             "the disclosure is the live harness's model, not a captured one"
+        );
+    }
+
+    /// #6332: a switch points the chat's uploads fence at the resumed file's directory, the one
+    /// the remote link fills from then on, so a claimed attachment there is readable and the
+    /// directory of the file the chat left is another session's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_switch_moves_the_uploads_fence_to_the_resumed_sessions_directory() {
+        use amp_core::{
+            policy::{DenialReason, Policy, ToolPolicy},
+            remote::uploads::{UPLOADS_DIR, session_uploads_dir},
+        };
+        let dir = tmpdir("fence");
+        let file = saved(&dir, &["a photo is attached"]).await;
+        let state = dir.join("state");
+        let started_with = dir.join("started-with.jsonl");
+        let policy = std::sync::Arc::new(ToolPolicy::new(
+            "amp-manager",
+            false,
+            Policy::parse(Some(&serde_json::json!({"read": {"*": "deny"}}))).unwrap(),
+            &dir,
+        ));
+        policy.set_uploads(
+            state.join(UPLOADS_DIR),
+            session_uploads_dir(&state, &started_with),
+        );
+        let (old, new) = (
+            session_uploads_dir(&state, &started_with).unwrap(),
+            session_uploads_dir(&state, &file).unwrap(),
+        );
+        for d in [&old, &new] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("u1-photo.png"), b"png").unwrap();
+        }
+        let read = |p: &std::path::Path| {
+            policy
+                .check(
+                    "read",
+                    &serde_json::json!({"path": p.display().to_string()}),
+                )
+                .map_err(|d| d.reason)
+        };
+        assert_eq!(
+            read(&new.join("u1-photo.png")),
+            Err(DenialReason::OtherUploads)
+        );
+
+        let control = ChatSessions::new(
+            harness().await,
+            &dir,
+            &dir,
+            "amp-manager",
+            "amp-manager",
+            "faux/faux-1".to_owned(),
+            std::sync::Arc::new(std::sync::Mutex::new(Some(started_with))),
+        )
+        .with_uploads_fence(Some(std::sync::Arc::clone(&policy)), &state);
+        control
+            .resume(amp_tui::ResumeRequest {
+                path: file.clone(),
+                id: "01a1…c795".to_owned(),
+                messages: 1,
+                modified_at: std::time::SystemTime::now(),
+            })
+            .await
+            .expect("the switch succeeds");
+
+        assert_eq!(
+            read(&new.join("u1-photo.png")),
+            Ok(()),
+            "the resumed chat's own"
+        );
+        assert_eq!(
+            read(&old.join("u1-photo.png")),
+            Err(DenialReason::OtherUploads),
+            "the chat it left is another session now"
         );
     }
 

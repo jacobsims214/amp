@@ -19,8 +19,8 @@ import (
 func (r *Repo) GetOrgRemotePolicy(ctx context.Context, orgID int) (domain.RemotePolicy, error) {
 	var p domain.RemotePolicy
 	err := r.db.QueryRow(ctx, `SELECT remote_control_enabled, remote_idle_timeout_min, remote_max_lifetime_hours,
-		remote_device_pin_days FROM orgs WHERE id = $1`, orgID).Scan(&p.Enabled, &p.IdleTimeoutMin, &p.MaxLifetimeHours,
-		&p.DevicePinDays)
+		remote_device_pin_days, remote_device_approval FROM orgs WHERE id = $1`, orgID).Scan(&p.Enabled, &p.IdleTimeoutMin,
+		&p.MaxLifetimeHours, &p.DevicePinDays, &p.DeviceApproval)
 	if err == pgx.ErrNoRows {
 		return p, fmt.Errorf("org %d: %w", orgID, ErrNotFound)
 	}
@@ -30,9 +30,13 @@ func (r *Repo) GetOrgRemotePolicy(ctx context.Context, orgID int) (domain.Remote
 // SetOrgRemotePolicy stores orgID's remote control setting. The values must
 // already be in range (the table checks them too).
 func (r *Repo) SetOrgRemotePolicy(ctx context.Context, orgID int, p domain.RemotePolicy) error {
+	approval := p.DeviceApproval
+	if approval == "" {
+		approval = domain.RemoteDeviceApprovalAMP
+	}
 	tag, err := r.db.Exec(ctx, `UPDATE orgs SET remote_control_enabled = $2, remote_idle_timeout_min = $3,
-		remote_device_pin_days = $4, remote_max_lifetime_hours = $5 WHERE id = $1`,
-		orgID, p.Enabled, p.IdleTimeoutMin, p.DevicePinDays, p.MaxLifetimeHours)
+		remote_device_pin_days = $4, remote_max_lifetime_hours = $5, remote_device_approval = $6 WHERE id = $1`,
+		orgID, p.Enabled, p.IdleTimeoutMin, p.DevicePinDays, p.MaxLifetimeHours, approval)
 	if err == nil && tag.RowsAffected() == 0 {
 		return fmt.Errorf("org %d: %w", orgID, ErrNotFound)
 	}
@@ -48,6 +52,22 @@ func (r *Repo) RemoteEnabledOrgIDs(ctx context.Context, userID int) ([]int, erro
 		return nil, err
 	}
 	return collect(rows, func(row rowScanner, id *int) error { return row.Scan(id) })
+}
+
+// ProjectDeviceApproval is the device_approval setting of projectID's org
+// (#6251, 8.5.2): "amp" or "keyboard"; "amp" for a project with no org.
+// amp-api only (the relay never reads remote_device_approval, migration 069).
+func (r *Repo) ProjectDeviceApproval(ctx context.Context, projectID int) (string, error) {
+	var v *string
+	err := r.db.QueryRow(ctx, `SELECT o.remote_device_approval FROM projects p LEFT JOIN orgs o ON o.id = p.org_id
+		WHERE p.id = $1`, projectID).Scan(&v)
+	if err == pgx.ErrNoRows {
+		return "", fmt.Errorf("project %d: %w", projectID, ErrNotFound)
+	}
+	if err != nil || v == nil {
+		return domain.RemoteDeviceApprovalAMP, err
+	}
+	return *v, nil
 }
 
 // ProjectRemotePolicy is the remote control policy that applies to a
@@ -67,7 +87,10 @@ func (r *Repo) ProjectRemotePolicy(ctx context.Context, projectID int) (domain.R
 		return p, nil, err
 	}
 	if enabled != nil {
-		p = domain.RemotePolicy{Enabled: *enabled, IdleTimeoutMin: *idle, MaxLifetimeHours: *life, DevicePinDays: *pin}
+		// DeviceApproval isn't read here: the relay calls this, and its role
+		// doesn't depend on migration 069 (ProjectDeviceApproval does).
+		p = domain.RemotePolicy{Enabled: *enabled, IdleTimeoutMin: *idle, MaxLifetimeHours: *life, DevicePinDays: *pin,
+			DeviceApproval: domain.RemoteDeviceApprovalAMP}
 	}
 	return p, orgID, nil
 }
@@ -76,12 +99,14 @@ const remoteSessionCols = `id, owner_user_id, project_id, host, os, harness_vers
 	protocol_version, holder_node, state, end_reason, started_at, heartbeat_at, last_activity_at, expires_at, ended_at,
 	connect_token_expires_at, model, current_ticket_id,
 	COALESCE(current_ticket_name, (SELECT t.name FROM tasks t
-		WHERE t.id = remote_sessions.current_ticket_id AND t.project_id = remote_sessions.project_id))`
+		WHERE t.id = remote_sessions.current_ticket_id AND t.project_id = remote_sessions.project_id)),
+	mode, label, proven_at, agent_token_id`
 
 func scanRemoteSession(row rowScanner, s *domain.RemoteSession) error {
 	return row.Scan(&s.ID, &s.OwnerUserID, &s.ProjectID, &s.Host, &s.OS, &s.HarnessVersion, &s.HarnessID, &s.HarnessPub,
 		&s.ProtocolVersion, &s.HolderNode, &s.State, &s.EndReason, &s.StartedAt, &s.HeartbeatAt, &s.LastActivityAt,
-		&s.ExpiresAt, &s.EndedAt, &s.ConnectTokenExpiresAt, &s.Model, &s.CurrentTicketID, &s.CurrentTicketName)
+		&s.ExpiresAt, &s.EndedAt, &s.ConnectTokenExpiresAt, &s.Model, &s.CurrentTicketID, &s.CurrentTicketName,
+		&s.Mode, &s.Label, &s.ProvenAt, &s.AgentTokenID)
 }
 
 // CreateRemoteSession inserts an active session. ID, OwnerUserID, ProjectID,
@@ -91,12 +116,16 @@ func (r *Repo) CreateRemoteSession(ctx context.Context, s domain.RemoteSession) 
 	if s.ProtocolVersion == 0 {
 		s.ProtocolVersion = 1
 	}
+	if s.Mode == "" {
+		s.Mode = domain.RemoteModeInteractive
+	}
 	var out domain.RemoteSession
 	err := scanRemoteSession(r.db.QueryRow(ctx, `INSERT INTO remote_sessions
-		(id, owner_user_id, project_id, host, os, harness_version, harness_id, harness_pub, protocol_version, holder_node, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING `+remoteSessionCols,
+		(id, owner_user_id, project_id, host, os, harness_version, harness_id, harness_pub, protocol_version, holder_node,
+		 expires_at, mode, label, agent_token_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING `+remoteSessionCols,
 		s.ID, s.OwnerUserID, s.ProjectID, s.Host, s.OS, s.HarnessVersion, s.HarnessID, s.HarnessPub, s.ProtocolVersion,
-		s.HolderNode, s.ExpiresAt), &out)
+		s.HolderNode, s.ExpiresAt, s.Mode, s.Label, s.AgentTokenID), &out)
 	if err != nil {
 		return nil, fmt.Errorf("create remote session: %w", err)
 	}
@@ -182,6 +211,14 @@ func (r *Repo) CountActiveRemoteSessions(ctx context.Context, ownerUserID int) (
 	err := r.db.QueryRow(ctx, `SELECT COUNT(*) FROM remote_sessions WHERE owner_user_id = $1 AND state = 'active'`,
 		ownerUserID).Scan(&n)
 	return n, err
+}
+
+// SetRemoteSessionAgentToken records the credential of a session's latest
+// refresh (protocol 8.4.3): the agent token's id, or nil for OAuth. Revoking
+// that token then ends the session (EndAgentTokenRemoteSessions).
+func (r *Repo) SetRemoteSessionAgentToken(ctx context.Context, id string, tokenID *int) error {
+	_, err := r.db.Exec(ctx, `UPDATE remote_sessions SET agent_token_id = $2 WHERE id = $1`, id, tokenID)
+	return err
 }
 
 // SetRemoteConnectToken records the hash of a session's new connect token.
@@ -312,6 +349,96 @@ func (r *Repo) endRemoteSessions(ctx context.Context, where, reason string, args
 		return nil, fmt.Errorf("end remote sessions: %w", err)
 	}
 	return collect(rows, scanRemoteSession)
+}
+
+// ---- Proven sessions (#6305, protocol 8.2, 12.6) ----
+
+// ProveRemoteSession marks session id proven (the relay accepted its first
+// envelope, verified with the registered harness key) and, in the same
+// transaction, ends with reason superseded the owner's other live sessions of
+// the same harness and project that started before it. proved is false when
+// the session was already proven or isn't active (the compare-and-set from
+// null happens once, on whichever replica holds the session); nothing is
+// superseded then. Only a daemon supersedes, and only daemon sessions: an
+// interactive /remote is a new session per chat (12.5), and several chats on
+// one laptop share the harness key.
+func (r *Repo) ProveRemoteSession(ctx context.Context, id string) (proved bool, superseded []domain.RemoteSession, err error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return false, nil, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	var (
+		owner, project int
+		harness, mode  string
+		started        time.Time
+	)
+	err = tx.QueryRow(ctx, `UPDATE remote_sessions SET proven_at = NOW()
+		WHERE id = $1 AND state = 'active' AND proven_at IS NULL
+		RETURNING owner_user_id, project_id, harness_id, mode, started_at`, id).
+		Scan(&owner, &project, &harness, &mode, &started)
+	if err == pgx.ErrNoRows {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, fmt.Errorf("prove remote session: %w", err)
+	}
+	if mode == domain.RemoteModeDaemon {
+		rows, err := tx.Query(ctx, `UPDATE remote_sessions SET state = 'ended', end_reason = $1, ended_at = NOW()
+			WHERE state = 'active' AND id <> $2 AND owner_user_id = $3 AND harness_id = $4 AND project_id = $5
+			  AND mode = 'daemon' AND started_at < $6
+			RETURNING `+remoteSessionCols, domain.RemoteEndSuperseded, id, owner, harness, project, started)
+		if err != nil {
+			return false, nil, fmt.Errorf("supersede remote sessions: %w", err)
+		}
+		if superseded, err = collect(rows, scanRemoteSession); err != nil {
+			return false, nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, nil, err
+	}
+	return true, superseded, nil
+}
+
+// EndUnprovenRemoteSessions ends (reason unproven) the live sessions that
+// started at or before cutoff and still have no accepted envelope (#6305).
+//
+// With node set (a relay replica's api_nodes id, CLUSTER_MODE on) it ends
+// only the sessions that replica could have proven (#6321): those it holds,
+// those with no holder, and those whose holder hasn't heartbeated for
+// deadFor (the replica is gone and nobody took the session over). A session
+// another live replica holds is skipped: during a rolling update that may be
+// a replica from before #6251, which never sets proven_at. skip lists
+// sessions the caller took over from another replica within the last 120 s;
+// their 120 s to prove themselves start at the takeover. An empty node (one
+// replica) ends every unproven session past cutoff, as before.
+func (r *Repo) EndUnprovenRemoteSessions(ctx context.Context, cutoff time.Time, node string, deadFor time.Duration, skip []string) ([]domain.RemoteSession, error) {
+	if skip == nil {
+		skip = []string{} // id = ANY(NULL) would skip every row
+	}
+	return r.endRemoteSessions(ctx, `proven_at IS NULL AND started_at <= $2
+		AND ($3 = '' OR remote_sessions.holder_node IS NULL OR remote_sessions.holder_node = $3 OR NOT EXISTS (
+			SELECT 1 FROM api_nodes n WHERE n.id = remote_sessions.holder_node
+			  AND n.heartbeat_at > NOW() - $4::float8 * interval '1 second'))
+		AND NOT (id = ANY($5::text[]))`,
+		domain.RemoteEndUnproven, cutoff, node, deadFor.Seconds(), skip)
+}
+
+// LatestProvenRemoteSession is the id of ownerUserID's newest live, proven
+// session of harnessID (on projectID when it is positive), for
+// GET /api/sessions/by-harness (12.6). ErrNotFound when there is none: an
+// unproven session is never the answer.
+func (r *Repo) LatestProvenRemoteSession(ctx context.Context, ownerUserID int, harnessID string, projectID int) (string, error) {
+	var id string
+	err := r.db.QueryRow(ctx, `SELECT id FROM remote_sessions
+		WHERE owner_user_id = $1 AND harness_id = $2 AND state = 'active' AND proven_at IS NOT NULL
+		  AND ($3 <= 0 OR project_id = $3)
+		ORDER BY started_at DESC, id DESC LIMIT 1`, ownerUserID, harnessID, projectID).Scan(&id)
+	if err == pgx.ErrNoRows {
+		return "", fmt.Errorf("remote session: %w", ErrNotFound)
+	}
+	return id, err
 }
 
 // ---- Which replica holds a session (multi-replica relay, #2377) ----

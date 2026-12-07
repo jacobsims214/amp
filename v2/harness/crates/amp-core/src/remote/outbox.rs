@@ -17,12 +17,15 @@ use std::{
 
 use serde_json::Value;
 
-use super::envelope::{EventSigner, MAX_EVENT_BYTES};
+use super::envelope::{EventSigner, MAX_EVENT_BYTES, MAX_HISTORY_PAGE_BYTES};
 use super::relay::now_ms;
 use crate::chat_event::{ChatEvent, NoticeLevel};
 
 /// The notice code that marks a gap in the events (section 6.4).
 pub const GAP_CODE: &str = "events_dropped";
+
+/// The event op whose `through_seq` the outbox fills in as it signs (6.6.4).
+pub const HISTORY_PAGE: &str = "history_page";
 
 /// What an unsigned event is counted as beyond its body: the other envelope members and the
 /// signature (about 400 bytes) with room to spare.
@@ -86,7 +89,13 @@ pub struct Outbox {
     /// The seq of a gap notice the relay hasn't accepted yet.
     gap_seq: Option<i64>,
     stats: Arc<Mutex<OutboxStats>>,
+    /// A daemon's seq ceiling (12.6, #6304): no event above it is signed until [`Reserve`]
+    /// wrote a higher one. `None`: no ceiling (an interactive chat).
+    ceiling: Option<(i64, Reserve)>,
 }
+
+/// Raises a daemon's seq ceiling durably: `Ok` once the new ceiling is on disk.
+pub type Reserve = Box<dyn FnMut(i64) -> Result<(), String> + Send>;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -116,7 +125,44 @@ impl Outbox {
             dropped: 0,
             gap_seq: None,
             stats,
+            ceiling: None,
         }
+    }
+
+    /// Signs nothing above `ceiling` until `reserve` wrote a higher one (12.6, #6304).
+    pub fn set_ceiling(&mut self, ceiling: i64, reserve: Reserve) {
+        self.ceiling = Some((ceiling, reserve));
+    }
+
+    /// Makes sure seqs up to `highest` may be signed: raises the ceiling to
+    /// [`super::daemon::ceiling_for`]`(highest)` first when it is lower. `false` when that write
+    /// failed: nothing past the old ceiling is signed, the events wait and the next batch tries
+    /// again.
+    fn reserve_through(&mut self, highest: i64) -> bool {
+        let Some((ceiling, reserve)) = self.ceiling.as_mut() else {
+            return true;
+        };
+        if highest <= *ceiling {
+            return true;
+        }
+        let new = super::daemon::ceiling_for(highest);
+        match reserve(new) {
+            Ok(()) => {
+                *ceiling = new;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "remote: the seq ceiling was not written; events wait");
+                false
+            }
+        }
+    }
+
+    /// Whether the next seq may be signed under the ceiling.
+    fn under_ceiling(&self) -> bool {
+        self.ceiling
+            .as_ref()
+            .is_none_or(|(c, _)| self.signer.next_seq() <= *c)
     }
 
     /// Nothing waits for the relay.
@@ -158,9 +204,20 @@ impl Outbox {
     /// unaccepted signed events first; when there are none, the next queued events are signed,
     /// after a gap notice when events were dropped.
     pub fn next_batch(&mut self, max_events: usize, max_bytes: usize) -> Batch {
+        // A daemon reserves its seqs before signing them (#6304): at most a gap notice and a
+        // full fill go into this batch.
+        let fill_events = max_events.min((self.limits.max_events / 2).max(1));
+        if self.inflight.is_empty()
+            && (self.dropped > 0 || !self.queued.is_empty())
+            && !self.reserve_through(self.signer.next_seq() + fill_events as i64)
+        {
+            return Batch {
+                envelopes: Vec::new(),
+            };
+        }
         if self.inflight.is_empty() {
             let now = now_ms();
-            if self.dropped > 0 {
+            if self.dropped > 0 && self.under_ceiling() {
                 // The notice counts against the limits too: make room for it.
                 let notice_bytes = 300 + ENVELOPE_OVERHEAD;
                 while (self.held_events() + 1 > self.limits.max_events
@@ -191,12 +248,12 @@ impl Outbox {
             }
             // At most half the limits go into one batch: while it waits on an outage, the
             // other half keeps the newest events (the tail the page resyncs with).
-            let fill_events = max_events.min((self.limits.max_events / 2).max(1));
             let fill_bytes = max_bytes.min((self.limits.max_bytes / 2).max(1));
             let mut est = self.inflight_bytes;
             while let Some(next) = self.queued.front() {
                 if self.inflight.len() >= fill_events
                     || (!self.inflight.is_empty() && est + next.bytes > fill_bytes)
+                    || !self.under_ceiling()
                 {
                     break;
                 }
@@ -223,17 +280,26 @@ impl Outbox {
         Batch { envelopes }
     }
 
-    fn sign_into_inflight(&mut self, op: &str, device_id: Option<&str>, body: Value, now: i64) {
-        match self
-            .signer
-            .sign_at_most(op, device_id, body, now, MAX_EVENT_BYTES)
-        {
+    fn sign_into_inflight(&mut self, op: &str, device_id: Option<&str>, mut body: Value, now: i64) {
+        // A latest history page sits at its place in the stream (6.6.4): it reflects every
+        // event signed before it, so its `through_seq` is its own seq - 1, known only now. An
+        // older page's is null and stays so. A page has its own, lower cap (6.6.6).
+        let max = if op == HISTORY_PAGE {
+            if body.get("through_seq").is_some_and(Value::is_i64) {
+                body["through_seq"] = Value::from(self.signer.next_seq() - 1);
+            }
+            MAX_HISTORY_PAGE_BYTES
+        } else {
+            MAX_EVENT_BYTES
+        };
+        match self.signer.sign_at_most(op, device_id, body, now, max) {
             Ok(Some(env)) => {
                 self.inflight_bytes += env.len();
                 self.inflight.push_back((seq_of(&env), env));
             }
-            // Section 6.5: an event never exceeds 1 MiB (the feed's caps keep it far below).
-            Ok(None) => tracing::warn!(op, "remote: an event over 1 MiB was dropped"),
+            // Section 6.5: an event never exceeds 1 MiB (the feed's caps keep it far below); a
+            // history page that didn't fit 512 KiB is not sent (the browser asks again).
+            Ok(None) => tracing::warn!(op, max, "remote: an event over its cap was dropped"),
             Err(e) => tracing::warn!(op, error = %e, "remote: an event could not be signed"),
         }
     }
@@ -432,6 +498,34 @@ mod tests {
         assert!(s.peak_events <= 10 && s.dropped == 91, "{s:?}");
     }
 
+    /// #6258: a latest history page gets `through_seq` = its own seq - 1 as it is signed; an
+    /// older page's null stays null.
+    #[test]
+    fn a_latest_page_is_placed_in_the_stream_when_signed() {
+        let (mut o, _) = outbox(10, 8 * 1024 * 1024);
+        o.push("chat_event", None, notice(0));
+        o.push("chat_event", None, notice(1));
+        o.push(
+            HISTORY_PAGE,
+            Some("dev"),
+            json!({"through_seq": 0, "events": []}),
+        );
+        o.push(
+            HISTORY_PAGE,
+            Some("dev"),
+            json!({"through_seq": null, "events": []}),
+        );
+        let envs: Vec<Value> = o
+            .next_batch(64, 4 * 1024 * 1024)
+            .envelopes
+            .iter()
+            .map(|e| parse(e))
+            .collect();
+        assert_eq!(envs[2]["seq"], 3);
+        assert_eq!(envs[2]["body"]["through_seq"], 2);
+        assert_eq!(envs[3]["body"]["through_seq"], Value::Null);
+    }
+
     /// An event too big for the wire takes no seq, so the next one follows on.
     #[test]
     fn an_oversized_event_leaves_no_seq_gap() {
@@ -450,5 +544,51 @@ mod tests {
             .map(|e| parse(e)["seq"].as_i64().unwrap())
             .collect();
         assert_eq!(seqs, vec![1, 2]);
+    }
+
+    /// #6304: a daemon signs nothing above its ceiling until the higher one is written; a failed
+    /// write leaves the events unsigned, and the next batch tries again.
+    #[test]
+    fn a_daemon_reserves_its_seqs_before_signing_them() {
+        let (mut o, _) = outbox(10, 8 * 1024 * 1024);
+        let written: Arc<Mutex<Vec<i64>>> = Arc::default();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (w, f) = (Arc::clone(&written), Arc::clone(&fail));
+        o.set_ceiling(
+            0,
+            Box::new(move |c| {
+                if f.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("disk full".into());
+                }
+                w.lock().unwrap().push(c);
+                Ok(())
+            }),
+        );
+        o.push("chat_event", None, notice(0));
+        o.push("chat_event", None, notice(1));
+        assert!(o.next_batch(64, 4 * 1024 * 1024).envelopes.is_empty());
+        assert_eq!(o.held_events(), 2, "the events wait unsigned");
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let b = o.next_batch(64, 4 * 1024 * 1024);
+        assert_eq!(b.envelopes.len(), 2);
+        // A block of 1000 past the highest seq this batch could sign (1 + half the cap).
+        assert_eq!(*written.lock().unwrap(), vec![1 + 5 + 999]);
+        assert!(!o.accepted(2));
+        // Within the ceiling: no write.
+        o.push("chat_event", None, notice(2));
+        assert_eq!(o.next_batch(64, 4 * 1024 * 1024).envelopes.len(), 1);
+        assert_eq!(written.lock().unwrap().len(), 1);
+    }
+
+    /// A resumed daemon starts at the seq the relay gave it (12.6).
+    #[test]
+    fn a_resumed_signer_starts_where_it_is_told() {
+        let stats = Arc::new(Mutex::new(OutboxStats::default()));
+        let signer =
+            EventSigner::with_next_seq(KeyPair::generate(), "rs_AAAAAAAAAAAAAAAAAAAAAA", 1001);
+        let mut o = Outbox::new(signer, OutboxLimits::default(), stats);
+        o.push("chat_event", None, notice(0));
+        let b = o.next_batch(64, 4 * 1024 * 1024);
+        assert_eq!(parse(&b.envelopes[0])["seq"], 1001);
     }
 }

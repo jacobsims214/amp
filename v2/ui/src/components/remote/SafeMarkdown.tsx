@@ -7,11 +7,14 @@
  *    is fetched (images are a prompt-injection exfiltration channel);
  *  - links only for http(s) and mailto, always showing the full URL, opened
  *    in a new tab without referrer or opener;
- *  - a single newline is a line break, as in the terminal (remarkSoftBreaks).
+ *  - a single newline is a line break, as in the terminal (remarkSoftBreaks);
+ *  - headings start at h2 under the page's h1 and never skip a level
+ *    (remarkHeadingLevels, #6368).
  */
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { safeUrl } from '../../lib/safeUrl'
+import remarkHeadingLevels from './remarkHeadingLevels'
 import remarkSoftBreaks from './remarkSoftBreaks'
 
 
@@ -20,9 +23,13 @@ const nodeText = (children: React.ReactNode): string =>
     : typeof children === 'string' || typeof children === 'number' ? String(children) : ''
 
 const components: Components = {
-  h1: ({ children }) => <h3 className="text-[14px] font-semibold text-ink mt-3 mb-1 first:mt-0">{children}</h3>,
-  h2: ({ children }) => <h4 className="text-[13.5px] font-semibold text-ink mt-3 mb-1 first:mt-0">{children}</h4>,
-  h3: ({ children }) => <h5 className="text-[13px] font-semibold text-ink mt-3 mb-1 first:mt-0">{children}</h5>,
+  // remarkHeadingLevels has already renumbered a message's headings from h2 (the page title is
+  // the h1, #6368), so h2 is the message's top heading and h4-h6 share the smallest size.
+  h2: ({ children }) => <h2 className="text-[14px] font-semibold text-ink mt-3 mb-1 first:mt-0">{children}</h2>,
+  h3: ({ children }) => <h3 className="text-[13.5px] font-semibold text-ink mt-3 mb-1 first:mt-0">{children}</h3>,
+  h4: ({ children }) => <h4 className="text-[13px] font-semibold text-ink mt-3 mb-1 first:mt-0">{children}</h4>,
+  h5: ({ children }) => <h5 className="text-[13px] font-semibold text-ink mt-3 mb-1 first:mt-0">{children}</h5>,
+  h6: ({ children }) => <h6 className="text-[13px] font-semibold text-ink mt-3 mb-1 first:mt-0">{children}</h6>,
   p: ({ children }) => <p className="text-[14px] leading-6 text-ink mb-2 last:mb-0">{children}</p>,
   code: ({ children, className }) => className?.includes('language-')
     ? <pre className="p-2.5 text-xs leading-relaxed overflow-x-auto mb-2 font-mono bg-surface-2 border border-line text-ink"><code>{children}</code></pre>
@@ -53,7 +60,7 @@ const components: Components = {
 export function SafeMarkdown({ children }: { children: string }) {
   return (
     <div className="min-w-0 break-words">
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkSoftBreaks]} urlTransform={safeUrl} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm, remarkSoftBreaks, remarkHeadingLevels]} urlTransform={safeUrl} components={components}>
         {children}
       </ReactMarkdown>
     </div>

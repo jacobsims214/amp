@@ -3,6 +3,7 @@ import { unpairedCrypto, type RemoteCrypto } from './crypto'
 import { hasWebCrypto, webRemoteCrypto } from './webCrypto'
 import { httpTransport, type RelayTransport } from './transport'
 import { sessionPageOnly } from './keyGate'
+import type { DeviceApprovalApi } from './deviceRequest'
 import type { Me } from '../types'
 
 /** What the remote-control UI talks to. Tests and the dev mock swap both. */
@@ -11,6 +12,8 @@ export interface RemoteDeps {
   crypto: RemoteCrypto
   /** True when running against the in-memory mock relay (VITE_REMOTE_MOCK=1 builds only). */
   mock: boolean
+  /** amp-api's device-approval calls for a new device (protocol 7.8.2); the HTTP client when left out. */
+  approval?: DeviceApprovalApi
 }
 
 /**

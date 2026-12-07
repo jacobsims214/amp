@@ -47,6 +47,9 @@ const maxMCPRequestBody = domain.MaxArtifactBytes * 2
 // mcpHTTPConfig is everything the public MCP listener needs beyond the
 // MCP server itself.
 type mcpHTTPConfig struct {
+	// Harness, when set, serves /harness/v1/ (remote-control protocol 8.5.3,
+	// AMP #6268) behind the same verifier as /mcp.
+	Harness http.Handler
 	// PublicURL is the canonical MCP resource URL (RFC 8707/9728), e.g.
 	// https://amp.example.com/mcp.
 	PublicURL string
@@ -98,6 +101,10 @@ func newMCPHTTPHandler(srv *mcpserver.MCPServer, verifier *auth.Verifier, cfg mc
 		})
 	})
 	mux.Handle("/", verifier.Middleware(limitMCPBody(streamable)))
+	if cfg.Harness != nil {
+		// Its own body limits (8 KiB); the MCP JSON-RPC limit doesn't apply.
+		mux.Handle("/harness/v1/", verifier.Middleware(cfg.Harness))
+	}
 
 	c := cors.New(cors.Options{
 		AllowOriginFunc: newOriginMatcher(cfg.AllowedOrigins),

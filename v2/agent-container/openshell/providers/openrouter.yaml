@@ -1,0 +1,23 @@
+# OpenShell provider profile: OpenRouter key for amp-harness (#6291). Imported by ../run.sh.
+# Same as OpenShell's providers/openrouter.yaml, with `binaries` naming this image's amp-harness.
+id: amp-agent-openrouter
+display_name: OpenRouter (amp-harness)
+description: OpenRouter inference API for amp-harness
+category: inference
+inference_capable: true
+credentials:
+  - name: api_key
+    description: OpenRouter API key
+    env_vars: [OPENROUTER_API_KEY]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [api_key]
+endpoints:
+  - host: openrouter.ai
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+binaries: [/usr/local/bin/amp-harness]
