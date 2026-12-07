@@ -20,6 +20,10 @@ export interface DeviceApprovalApi {
   listHarnesses(): Promise<RemoteHarness[]>
   createRequest(msg: DeviceRequestMessage): Promise<{ request_id: string; state: string; expires_at_ms: number }>
   getRequest(id: string): Promise<DeviceRequestDetail>
+  /** The caller's requests of the last 7 days (`?state=all`), to take up one of this device's again (AMP #6409). */
+  listRequests(): Promise<DeviceRequestDetail[]>
+  /** The owner approves a request (8.5.2): from the waiting screen, for this very device (AMP #6409). */
+  approveRequest(id: string): Promise<void>
   /** The requester gives up (`DELETE`, best effort). `leaving`: the page is going away, so the call must outlive it. */
   cancelRequest(id: string, leaving?: boolean): Promise<void>
 }
@@ -28,6 +32,8 @@ export const httpDeviceApproval: DeviceApprovalApi = {
   listHarnesses: () => api.listRemoteHarnesses(),
   createRequest: msg => api.createDeviceRequest(msg),
   getRequest: id => api.getDeviceRequest(id),
+  listRequests: () => api.listRecentDeviceRequests(),
+  approveRequest: async id => { await api.approveDeviceRequest(id) },
   async cancelRequest(id, leaving) {
     if (leaving) {
       // A normal fetch is cut off by the unload; keepalive lets the DELETE finish (7.8.2: leaving cancels).
@@ -89,6 +95,7 @@ export function createRefusalText(code: string | undefined, fallback: string): {
 export function requestEndText(state: string, code?: string | null): { title: string; message: string } {
   if (state === 'denied' || code === 'rejected') return { title: 'Not approved', message: 'The request was denied. Nothing was paired. Ask again only if you meant to use this device.' }
   if (state === 'expired' || code === 'request_expired') return { title: 'The request expired', message: 'Nobody approved it within 10 minutes. Ask again, then approve it in AMP or at the laptop.' }
+  if (state === 'revoked') return { title: 'This device was revoked', message: 'It was approved, then revoked in AMP. Ask again only if you meant to use this device.' }
   if (state === 'cancelled') return { title: 'Request cancelled', message: 'Nothing was paired. You can ask again, or pair from the laptop.' }
   const why: Record<string, string> = {
     wrong_user: 'The laptop is signed in to AMP as someone else. Only the person who started the session can add a device.',
@@ -102,4 +109,37 @@ export function requestEndText(state: string, code?: string | null): { title: st
     amp_approval_disabled: 'This laptop only takes new devices paired at its keyboard.',
   }
   return { title: 'Not paired', message: (code && why[code]) || `The laptop couldn't add this device (${code ?? 'failed'}).` }
+}
+
+/**
+ * Words for an approval whose signed result this page never got (AMP #6409): amp-api says the
+ * laptop pinned this device, but the page pins only on the laptop's own signed `pair_result`
+ * (7.8.5), and the relay no longer holds it.
+ */
+export function missedResultText(): { title: string; message: string } {
+  return { title: 'Approval not confirmed here', message: 'The laptop added this device, but this page missed its signed confirmation. Ask again and approve once more to finish pairing.' }
+}
+
+/** How an owner's approve or deny ended, as an approval card or the waiting screen shows it. */
+export type DecisionOutcome =
+  | { kind: 'approved' }
+  | { kind: 'denied' }
+  | { kind: 'final'; message: string }
+  | { kind: 'error'; message: string; reauth?: boolean }
+
+/** What a failed decision means to the person, from the server's stable code (also the waiting screen's in-place approve). */
+export function decisionFailure(e: unknown): DecisionOutcome {
+  const err = e as HttpError
+  switch (err?.code) {
+    case 'reauth_required':
+      return { kind: 'error', reauth: true, message: 'Approving a device needs a recent sign-in. Sign in again, then approve it.' }
+    case 'request_expired':
+      return { kind: 'final', message: 'This request expired before it was decided. Ask again from the new device.' }
+    case 'amp_approval_disabled':
+      return { kind: 'final', message: 'Your organization approves new devices on the laptop only: press y in the harness there.' }
+    case 'already_decided':
+      return { kind: 'final', message: 'This request was already decided, on the laptop or in another tab.' }
+    default:
+      return { kind: 'error', message: err instanceof Error ? err.message : 'The decision failed. Try again.' }
+  }
 }

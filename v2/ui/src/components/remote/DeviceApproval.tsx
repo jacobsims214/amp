@@ -17,7 +17,8 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import { Check, LogIn, Smartphone, X } from 'lucide-react'
-import { api, type DeviceRequest, type HttpError } from '../../api/client'
+import { api, type DeviceRequest } from '../../api/client'
+import { decisionFailure, type DecisionOutcome as Outcome } from '../../remote/deviceRequest'
 import { useVisibleInterval } from '../../hooks/useVisibleInterval'
 import { signInAgainUrl } from '../../lib/session'
 import { ago } from '../../remote/toolText'
@@ -26,32 +27,9 @@ import { deviceNameFromUA } from '../../remote/deviceName'
 /** How often the pending list is read while the tab is visible. A new device waits on this. */
 export const DEVICE_REQUEST_POLL_MS = 10_000
 
-type Outcome =
-  | { kind: 'approved' }
-  | { kind: 'denied' }
-  | { kind: 'final'; message: string }
-  | { kind: 'error'; message: string; reauth?: boolean }
-
 const clock = (ms: number) => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
 
 const deviceLabel = (r: DeviceRequest) => r.device_name?.trim() || (r.user_agent ? deviceNameFromUA(r.user_agent) : '') || 'A new browser'
-
-/** What a failed decision means to the person, from the server's stable code. */
-function failure(e: unknown): Outcome {
-  const err = e as HttpError
-  switch (err?.code) {
-    case 'reauth_required':
-      return { kind: 'error', reauth: true, message: 'Approving a device needs a recent sign-in. Sign in again, then approve it.' }
-    case 'request_expired':
-      return { kind: 'final', message: 'This request expired before it was decided. Ask again from the new device.' }
-    case 'amp_approval_disabled':
-      return { kind: 'final', message: 'Your organization approves new devices on the laptop only: press y in the harness there.' }
-    case 'already_decided':
-      return { kind: 'final', message: 'This request was already decided, on the laptop or in another tab.' }
-    default:
-      return { kind: 'error', message: err instanceof Error ? err.message : 'The decision failed. Try again.' }
-  }
-}
 
 function RequestCard({ r, now, bar, onDecided }: {
   r: DeviceRequest; now: number; bar: boolean; onDecided: () => void
@@ -70,7 +48,7 @@ function RequestCard({ r, now, bar, onDecided }: {
       else await api.denyDeviceRequest(r.request_id)
       setOutcome({ kind: approve ? 'approved' : 'denied' })
     } catch (e) {
-      setOutcome(failure(e))
+      setOutcome(decisionFailure(e))
     } finally {
       setBusy(null)
       onDecided()
