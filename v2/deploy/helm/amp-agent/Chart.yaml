@@ -7,4 +7,4 @@ description: >-
   and an optional custom OpenAI-compatible model provider.
 type: application
 version: 0.1.0
-appVersion: "0.6.0"
+appVersion: "0.6.3"
