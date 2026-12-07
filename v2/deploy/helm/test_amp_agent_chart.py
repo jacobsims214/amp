@@ -21,7 +21,7 @@ This test pins down, for the default example values and a few variants:
   [models], [roles.*] or [server] table.
 - The render guards refuse secrets in extraEnv.
 - A provider.model change alone changes the pod's harness-config checksum.
-- For the deployed values (amp-v2, avware-website), the model every role runs
+- For the deployed values (amp-v2, avware-website, content-pipeline, turnstone), the model every role runs
   on has a thinking_map sending only a reasoning_effort the Avware gateway
   accepts (none, low, high, xhigh), and medium (inherit mode's default level)
   sends "high" (AMP #6408: the gateway 400s on "medium").
@@ -276,7 +276,7 @@ def test_checksum():
 # medium (inherit mode's default for every role) went out as "medium" and every request 400'd.
 GATEWAY_EFFORTS = {"none", "low", "high", "xhigh"}
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
-DEPLOYED_VALUES = ("values-amp-v2.yaml", "values-avware-website.yaml")
+DEPLOYED_VALUES = ("values-amp-v2.yaml", "values-avware-website.yaml", "values-content-pipeline.yaml", "values-turnstone.yaml")
 
 
 def role_model_spec(docs):
