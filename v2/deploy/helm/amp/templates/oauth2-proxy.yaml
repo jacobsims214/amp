@@ -120,7 +120,7 @@ spec:
             {{- end }}
             {{- if eq $sessionStore "redis" }}
             - name: OAUTH2_PROXY_REDIS_PASSWORD
-              valueFrom: { secretKeyRef: { name: amp-valkey-users, key: default } }
+              valueFrom: { secretKeyRef: { name: {{ include "amp.valkeySecret" $ }}, key: {{ include "amp.valkeySecretKey" $ }} } }
             {{- end }}
           ports:
             - name: http

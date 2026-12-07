@@ -32,6 +32,10 @@ jobs:
         run: |
           helm repo add valkey https://valkey.io/valkey-helm/
           helm dependency build v2/deploy/helm/amp
+      - name: helm lint (default and production values)
+        run: |
+          helm lint v2/deploy/helm/amp
+          helm lint v2/deploy/helm/amp -f v2/deploy/helm/amp/values-production.yaml
       - name: PyYAML
         run: python3 -m pip install --user pyyaml
       - name: relay on/off template tests + envoy validate
@@ -42,3 +46,5 @@ jobs:
         run: python3 v2/deploy/helm/test_client_ip_chart.py --envoy-validate --envoy-run
       - name: receipt evidence store (local PVC / bundled SeaweedFS / external S3, #126 #144) template tests
         run: python3 v2/deploy/helm/test_receipts_store_chart.py
+      - name: production keeps no secret values in git (AMP #6381) template tests
+        run: python3 v2/deploy/helm/test_prod_secrets_chart.py
