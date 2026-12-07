@@ -20,7 +20,7 @@
   /* Ink */
   --ink:         #16181B;
   --ink-2:       #50555C;
-  --ink-3:       #8E939A;
+  --ink-3:       #676C73;   /* 4.6:1 on --surface-3, 5.3:1 on white (AA small text, #6367) */
   --on-ink:      #FFFFFF;   /* text on black buttons */
 
   /* Action */
@@ -100,11 +100,13 @@
   --st-done:     #F0F1F3;
 
   --danger:      #C23D23;
-  --danger-ink:  #9A2E19;
+  /* Dark *-ink tokens are text colors: each clears 4.5:1 on every dark ground,
+     --surface-3 and the warning-tinted bars included (#6367). */
+  --danger-ink:  #E8806A;
   --success:     #4CAF7C;
-  --success-ink: #3D8A62;
+  --success-ink: #52A678;
   --warning:     #E5A845;
-  --warning-ink: #B07D28;
+  --warning-ink: #D69A3C;
   --violet:      #A88BD8;
   --teal:        #4ECDC4;
   --pink:        #E07FA8;
@@ -268,6 +270,9 @@ html:has([data-remote-session]) body { overscroll-behavior: none; }
 [data-theme="dark"] .amp-btn-primary:hover { background: #FFFFFF; }
 .amp-btn-accent { background: var(--accent); color: #fff; border-color: var(--accent); }
 .amp-btn-accent:hover { background: var(--danger-ink); }
+/* Dark --danger-ink is a light text red, too pale behind the white label: keep the deep red. */
+.dark .amp-btn-accent:hover,
+[data-theme="dark"] .amp-btn-accent:hover { background: #9A2E19; }
 .amp-btn-danger { color: var(--danger-ink); border-color: var(--danger); }
 .amp-btn-danger:hover { background: color-mix(in srgb, var(--danger) 8%, var(--surface)); }
 .amp-btn-ghost { border-color: transparent; background: transparent; color: var(--ink-2); }
