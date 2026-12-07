@@ -615,13 +615,13 @@ export function HeaderFacts({ status, os, host = null }: { status: SessionStatus
   if (host) facts.push(clean(host))
   if (os) facts.push(os)
   if (!facts.length) return null
-  // A phone has one header row for the back link, the host, these facts, the AMP dot, presence and
-  // the ⋯ menu (mockup item 1). It keeps the project — the one fact that says *where* this laptop
-  // is working — and the rest of the detail waits for `sm` up, so the host never has to truncate.
+  // A phone keeps only the project — the one fact that says *where* this laptop is working — on its
+  // own line under the label (#6360; the header's first row holds back, label, AMP, presence and
+  // the ⋯ menu). The rest of the detail waits for `sm` up.
   const first = facts[0]
   return (
     <>
-      <span className="amp-num text-[11.5px] text-ink-2 truncate min-w-0 sm:hidden" data-testid="header-facts-short">{first}</span>
+      <span className="amp-num text-[11.5px] leading-tight text-ink-2 truncate min-w-0 sm:hidden" data-testid="header-facts-short">{first}</span>
       <span className="amp-num text-[11.5px] text-ink-2 truncate min-w-0 hidden sm:inline" data-testid="header-facts">{facts.join(' · ')}</span>
     </>
   )
@@ -669,10 +669,12 @@ export function TicketChip({ status }: { status: SessionStatus | null }) {
 
 /** The harness's own AMP connection (the TUI header's `● connected`), when its status carries it.
  *
- * A phone gets the dot alone, the mockup's own `narrow` rule for this badge: the full word is the
- * widest thing in a one-row header (`slow 812 ms`, `disconnected · retrying…`) and the row has to
- * hold back, host, facts, this, presence and the ⋯ menu. The dot keeps the tone colour, so a slow
- * or lost connection is never invisible, and the word stays in the title and the accessible name.
+ * A phone gets the `AMP` tag and the dot, the mockup's own `narrow` rule for this badge: the full
+ * word is the widest thing in a one-row header (`slow 812 ms`, `disconnected · retrying…`) and the
+ * row has to hold back, host, this, presence and the ⋯ menu. The tag stays (#6360): a bare green dot
+ * beside the `● Laptop online` pill read as a second presence dot. The dot keeps the tone colour,
+ * so a slow or lost connection is never invisible, and the word stays in the title and the
+ * accessible name.
  *
  * On a phone the dot is the *only* thing left, so the colour cannot be the whole message (#4960):
  * an `aria-label` on a bare `<span>` is prohibited on a generic role and drops out of the
@@ -691,7 +693,7 @@ export function AmpConnectionBadge({ status }: { status: SessionStatus | null })
   return (
     <span className="inline-flex items-center gap-1.5 text-[11.5px] whitespace-nowrap text-ink-2" data-testid="amp-connection" role="img"
       title="The laptop's own connection to AMP (its AMP tools), as the harness header shows it" aria-label={`AMP tools ${c.word}`}>
-      <span className="amp-label !text-[9.5px] hidden sm:inline">AMP</span>
+      <span className="amp-label !text-[9.5px]">AMP</span>
       <span className={`w-1.5 h-1.5 rounded-full bg-current ${cls}`} aria-hidden="true" />
       <span className={`hidden sm:inline ${c.tone === 'ok' ? '' : cls}`}>{c.word}</span>
     </span>

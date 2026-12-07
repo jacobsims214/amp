@@ -234,10 +234,12 @@ describe('AmpConnectionBadge: the phone dot still says what it means (#4960)', (
     expect(b).toHaveAccessibleName('AMP tools connected')
   })
 
-  it('keeps the phone layout exactly as the mockup drew it: the dot alone, the words from `sm` up', () => {
+  it('keeps the phone layout short: the AMP tag and the dot, the words from `sm` up', () => {
     badge({ state: 'slow', latency_ms: 812 })
     const b = screen.getByTestId('amp-connection')
-    expect(within(b).getByText('AMP')).toHaveClass('hidden', 'sm:inline')
+    // The tag shows at every width (#6360): a bare dot beside the presence pill read as a second
+    // presence dot on a phone.
+    expect(within(b).getByText('AMP')).not.toHaveClass('hidden')
     expect(within(b).getByText('slow 812 ms')).toHaveClass('hidden', 'sm:inline')
     // The dot is the one thing a phone shows, and it stays decorative: the name above is what speaks.
     const dot = b.querySelector('[aria-hidden="true"]')!

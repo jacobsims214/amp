@@ -385,8 +385,18 @@ describe('Session page', () => {
     expect(h1).toHaveClass('min-w-0', 'overflow-hidden', 'sm:shrink-0')
     expect(h1).not.toHaveClass('shrink-0')
     expect(within(h1).getByText('jacobs-mbp')).toHaveClass('truncate', 'min-w-0')
-    // ...and the facts give up their room before the host does; from `sm` up their box is `contents`.
-    expect(within(row1).getByTestId('header-facts-short').parentElement).toHaveClass('min-w-0', 'shrink-[100]', 'sm:contents')
+    // ...and the project sits on its own line under the label on a phone (#6360: side by side, a
+    // long label squeezed it to a stray "R"), so it ellipsizes against the block's full width. From
+    // `sm` up the block is the desktop row again and the facts box is `contents`.
+    const title = within(row1).getByTestId('header-title')
+    expect(title).toHaveClass('flex-col', 'min-w-0', 'sm:flex-row', 'sm:items-baseline', 'sm:flex-wrap')
+    expect(title).not.toHaveClass('flex-nowrap')
+    expect(title.firstElementChild).toBe(h1)
+    const facts = within(row1).getByTestId('header-facts-short')
+    expect(facts).toHaveClass('truncate', 'min-w-0', 'sm:hidden')
+    expect(facts.parentElement).toHaveClass('min-w-0', 'sm:contents')
+    expect(facts.parentElement).not.toHaveClass('shrink-[100]')
+    expect(facts.parentElement!.parentElement).toBe(title)
     expect(within(row1).getByText('Laptop online').closest('.ml-auto')).toHaveClass('shrink-0')
 
     // Disconnect is reachable from the overflow menu (the phone's only way to it: the desktop
