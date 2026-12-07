@@ -12,7 +12,7 @@ import { cancelAttachment, CommandSender, RelayError, uploadAttachment, UploadAb
 import { isSessionEnded } from '../lib/session'
 import { forgetPairingLink, pairingLinkFor, type PairingLink } from './pairingLink'
 import { answerChoice, holdsReplayedTail, initialSessionState, refusalText, sessionReducer, type SessionState } from './session'
-import type { AckBody, CommandBody, CommandOp, CommandsBody, HarnessPin, PromptBody, QuestionItem, RefusedBody, SessionDetail, SlashBody } from './types'
+import type { AckBody, RelayFrame, CommandBody, CommandOp, CommandsBody, HarnessPin, PromptBody, QuestionItem, RefusedBody, SessionDetail, SlashBody } from './types'
 
 /** Reopen the stream after this long without a byte (keepalives come every 20 s). */
 export const SILENCE_MS = 60_000
@@ -32,6 +32,22 @@ export function isTransientLoadError(e: unknown): boolean {
   if (e instanceof RelayError) return e.status >= 500 || e.status === 408 || e.status === 429 || e.status === 0
   return e instanceof TypeError
 }
+
+/** The relay's refusal when the session already has its maximum of viewer streams (protocol 8.3). */
+export const TOO_MANY_VIEWERS = 'too_many_viewers'
+/**
+ * The relay frame telling this tab it was replaced by a newer viewer of the same person (#6413): the
+ * relay closes this stream right after it: `event: relay`, `{"type":"replaced","reason":"newer_viewer"}`.
+ * Reconnecting on it would evict the newer tab in turn, so the page waits for "Use here".
+ */
+export const REPLACED_FRAME_TYPE = 'replaced' satisfies RelayFrame['type']
+
+/**
+ * Why the event stream stopped and waits for the person instead of reconnecting by itself:
+ * `too_many_viewers`, the relay refused the attach (429) because the session's viewer slots are full;
+ * `replaced`, the session was opened in another tab, which took this tab's slot.
+ */
+export type StreamPause = 'too_many_viewers' | 'replaced'
 
 /** How long an upload waits for the harness's `done` on its last chunk (it hashes the file first, 5.9.5). */
 export const ATTACH_DONE_TIMEOUT_MS = 30_000
@@ -96,6 +112,10 @@ export function useRemoteSession(sessionId: string) {
   const replyListeners = useRef(new Set<(r: CommandReply) => void>())
   /** Bumped after a pairing succeeds, to load the new pin. */
   const [loads, setLoads] = useState(0)
+  /** Set while the event stream waits for the person (too many tabs, or replaced by another tab). */
+  const [streamPause, setStreamPause] = useState<StreamPause | null>(null)
+  /** Bumped by `reattach` to open the event stream again after a pause. */
+  const [attaches, setAttaches] = useState(0)
 
   // ── Load the session and the pin ──────────────────────────────────────────
   // A failure that can pass (the relay down or restarting, a network blip, a 5xx) is retried with
@@ -347,6 +367,8 @@ export function useRemoteSession(sessionId: string) {
     const rx = () => ({ session_id: sessionId, pinned_harness: pin, last_applied_seq: lastApplied.current, last_applied_ts: lastAppliedTs.current })
 
     const halt = () => { stopped = true; clearTimeout(silence); clearTimeout(retry); close?.(); close = null }
+    // Stop for good until the person acts (reattach): no reconnect loop that only meets the same answer.
+    const pause = (why: StreamPause) => { halt(); setStreamPause(why) }
 
     const handle = (r: EventCheck) => {
       if (stopped) return
@@ -387,6 +409,11 @@ export function useRemoteSession(sessionId: string) {
     }
 
     const connect = () => {
+      // One stream per tab, always: whatever opened before is closed first, so a reconnect never
+      // holds two of the session's viewer slots (#6412).
+      close?.()
+      close = null
+      if (stopped) return
       const from = lastApplied.current > 0 ? lastApplied.current + 1 : null
       // No resume point: what this page knew was in memory only, so it asks the laptop again (6.6.4).
       if (from === null) dispatch({ type: 'history_wanted' })
@@ -401,11 +428,16 @@ export function useRemoteSession(sessionId: string) {
           else if (r.verdict === 'unsupported_version') { dispatch({ type: 'version_mismatch' }); halt() }
           else if (isSecurityVerdict(r.verdict)) dispatch({ type: 'untrusted', verdict: r.verdict })
         }),
-        onRelay: frame => enqueue(() => {
+        onRelay: frame => {
+          // Replaced by another tab: stop now, before the relay's close can start a reconnect that
+          // would take the slot back from the newer tab.
+          if (frame.type === REPLACED_FRAME_TYPE) { if (!stopped) pause('replaced'); return }
+          enqueue(() => {
           if (stopped) return
           dispatch({ type: 'relay', frame })
           if (frame.type === 'ended') halt()
-        }),
+          })
+        },
         onClose: err => {
           clearTimeout(silence)
           if (stopped) return
@@ -414,6 +446,8 @@ export function useRemoteSession(sessionId: string) {
             halt()
             return
           }
+          // Every viewer slot is taken (#6412): retrying by itself only gets the same 429, so say so.
+          if (err && err.status === 429 && err.code === TOO_MANY_VIEWERS) { pause('too_many_viewers'); return }
           reconnect()
         },
       })
@@ -431,7 +465,13 @@ export function useRemoteSession(sessionId: string) {
     dispatch({ type: 'connection', connection: 'connecting' })
     connect()
     return halt
-  }, [pin, sessionId, transport, crypto, deviceId, maybeResend])
+  }, [pin, sessionId, transport, crypto, deviceId, maybeResend, attaches])
+
+  /** Open the event stream again after a pause; it resumes from the last applied event. */
+  const reattach = useCallback(() => {
+    setStreamPause(null)
+    setAttaches(n => n + 1)
+  }, [])
 
   useEffect(() => {
     const timers = ackTimers.current
@@ -520,5 +560,5 @@ export function useRemoteSession(sessionId: string) {
   const held = holdsReplayedTail(state, canRequestHistory)
   const shown = useMemo(() => held ? { ...state, items: [] } : state, [held, state])
 
-  return { phase, state: shown, sendPrompt, resend, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
+  return { phase, state: shown, sendPrompt, resend, sendSlash, sendAnswer, attach, showLocal, commands, stop, disconnect, paired, retryLoad, streamPause, reattach, canSign: !!deviceId, historyOn, loadOlder, retryHistory }
 }

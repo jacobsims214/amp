@@ -254,6 +254,8 @@ export type RelayFrame =
   | { type: 'gap'; requested_seq: number; oldest_seq: number }
   | { type: 'online' }
   | { type: 'offline' }
+  /** This tab's stream was replaced by a newer one of the same person (#6413); the relay closes it next. */
+  | { type: 'replaced'; reason?: string }
   | { type: 'ended'; reason: string }
 
 // ── HTTP (browser leg, protocol 8.3) ────────────────────────────────────────
