@@ -244,6 +244,28 @@ runAsUser: 0
 {{- end }}
 {{- end -}}
 
+{{/* amp.valkeySecret / amp.valkeySecretKey: the Secret and key holding the
+     Valkey "default" user's password. Follows valkey.auth.usersExistingSecret
+     (what the valkey subchart itself reads), so Valkey and every client
+     (amp-api, amp-asynqmon, oauth2-proxy's redis session store) always read
+     the same Secret. The chart renders amp-valkey-users only while it is the
+     name used (templates/secrets.yaml); production names a hand-made Secret
+     instead (AMP #6381). */}}
+{{- define "amp.valkeySecret" -}}
+{{- .Values.valkey.auth.usersExistingSecret | default "amp-valkey-users" -}}
+{{- end -}}
+
+{{- define "amp.valkeySecretKey" -}}
+{{- ((.Values.valkey.auth.aclUsers | default dict).default | default dict).passwordKey | default "default" -}}
+{{- end -}}
+
+{{/* amp.bootstrapAdminSecret: the Secret the seed-admin Job reads the first
+     admin's password from (bootstrapAdmin.existingSecret, else the chart's
+     amp-bootstrap-admin), AMP #6381. */}}
+{{- define "amp.bootstrapAdminSecret" -}}
+{{- .Values.bootstrapAdmin.existingSecret | default "amp-bootstrap-admin" -}}
+{{- end -}}
+
 {{/* amp-relay's database role Secret (basic-auth: username, password), #2392. */}}
 {{- define "amp.relayDbSecret" -}}
 {{- .Values.relay.database.existingSecret | default "amp-relay-db" -}}

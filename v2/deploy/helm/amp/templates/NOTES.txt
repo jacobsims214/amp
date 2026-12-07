@@ -8,9 +8,14 @@ AMP is deploying to namespace {{ .Values.global.namespace }}.
      then open https://{{ .Values.global.domain }}:8443  (add "127.0.0.1 {{ .Values.global.domain }}" to /etc/hosts)
    - datacenter (LoadBalancer/NodePort reachable directly): https://{{ .Values.global.domain }}
 
+{{- if .Values.bootstrapAdmin.existingSecret }}
+3. First login — the bootstrap admin is {{ .Values.global.bootstrapAdminEmails | splitList "," | first | trim }}, with the password
+   in the Secret you created, {{ .Values.bootstrapAdmin.existingSecret }} (key {{ .Values.bootstrapAdmin.existingSecretPasswordKey | default "password" }}).
+{{- else }}
 3. First login — the bootstrap admin credentials were generated into a Secret:
      kubectl -n {{ .Values.global.namespace }} get secret amp-bootstrap-admin -o jsonpath='{.data.email}' | base64 -d; echo
      kubectl -n {{ .Values.global.namespace }} get secret amp-bootstrap-admin -o jsonpath='{.data.password}' | base64 -d; echo
+{{- end }}
    Log in with those, then change the password from the Users admin page (/admin/users).
 
 4. Local self-signed CA: your browser and any MCP client will need to trust

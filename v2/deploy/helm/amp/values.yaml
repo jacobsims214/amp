@@ -391,6 +391,19 @@ dex:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { cpu: 300m, memory: 256Mi }
 
+# The first admin login, seeded into Dex by the amp-bootstrap-admin Job
+# (templates/jobs.yaml). The Job bcrypt-hashes the password into Dex only when
+# that email has no Dex password yet; after that it does nothing, so later
+# resets from the Users page stick.
+bootstrapAdmin:
+  # Name of a Secret you create holding the first admin's password. When set,
+  # the chart renders no amp-bootstrap-admin Secret, the Job reads the password
+  # from here and takes the email from global.bootstrapAdminEmails (first
+  # entry), and global.secretOverrides.bootstrapAdminPassword is not used.
+  # Empty (default): amp-bootstrap-admin as before. AMP #6381.
+  existingSecret: ""
+  existingSecretPasswordKey: password   # key inside existingSecret
+
 oauth2Proxy:
   image: quay.io/oauth2-proxy/oauth2-proxy
   tag: v7.7.1
@@ -531,6 +544,11 @@ valkey:
   enabled: true
   auth:
     enabled: true
+    # The Secret holding each ACL user's password (key: passwordKey below).
+    # amp-valkey-users (default) is rendered by this chart from
+    # global.secretOverrides.valkeyPassword or lookup-or-random. Name another,
+    # hand-made Secret here to keep the password out of values; amp-api,
+    # amp-asynqmon and oauth2-proxy follow it (amp.valkeySecret). AMP #6381.
     usersExistingSecret: amp-valkey-users
     aclUsers:
       default:

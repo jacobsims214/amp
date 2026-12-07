@@ -53,7 +53,7 @@ spec:
             - name: REDIS_ADDR
               value: "amp-valkey.{{ .Values.global.namespace }}.svc.cluster.local:6379"
             - name: REDIS_PASSWORD
-              valueFrom: { secretKeyRef: { name: amp-valkey-users, key: default } }
+              valueFrom: { secretKeyRef: { name: {{ include "amp.valkeySecret" $ }}, key: {{ include "amp.valkeySecretKey" $ }} } }
           resources:
             {{- toYaml .Values.asynqmon.resources | nindent 12 }}
         - name: gate

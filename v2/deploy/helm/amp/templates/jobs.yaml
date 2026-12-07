@@ -1,6 +1,18 @@
 {{- $ns := .Values.global.namespace }}
 {{- $secretName := "amp-bootstrap-admin" }}
 {{- $overrides := .Values.global.secretOverrides | default dict }}
+{{- $adminExisting := .Values.bootstrapAdmin.existingSecret }}
+{{- $adminEmail := .Values.global.bootstrapAdminEmails | splitList "," | first | trim }}
+{{- if eq $adminExisting $secretName }}
+{{- fail "bootstrapAdmin.existingSecret must not be amp-bootstrap-admin: the chart owns that Secret; use another name" }}
+{{- end }}
+{{- /*
+  bootstrapAdmin.existingSecret (AMP #6381): a hand-made Secret holds the
+  first admin's password, the chart renders no amp-bootstrap-admin Secret,
+  and the Job takes the email from global.bootstrapAdminEmails. Production
+  uses it so the password is not in this public repo.
+*/}}
+{{- if not $adminExisting }}
 {{- $existing := lookup "v1" "Secret" $ns $secretName }}
 {{- $password := "" }}
 {{/*
@@ -35,6 +47,7 @@ stringData:
   email: {{ .Values.global.bootstrapAdminEmails | splitList "," | first }}
   password: {{ $password }}
 ---
+{{- end }}
 # Seeds the very first admin login in Dex. Idempotent — safe to rerun on
 # every upgrade. Without this there's no way to log in and use the Users
 # admin page in the first place. See NOTES.txt for how to fetch the
@@ -82,10 +95,17 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ .Values.cnpg.clusterName }}-app, key: password } }
             - name: DATABASE_URL
               value: "postgres://$(PGUSER):$(PGPASSWORD)@$(PGHOST):5432/{{ .Values.cnpg.appDatabase }}?sslmode=require"
+            {{- if $adminExisting }}
+            - name: SEED_ADMIN_EMAIL
+              value: {{ $adminEmail | quote }}
+            - name: SEED_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $adminExisting }}, key: {{ .Values.bootstrapAdmin.existingSecretPasswordKey | default "password" }} } }
+            {{- else }}
             - name: SEED_ADMIN_EMAIL
               valueFrom: { secretKeyRef: { name: {{ $secretName }}, key: email } }
             - name: SEED_ADMIN_PASSWORD
               valueFrom: { secretKeyRef: { name: {{ $secretName }}, key: password } }
+            {{- end }}
             - name: DEX_GRPC_ADDR
               value: "dex-grpc.{{ .Values.global.namespace }}.svc.cluster.local:{{ .Values.dex.grpcPort }}"
             - name: DEX_GRPC_CA_CERT

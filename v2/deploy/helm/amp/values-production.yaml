@@ -56,24 +56,15 @@ global:
   # TODO: real first-admin email for this environment.
   bootstrapAdminEmails: "admin@simstech.cloud"
 
-  # Pinned, pre-generated values — ArgoCD's Helm rendering does not
-  # reliably support the lookup-based "reuse existing Secret value" trick
-  # (verified empirically: consecutive syncs produced different random
-  # values, desyncing Dex from oauth2-proxy until every consumer happened
-  # to restart together). These specific values are already live and
-  # working in the cluster as of 2026-07-27 — do not regenerate without
-  # also restarting dex, oauth2-proxy, amp-valkey, amp-api, and
-  # amp-asynqmon together. See templates/secrets.yaml and
-  # docs/deploy-architecture.md.
-  secretOverrides:
-    oauth2ProxyClientSecret: "upXh5U8e6egfrDKOFwRdRMm0ZKSHgPFM55KZCdys"
-    oauth2ProxyCookieSecret: "l3NAV1WayYMTPp32SNp5IfZ20I0W8xA8"
-    valkeyPassword: "RmyzuBJHK2aSR06jUHMNWvCIoMDxnecy"
-    # Pinned 2026-07-28 after discovering the amp-bootstrap-admin Secret's
-    # password was regenerating on every ArgoCD sync (same lookup-through-
-    # ArgoCD unreliability as the other secrets above, just never migrated
-    # to this pattern before) — see discoveries/bootstrap-admin-password-drift.md.
-    bootstrapAdminPassword: "CFvwuybvOIq8dL9eldva"
+  # No secret values here: this repo is public (AMP #6381). The oauth2-proxy
+  # client and cookie secrets, the Valkey password and the bootstrap admin
+  # password live in Secrets created by hand in ns amp and named below
+  # (oauth2Proxy.existingSecret, valkey.auth.usersExistingSecret,
+  # bootstrapAdmin.existingSecret), like amp-relay-db. They must be pinned,
+  # not generated: ArgoCD's Helm rendering can't reuse a live value through
+  # lookup, so a generated one changes on every sync (docs/deploy-architecture.md).
+  # Rotating them means restarting dex, oauth2-proxy, amp-valkey, amp-api and
+  # amp-asynqmon together: KB how-to/rotate-prod-amp-secrets.md.
 
   # Single override point for every amp-* image tag — set this via ArgoCD's
   # Application `helm.parameters` (see deploy/argocd/amp-application.yaml),
@@ -147,7 +138,7 @@ relay:
   enabled: true
   tag: ""   # empty = use global.imageTag
   # ArgoCD can't keep the chart's lookup-or-random secrets stable (see
-  # secretOverrides above), so the relay's database password and cluster
+  # the global section above), so the relay's database password and cluster
   # token come from Secrets created by hand in namespace amp (#2470). Copies
   # are kept off the cluster. The chart refuses to render with the relay on
   # unless both are pinned.
@@ -198,6 +189,10 @@ asynqmonGate:
 
 valkey:
   enabled: true
+  auth:
+    # Hand-made Secret, key "default" (AMP #6381). Valkey, amp-api,
+    # amp-asynqmon and oauth2-proxy's session store all read it.
+    usersExistingSecret: amp-valkey-auth
   resources:
     requests: { cpu: 50m, memory: 128Mi }
     limits: { cpu: 500m, memory: 512Mi }
@@ -207,6 +202,11 @@ dex:
   resources:
     requests: { cpu: 100m, memory: 128Mi }
     limits: { cpu: 500m, memory: 512Mi }
+
+# Hand-made Secret with key "password" (AMP #6381). Read only by the
+# amp-bootstrap-admin Job, which seeds the first admin into Dex once.
+bootstrapAdmin:
+  existingSecret: amp-bootstrap-admin-creds
 
 oauth2Proxy:
   # Single replica: with 2 replicas and no shared session-store locking,
@@ -218,6 +218,10 @@ oauth2Proxy:
   # replica is a choice; see architecture/clustering.md). See
   # discoveries/prod-diagnostic-2026-08-02.md.
   replicas: 1
+  # Hand-made Secret with keys client-secret and cookie-secret (AMP #6381).
+  # oauth2-proxy and Dex's amp-ui static client both read client-secret from
+  # it, so they always match.
+  existingSecret: amp-oauth2-proxy-creds
   cookieSecure: true
   resources:
     requests: { cpu: 50m, memory: 64Mi }
