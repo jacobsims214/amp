@@ -68,7 +68,7 @@ export function AnswerCard({ question: q, answered, pending, projectId, now, off
     return (
       <CardShell id={questionCardId(q.question_id)} tone="warn" labelledBy={headingId}
         icon={<Laptop size={15} className="text-warning-ink" aria-hidden="true" />} label="Needs you · at the laptop" aside={waitingFor(q.asked_at_ms, now)}>
-        <h3 id={headingId} className="m-0 text-[15px] font-semibold leading-snug">Waiting at the laptop</h3>
+        <h2 id={headingId} className="m-0 text-[15px] font-semibold leading-snug">Waiting at the laptop</h2>
         <p className="m-0 text-[13px] text-ink-2 leading-relaxed" data-testid="local-only-notice">
           The agent is asking to change its own setup. Answer it in the harness on the laptop: the details stay there, and the agent waits until then.
         </p>
@@ -95,7 +95,7 @@ export function AnswerCard({ question: q, answered, pending, projectId, now, off
     <CardShell id={questionCardId(q.question_id)} tone="question" labelledBy={headingId}
       icon={<HelpCircle size={15} className="text-violet" aria-hidden="true" />} label="Needs you · question"
       aside={answered ? null : waitingFor(q.asked_at_ms, now)}>
-      <h3 id={headingId} className="m-0 text-[15px] font-semibold leading-snug whitespace-pre-wrap break-words">{q.text}</h3>
+      <h2 id={headingId} className="m-0 text-[15px] font-semibold leading-snug whitespace-pre-wrap break-words">{q.text}</h2>
       <p className="m-0 text-[12px] text-ink-3 leading-snug break-words">
         From a worker on {ticketHref ? <a className="underline amp-num" href={ticketHref}>#{q.task_id}</a> : q.task_id != null ? <span className="amp-num">#{q.task_id}</span> : 'a ticket'}
         {q.title ? <> · {q.title}</> : null}
@@ -158,9 +158,9 @@ export function PlanApprovalCard({ count, projectId }: { count: number; projectI
   return (
     <CardShell id={PLAN_CARD_ID} tone="warn" labelledBy={headingId}
       icon={<ListChecks size={15} className="text-warning-ink" aria-hidden="true" />} label="Needs you · plan approval">
-      <h3 id={headingId} className="m-0 text-[15px] font-semibold leading-snug">
+      <h2 id={headingId} className="m-0 text-[15px] font-semibold leading-snug">
         {count === 1 ? 'A plan is waiting for your approval' : `${count} plans are waiting for your approval`}
-      </h3>
+      </h2>
       <p className="m-0 text-[13px] text-ink-2 leading-relaxed">Plans are approved in AMP, where you can read every ticket first. Nothing is dispatched until you do.</p>
       {projectId != null && (
         <div><a className="amp-btn min-h-11 sm:min-h-10 inline-flex items-center gap-1.5" href={`/project/${projectId}/plan`} data-testid="plan-link">

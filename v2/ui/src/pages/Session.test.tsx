@@ -117,6 +117,31 @@ describe('Session page', () => {
     await waitFor(() => expect(screen.getByTestId('header-facts')).toHaveTextContent('jacobs-mbp'))
   })
 
+  it('puts the transcript and the composer in the one <main>, under the h1 header (#6368)', async () => {
+    const { relay, deps } = mockSession({ label: 't6294-agent-container' })
+    renderSession(deps)
+    await screen.findByRole('heading', { level: 1 }, { timeout: 4000 })
+    // An agent's "##"/"###" answer lands under the page h1 as h2/h3: no skipped level anywhere on
+    // the page (Lighthouse heading-order: each heading at most one level deeper than the last).
+    act(() => {
+      relay.chat({ type: 'message_start', message_id: 'msg_h', model: 'claude-opus-5-5', provider: 'anthropic' })
+      relay.chat({ type: 'text_delta', message_id: 'msg_h', delta: '## Summary\n\nDone.\n\n### Next\n\nShip it.' })
+    })
+    await screen.findByRole('heading', { name: 'Summary' })
+    const order = screen.getAllByRole('heading').map(h => Number(h.tagName.slice(1)))
+    expect(order[0]).toBe(1)
+    order.forEach((level, i) => { if (i > 0) expect(level - order[i - 1]).toBeLessThanOrEqual(1) })
+    expect(screen.getByRole('heading', { name: 'Summary' }).tagName).toBe('H2')
+    expect(screen.getByRole('heading', { name: 'Next' }).tagName).toBe('H3')
+    const main = screen.getByRole('main')
+    expect(screen.getAllByRole('main')).toHaveLength(1)
+    expect(within(main).getByTestId('transcript')).toBeInTheDocument()
+    expect(within(main).getByRole('textbox')).toBeInTheDocument()
+    // The header (banner) stays outside it, with the page's only h1.
+    expect(within(main).queryByRole('heading', { level: 1 })).toBeNull()
+    expect(within(screen.getByRole('banner')).getByRole('heading', { level: 1 })).toBeInTheDocument()
+  })
+
   it('falls back to the host when the label is empty (#6354)', async () => {
     const { deps } = mockSession({ label: '' })
     renderSession(deps)

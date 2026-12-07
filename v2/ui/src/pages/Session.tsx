@@ -157,7 +157,12 @@ function Frame({ title, children, right, sub, ticket, keyboard = null }: {
         </div>
         {ticket && <div className="flex items-center gap-2 min-w-0 w-full pl-[42px] sm:hidden">{ticket}</div>}
       </header>
-      {children}
+      {/* The page's one <main> (#6368, Lighthouse landmark-one-main): everything under the header —
+          banners, transcript and the composer dock. A flex column that takes the rest of the frame,
+          so the transcript's flex-1 and the dock's shrink-0 rows size exactly as they did. */}
+      <main className="flex-1 min-h-0 flex flex-col">
+        {children}
+      </main>
     </div>
   )
 }

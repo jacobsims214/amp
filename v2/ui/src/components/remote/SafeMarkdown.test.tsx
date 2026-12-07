@@ -73,4 +73,19 @@ describe('SafeMarkdown (R-M10, T-UI-4)', () => {
     expect(list.querySelectorAll('li')).toHaveLength(2)
     expect(list.querySelector('br')).toBeNull()
   })
+
+  it('numbers headings from h2 under the page h1, never skipping a level (#6368)', () => {
+    const levels = (md: string) => [...render(<SafeMarkdown>{md}</SafeMarkdown>).container.querySelectorAll('h1,h2,h3,h4,h5,h6')]
+      .map(h => [h.tagName, h.textContent])
+    // An agent's usual "##" is the message's top heading: h2, not h3 or h4.
+    expect(levels('## Plan\n\ntext\n\n### Step')).toEqual([['H2', 'Plan'], ['H3', 'Step']])
+    // "#" through "###" keep their order, one level apart.
+    expect(levels('# A\n\n## B\n\n### C')).toEqual([['H2', 'A'], ['H3', 'B'], ['H4', 'C']])
+    // A skip in the source is closed up.
+    expect(levels('## A\n\n#### B\n\n## C')).toEqual([['H2', 'A'], ['H3', 'B'], ['H2', 'C']])
+    // Six source levels fit under h2-h6: the deepest two share h6.
+    expect(levels('# 1\n\n## 2\n\n### 3\n\n#### 4\n\n##### 5\n\n###### 6').map(l => l[0]))
+      .toEqual(['H2', 'H3', 'H4', 'H5', 'H6', 'H6'])
+    expect(levels('#### Only')).toEqual([['H2', 'Only']])
+  })
 })
