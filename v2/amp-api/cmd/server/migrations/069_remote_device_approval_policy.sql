@@ -5,7 +5,7 @@
 -- with 403 amp_approval_disabled).
 --
 -- amp-api only: the relay never reads this column and relay_record_audit is
--- unchanged, so amp-relay's schemaVersion stays at 068. Additive and
+-- unchanged, so it doesn't raise amp-relay's SchemaVersion (072). Additive and
 -- idempotent; rollback needs nothing (an older amp-api ignores the column).
 
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS remote_device_approval TEXT NOT NULL DEFAULT 'amp';

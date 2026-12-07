@@ -2583,23 +2583,34 @@ merged, but the amp-api, amp-relay and UI images run whatever `global.imageTag` 
 them) someone last set by hand (`argocd app set amp -p global.imageTag=sha-…`). So a chart change goes live at
 merge, while new images go live only at the next manual bump, possibly hours later. On 2026-12-06 that order
 caused an outage: the chart shipped before its image. The harness ships separately, from a `harness-v*` tag
-(`harness-release.yml`), and the agent container image is built on a released harness. The order below accounts for
-all of that.
+(`harness-release.yml`). The agent container image is built by `.github/workflows/agent-container.yml`, which
+compiles amp-harness from source at the commit it builds, so its images appear on merges to `main` independently of
+any harness release (step 6). The order below accounts for all of that.
 
 **Order:**
 
-1. **The amp-api image, with the migration** (the bump to the release's `sha-…` tag). amp-api migrates on start,
-   so the migration and the code that uses it arrive together. The migration adds the #6251 tables (8.4, 8.5.4),
-   `relay_agent_token_principal` (8.4.3), and the `relay_record_audit` changes: the #6249 actions `remote.slash`
-   (`name`), `remote.answer`, `remote.history` and `remote.upload` (`size`, never a file name), and the detail
-   members `auth`/`token_id` (12.4). It MUST
-   be additive: the function keeps accepting everything it accepted before, and nothing an older amp-api or
+1. **The amp-api image, with the migrations** (the bump to the release's `sha-…` tag). amp-api migrates on start,
+   so the migrations and the code that uses them arrive together. The release applies seven migrations, 066-072:
+   - `066_agent_tokens_device_requests`: the #6251 tables (8.4, 8.5.4) and `relay_agent_token_principal` (8.4.3);
+     `remote_sessions.mode`/`label`/`proven_at` (backfilled) and `api_tokens.scope` `'agent'` (8.5.4).
+   - `067_remote_relay_v2`: the relay's proven-session indexes, and `relay_record_audit` accepts the #6249 actions
+     `remote.slash` (`name`), `remote.answer` and `remote.history` (12.4).
+   - `068_relay_agent_token_audit`: `relay_record_audit` accepts the detail members `auth`/`token_id` (12.4).
+   - `069_remote_device_approval_policy`: the org setting `orgs.remote_device_approval` (7.8.1); amp-api only.
+   - `070_relay_upload_audit`: `relay_record_audit` accepts `remote.upload` (`size`, never a file name; 12.4).
+   - `071_device_request_revoked`: `remote_device_requests.revoked_at`/`revoked_by` and
+     `relay_revoke_device_requests` (8.5.2, 8.5.4; #6325).
+   - `072_relay_amp_approved_device`: `relay_amp_approved_device`, which lets the relay learn a device pinned
+     through AMP approval (7.8.5, 8.5.4; #6344).
+
+   Every one MUST be additive: the function keeps accepting everything it accepted before, and nothing an older amp-api or
    amp-relay reads or calls is dropped or renamed. Rolling the tag back then needs no down-migration.
 2. **amp-relay, in the same bump.** `remote.enable` fails closed (12.4). A new relay that passes `auth`/`token_id`
    (or a #6249 action) to a `relay_record_audit` that predates the migration would get `503 audit_unavailable`
    on every registration, OAuth ones included. So amp-relay MUST NOT become ready until the schema includes
-   the newest migration it depends on: it has a compiled-in minimum migration version, and its readiness check
-   fails while the database is below it. One shared tag is therefore safe in either start order. If relay pods
+   the newest migration it depends on: it has a compiled-in minimum migration version, `relay.SchemaVersion`
+   (`v2/amp-api/internal/relay/schema.go`), which this release sets to `072_relay_amp_approved_device`, and its
+   readiness check fails while the database is below it. One shared tag is therefore safe in either start order. If relay pods
    start before amp-api has migrated, they stay unready, and the old relay pods keep serving (rolling update)
    until amp-api finishes. No per-component tag is needed.
 3. **The UI, in the same bump.** Its new screens call only amp-api (`/api/agent-tokens`, `/api/remote/...`) and the
@@ -2614,7 +2625,17 @@ all of that.
    (new env, new ports, new routes) follows the same rule.
 5. **The harness release** (`harness-v*` tag), once steps 1-4 are live in prod. A released harness still has to
    handle older servers (below), because people run it against any AMP.
-6. **The agent container image** (#6287/#6292), built on that harness release, last.
+6. **The agent container image** (#6287/#6292), last. `.github/workflows/agent-container.yml` builds
+   `ghcr.io/<owner>/amp/agent` for linux/amd64 and linux/arm64, compiling amp-harness from source at the commit it
+   builds (not from a released binary), and pushes one multi-arch manifest:
+   - `sha-<7>` on **every push to `main`** that touches `v2/harness/**`, `v2/agent-container/**` or the workflow
+     itself, so merging this release to `main` already publishes an agent image, before steps 1-5 are live;
+   - `sha-<7>` and `<version>` on every `harness-v*` tag (`harness-v0.4.0` -> `0.4.0`), with no path filter;
+   - on a manual `workflow_dispatch` run.
+
+   Pull requests build both platforms without pushing. So this step is not "build the image" but "deploy it": run
+   the agent container only from the `<version>` tag of the step 5 release (or a `sha-…` at or after it), and only
+   once steps 1-5 are live. A `sha-…` image published at merge is not a release to run against prod.
 
 For a rollback, reverse the order: turn off or revert the chart route (step 4), then roll the tag back. The
 migration stays.
