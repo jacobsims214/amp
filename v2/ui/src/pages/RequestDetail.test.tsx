@@ -668,6 +668,121 @@ describe('reopen', () => {
   })
 })
 
+// ---- The working chain (AMP #6398) ----
+
+describe('the working chain: new → triaging → accepted → in_progress → delivered', () => {
+  const forward: [RequestStatus, string | null][] = [
+    ['new', 'Start triage'],
+    ['triaging', 'Accept the work'],
+    ['accepted', 'Start work'],
+    ['in_progress', null],
+    ['needs_information', null],
+    ['delivered', null],
+    ['requester_accepted', null],
+    ['rejected', null],
+    ['duplicate', null],
+  ]
+  const labels = ['Start triage', 'Accept the work', 'Start work']
+
+  it.each(forward)('offers only the legal forward step from %s', async (state, label) => {
+    serveTeam()
+    serveDetail(request({ state }))
+    renderPage()
+    await screen.findByTestId('detail-state-tag')
+    if (label) {
+      const progress = await screen.findByRole('region', { name: 'Progress' })
+      expect(within(progress).getByRole('button', { name: label })).toBeEnabled()
+    } else {
+      expect(screen.queryByRole('region', { name: 'Progress' })).toBeNull()
+    }
+    for (const other of labels.filter(l => l !== label)) {
+      expect(screen.queryByRole('button', { name: other })).toBeNull()
+    }
+  })
+
+  it('walks a new request to In progress one step at a time, then delivers it', async () => {
+    serveTeam()
+    let current = request({ state: 'new', rev: 3 })
+    const moves: { to: string; expected_rev: number; ifMatch: string | null }[] = []
+    server.use(http.get(`*/api/teams/${TEAM_ID}/requests/7`, () =>
+      HttpResponse.json({ view: 'team', request: current, outcome: outcome() })))
+    server.use(http.post(`*/api/teams/${TEAM_ID}/requests/7/transition`, async ({ request: req }) => {
+      const body = await req.json() as { to: RequestStatus; expected_rev: number }
+      moves.push({ ...body, ifMatch: req.headers.get('if-match') })
+      if (body.expected_rev !== current.rev) {
+        return HttpResponse.json({ error: 'stale', code: 'request.conflict', rev: current.rev }, { status: 409 })
+      }
+      current = { ...current, state: body.to, rev: current.rev + 1 }
+      return HttpResponse.json(mutationAnswer(7, current.rev, body.to))
+    }))
+    let delivered: Record<string, unknown> | null = null
+    server.use(http.post(`*/api/teams/${TEAM_ID}/requests/7/deliver`, async ({ request: req }) => {
+      delivered = await req.json() as Record<string, unknown>
+      current = { ...current, state: 'delivered', rev: current.rev + 1 }
+      return HttpResponse.json(mutationAnswer(7, current.rev, 'delivered'))
+    }))
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Start triage' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Accept the work' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Start work' }))
+    await waitFor(() => expect(screen.getByTestId('detail-state-tag')).toHaveTextContent('In progress'))
+    expect(screen.queryByRole('region', { name: 'Progress' })).toBeNull()
+
+    // Each step named its destination and sent the revision on screen.
+    expect(moves).toEqual([
+      { to: 'triaging', expected_rev: 3, ifMatch: '"3"' },
+      { to: 'accepted', expected_rev: 4, ifMatch: '"4"' },
+      { to: 'in_progress', expected_rev: 5, ifMatch: '"5"' },
+    ])
+
+    // Deliver is now reachable: a brief and the explicit no-artifact record.
+    const deliver = screen.getByRole('button', { name: /Mark delivered/ })
+    expect(deliver).toBeDisabled()
+    await userEvent.type(screen.getByLabelText('Outcome brief'), 'Mapping live in prod.')
+    await userEvent.click(screen.getByRole('checkbox', { name: /nothing to link/ }))
+    expect(deliver).toBeEnabled()
+    await userEvent.click(deliver)
+    await waitFor(() => expect(delivered).toEqual({ outcome_brief: 'Mapping live in prod.', no_artifact: true, expected_rev: 6 }))
+  })
+
+  it('re-reads on a stale revision instead of overwriting, and says nothing moved', async () => {
+    serveTeam()
+    let reads = 0
+    server.use(http.get(`*/api/teams/${TEAM_ID}/requests/7`, () => {
+      reads += 1
+      // Someone else moved it to Triaging in the meantime.
+      const req = reads > 1 ? request({ state: 'triaging', rev: 9 }) : request({ state: 'new', rev: 8 })
+      return HttpResponse.json({ view: 'team', request: req, outcome: outcome() })
+    }))
+    let posts = 0
+    server.use(http.post(`*/api/teams/${TEAM_ID}/requests/7/transition`, () => {
+      posts += 1
+      return HttpResponse.json({ error: 'Your view is stale.', code: 'request.conflict', rev: 9 }, { status: 409 })
+    }))
+    renderPage()
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Start triage' }))
+    const banner = await screen.findByRole('alert')
+    expect(banner).toHaveTextContent('This request changed since your view loaded.')
+    expect(banner).toHaveTextContent('Nothing was changed')
+    // The page re-read rather than retrying: the fresh state's step is offered.
+    await waitFor(() => expect(screen.getByTestId('detail-state-tag')).toHaveTextContent('Triaging'))
+    expect(await screen.findByRole('button', { name: 'Accept the work' })).toBeEnabled()
+    expect(posts).toBe(1)
+    expect(reads).toBe(2)
+  })
+
+  it('names the step but does not offer it to someone off the team', async () => {
+    serveTeam()
+    serveDetail(request({ state: 'new' }))
+    renderPage({ meId: 999 })
+    const progress = await screen.findByRole('region', { name: 'Progress' })
+    expect(within(progress).queryByRole('button')).toBeNull()
+    expect(within(progress).getByTestId('progress-refusal')).toHaveTextContent(/Only the inbox team/)
+  })
+})
+
 // ---- The other acts are composed, not re-implemented ----
 
 describe('the composed acts write through the routes the server registers', () => {

@@ -25,7 +25,7 @@ import type { Member, RequestOutcome, RequestReadAnswer, TeamRequest } from '../
 import {
   DETAIL_STATE_REACHABLE, MOCKUP_DETAIL_STATES, REQUESTER_VIEW_NOTICE, briefMutability, detailLinkKey,
   detailPanels, detailState, duplicateFacts, evidenceLinks, inboxStanding, linksServed, mockupStateName,
-  notAMemberReason, planningLinks, rejectionFacts, reopenCopy, reopenOffer, resolveDetailRead, routedProjectLink,
+  notAMemberReason, planningLinks, rejectionFacts, reopenCopy, reopenOffer, forwardMove, resolveDetailRead, routedProjectLink,
   servedReads, unservedReadSentence, withRouteTitle, DETAIL_STATES,
 } from './requestDetail'
 import type { ResolvedRequestLink } from './requestControls'
@@ -189,6 +189,40 @@ describe('reopenOffer', () => {
     const offer = reopenOffer({ state: 'rejected' }, stranger)
     expect(offer.offered).toBe(false)
     expect(offer.reason).toBe(notAMemberReason())
+  })
+})
+
+describe('forwardMove (AMP #6398)', () => {
+  const member = { member: true, manager: false }
+  const stranger = { member: false, manager: false }
+
+  it('offers exactly one plain forward edge per working state, the server graph’s own', () => {
+    const expected: Record<string, { to: string; label: string } | null> = {
+      new: { to: 'triaging', label: 'Start triage' },
+      triaging: { to: 'accepted', label: 'Accept the work' },
+      accepted: { to: 'in_progress', label: 'Start work' },
+      // in_progress delivers (the Deliver panel); the rest have their own acts.
+      in_progress: null, needs_information: null, delivered: null,
+      requester_accepted: null, rejected: null, duplicate: null,
+    }
+    for (const state of REQUEST_STATUSES) {
+      const move = forwardMove({ state }, member)
+      const want = expected[state]
+      if (want == null) {
+        expect(move, state).toBeNull()
+      } else {
+        expect(move?.offered, state).toBe(true)
+        expect(move?.to, state).toBe(want.to)
+        expect(move?.label, state).toBe(want.label)
+      }
+    }
+  })
+
+  it('names the step but refuses it for someone off the team', () => {
+    const move = forwardMove({ state: 'new' }, stranger)
+    expect(move?.offered).toBe(false)
+    expect(move?.to).toBeUndefined()
+    expect(move?.reason).toBe(notAMemberReason())
   })
 })
 

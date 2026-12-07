@@ -84,7 +84,7 @@ import {
   requestRequester, requestSourceLabel, requestStateLabel, requestStateVar, teamPeople,
 } from '../lib/requestState'
 import {
-  REQUESTER_VIEW_NOTICE, briefMutability, detailPanels, duplicateFacts, evidenceLinks, inboxStanding,
+  REQUESTER_VIEW_NOTICE, briefMutability, detailPanels, duplicateFacts, evidenceLinks, forwardMove, inboxStanding,
   linksServed, notAMemberReason, planningLinks, rejectionFacts, reopenCopy, reopenOffer, resolveDetailRead,
   servedReads, unservedReadSentence, withRouteTitle,
   type DetailRead, type DetailReads, type InboxStanding,
@@ -169,6 +169,7 @@ export function RequestDetail(props: RequestDetailProps) {
   const [notice, setNotice] = useState<string | null>(null)
   const [failure, setFailure] = useState<Failure | null>(null)
   const [reopening, setReopening] = useState(false)
+  const [advancing, setAdvancing] = useState(false)
 
   // Every read bumps this; a late answer from an older read is dropped, so a
   // Refresh during a slow re-read cannot overwrite the newer result.
@@ -306,6 +307,26 @@ export function RequestDetail(props: RequestDetailProps) {
       .catch((err: unknown) => setFailure(failureOf(err, request.rev, people)))
       .finally(() => setReopening(false))
   }, [teamId, request, afterWrite, people])
+
+  // The working chain's plain steps (new → triaging → accepted → in_progress),
+  // through the one generic transition route with the revision on screen. A 409
+  // means the view is stale: the page re-reads rather than retrying, so a move
+  // decided on an old reading is never re-sent over a newer one, and the banner
+  // stays up over the fresh record to say why nothing moved.
+  const advance = useCallback((to: TeamRequest['state'], label: string) => {
+    if (!request) return
+    setAdvancing(true)
+    setFailure(null)
+    setNotice(null)
+    requestApi.transition(teamId, request.id, { to, expected_rev: request.rev })
+      .then((answer: RequestLifecycleAnswer) => afterWrite(answer, `${label}: the request is now ${requestStateLabel(to)}.`))
+      .catch((err: unknown) => {
+        const e = err as HttpError | undefined
+        if (e?.status === 409) load({ soft: true })
+        setFailure(failureOf(err, request.rev, people, e?.status === 409))
+      })
+      .finally(() => setAdvancing(false))
+  }, [teamId, request, afterWrite, people, load])
 
   // ---- Render ----
 
@@ -537,6 +558,9 @@ export function RequestDetail(props: RequestDetailProps) {
                       has a team edge and the caller may take it. */}
                   <ReopenBlock request={request} standing={standing} busy={reopening} onReopen={reopen} />
 
+                  {/* Progress: the one plain forward step the state allows. */}
+                  <ProgressBlock request={request} standing={standing} busy={advancing} onAdvance={advance} />
+
                   {panels.planning && (
                     <RequestPlanningRail
                       request={request}
@@ -614,7 +638,7 @@ export function RequestDetail(props: RequestDetailProps) {
  * one the server's body makes: a 409 carrying `claim_user_id` names a holder, and
  * one that carries only `rev` means this view is stale.
  */
-function failureOf(err: unknown, fromRev: number, people: Map<number, Person>): Failure {
+function failureOf(err: unknown, fromRev: number, people: Map<number, Person>, reloaded = false): Failure {
   const e = err as HttpError | undefined
   const message = e?.message?.trim() || 'The request could not be updated.'
   if (e?.status === 409) {
@@ -625,7 +649,9 @@ function failureOf(err: unknown, fromRev: number, people: Map<number, Person>): 
     const at = e.rev != null ? ` It is at rev ${e.rev} now, and your view was from rev ${fromRev}.` : ''
     return {
       title: holder ? `${holder} is holding this request.` : 'This request changed since your view loaded.',
-      body: `${message}${at} Nothing was changed — re-read it and act again.`,
+      body: reloaded
+        ? `${message}${at} Nothing was changed — the page has re-read it; check where it is now and act again.`
+        : `${message}${at} Nothing was changed — re-read it and act again.`,
     }
   }
   return { title: 'That didn’t work.', body: `${message} Nothing was changed.` }
@@ -895,6 +921,45 @@ function ReopenBlock({ request, standing, busy, onReopen }: {
           <p className="m-0 text-[12px] text-ink-3 leading-snug" data-testid="reopen-refusal">
             {offered.reason || (standing.member ? '' : notAMemberReason())}
           </p>
+        )}
+      </div>
+    </section>
+  )
+}
+
+/**
+ * The working chain's forward step (AMP #6398): Start triage, Accept the work,
+ * Start work. Drawn only on the three states that have one, so a button is never
+ * offered for a move the lifecycle would refuse. In progress hands over to the
+ * Deliver panel; the other states have their own acts.
+ */
+function ProgressBlock({ request, standing, busy, onAdvance }: {
+  request: TeamRequest
+  standing: InboxStanding
+  busy: boolean
+  onAdvance: (to: TeamRequest['state'], label: string) => void
+}) {
+  const move = forwardMove(request, standing)
+  if (!move) return null
+  const to = move.offered ? move.to : undefined
+  return (
+    <section className="amp-panel" aria-label="Progress">
+      <div className="flex items-center gap-2.5 px-4 py-3 border-b border-line">
+        <span className="amp-label">Progress</span>
+        <span className="ml-auto text-[11.5px] text-ink-3">{requestStateLabel(request.state)}</span>
+      </div>
+      <div className="px-4 py-3 flex flex-col gap-2">
+        {to ? (
+          <>
+            <button type="button" className="amp-btn amp-btn-sm amp-btn-primary self-start" disabled={busy}
+              onClick={() => onAdvance(to, move.label)}>
+              {busy ? <Loader2 size={11} className="animate-spin" aria-hidden="true" /> : null}
+              {move.label}
+            </button>
+            <p className="m-0 text-[11.5px] text-ink-3 leading-snug">{move.hint}</p>
+          </>
+        ) : (
+          <p className="m-0 text-[12px] text-ink-3 leading-snug" data-testid="progress-refusal">{move.reason}</p>
         )}
       </div>
     </section>
