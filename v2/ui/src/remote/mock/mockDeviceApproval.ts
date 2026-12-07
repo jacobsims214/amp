@@ -67,6 +67,18 @@ export function mockDeviceApproval(relay: MockRelay, scenario: MockDeviceScenari
       if (!r) throw refused(404, 'not_found', 'Not found')
       return r
     },
+    listRequests: async () => [...requests.values()],
+    async approveRequest(id) {
+      const r = requests.get(id)
+      if (!r) throw refused(404, 'not_found', 'Not found')
+      if (r.state !== 'pending') throw refused(409, 'already_decided', 'Already decided.')
+      requests.set(id, { ...r, state: 'approved', decided_via: 'ui', decided_at_ms: Date.now() })
+      setTimeout(() => {
+        requests.set(id, { ...requests.get(id)!, state: 'pinned' })
+        relay.emit('pair_result', { pairing_id: id, result: 'accepted', code: null, tries_left: null,
+          pinned_until_ms: Date.now() + 30 * 86_400_000, via: 'amp' }, r.device_id)
+      }, 1_500)
+    },
     async cancelRequest(id) {
       const r = requests.get(id)
       if (r?.state === 'pending') requests.set(id, { ...r, state: 'cancelled' })

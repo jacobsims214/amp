@@ -35,6 +35,9 @@ function fakeAmp(opts: {
   detail?: Partial<SessionDetail>
   harnesses?: RemoteHarness[]
   createError?: { status: number; code: string }
+  approveError?: { status: number; code: string }
+  /** The requester's DELETE never lands (prod, AMP #6406: none reached Envoy when the page was left). */
+  cancelLost?: boolean
 } = {}) {
   const h = new SignedHarness(SESSION)
   const listeners = new Set<EventStreamHandlers>()
@@ -45,10 +48,11 @@ function fakeAmp(opts: {
   const requests = new Map<string, DeviceRequestDetail>()
   const cancelled: string[] = []
   let devicePub: string | null = null
-  const publish = async (op: string, body: unknown, device: string | null = null) => {
+  /** `deliver: false`: the relay buffers the event but no open stream gets it (it skipped it). */
+  const publish = async (op: string, body: unknown, device: string | null = null, deliver = true) => {
     const wire = await h.event(op, body, device)
     buffer.push(wire)
-    for (const l of listeners) l.onEnvelope(wire)
+    if (deliver) for (const l of listeners) l.onEnvelope(wire)
   }
   const detail: SessionDetail = {
     session_id: SESSION, harness_id: harnessKey.fingerprint, harness_pub: harnessKey.public_raw_b64u, harness_fp_display: harnessKey.fingerprint_display,
@@ -100,21 +104,39 @@ function fakeAmp(opts: {
       return { request_id: r.request_id, state: 'pending', expires_at_ms: Date.now() + 600_000 }
     },
     getRequest: async id => { calls.push('getRequest'); return requests.get(id)! },
-    cancelRequest: async id => { cancelled.push(id); const r = requests.get(id); if (r) requests.set(id, { ...r, state: 'cancelled' }) },
+    listRequests: async () => { calls.push('listRequests'); return [...requests.values()] },
+    approveRequest: async id => {
+      calls.push('approveRequest')
+      if (opts.approveError) throw Object.assign(new Error('refused'), opts.approveError)
+      const r = requests.get(id)!
+      if (r.state !== 'pending') throw Object.assign(new Error('decided'), { status: 409, code: 'already_decided' })
+      requests.set(id, { ...r, state: 'approved', decided_via: 'ui', decided_at_ms: Date.now() })
+      void laptopPins(id)
+    },
+    cancelRequest: async id => {
+      cancelled.push(id)
+      const r = requests.get(id)
+      if (r && r.state === 'pending' && !opts.cancelLost) requests.set(id, { ...r, state: 'cancelled' })
+    },
+  }
+  /** The laptop runs 7.8.5 on an approved request: pins the device, says so on the stream, then reports `pinned` to amp-api. */
+  const laptopPins = async (id: string, deliver = true) => {
+    const r = requests.get(id)!
+    devicePub = created.find(c => c.msg.request.request_id === id)!.msg.request.device_pub
+    await publish('pair_result', { pairing_id: id, result: 'accepted', code: null, tries_left: null,
+      pinned_until_ms: Date.now() + 30 * 86_400_000, via: 'amp' }, r.device_id, deliver)
+    requests.set(id, { ...requests.get(id)!, state: 'pinned' })
   }
   /** The owner decides in AMP; on approve the laptop pins the device and says so on the stream (7.8.5). */
-  const decide = async (state: 'approved' | 'denied' | 'expired', i = 0) => {
+  const decide = async (state: 'approved' | 'denied' | 'expired', i = 0, deliver = true) => {
     const { request } = created[i].msg
-    requests.set(request.request_id, { ...requests.get(request.request_id)!, state, decided_via: state === 'expired' ? null : 'ui' })
-    if (state === 'approved') {
-      devicePub = request.device_pub
-      requests.set(request.request_id, { ...requests.get(request.request_id)!, state: 'pinned' })
-      await publish('pair_result', { pairing_id: request.request_id, result: 'accepted', code: null, tries_left: null,
-        pinned_until_ms: Date.now() + 30 * 86_400_000, via: 'amp' }, request.device_id)
-    }
+    requests.set(request.request_id, { ...requests.get(request.request_id)!, state, decided_via: state === 'expired' ? null : 'ui', decided_at_ms: Date.now() })
+    if (state === 'approved') await laptopPins(request.request_id, deliver)
   }
   const inject = (wire: string) => { for (const l of listeners) l.onEnvelope(wire) }
-  return { transport, approval, calls, created, commands, cancelled, decide, inject, requests }
+  /** The relay's ring loses everything (evicted, or a failover to a replica with an empty buffer). */
+  const forgetBuffer = () => { buffer.length = 0 }
+  return { transport, approval, calls, created, commands, cancelled, decide, inject, requests, forgetBuffer }
 }
 
 function renderPage(amp: ReturnType<typeof fakeAmp>, crypto = webRemoteCrypto(memoryStore())) {
@@ -232,6 +254,84 @@ describe('a new device asks for approval in AMP (protocol 7.8.2)', () => {
     const polls = amp.calls.filter(c => c === 'getRequest').length
     await new Promise(r => setTimeout(r, 3_500))
     expect(amp.calls.filter(c => c === 'getRequest').length).toBe(polls)
+  })
+
+  it('opens the session when it comes back after an approval made while no page listened, with no second request (AMP #6409)', async () => {
+    // The same-tab loop: the page is left to approve the device elsewhere in the same tab (its
+    // stream closes, and in prod its DELETE never arrived), the laptop's signed result goes to
+    // nobody, and the session page opened again used to ask anew.
+    const amp = fakeAmp({ cancelLost: true })
+    const crypto = renderPage(amp)
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+    await screen.findByText(/Waiting… asked/)
+    cleanup()
+    await amp.decide('approved')
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).toBeNull()
+
+    renderPage(amp, crypto)
+    await screen.findByText('Laptop online')
+    expect(amp.created).toHaveLength(1)
+    expect(amp.calls).not.toContain('approveRequest')
+    // Pinned from the laptop's signed pair_result, read back from the relay's buffer, with AMP's key.
+    expect((await crypto.harnessPin(harnessKey.fingerprint))!.harness_pub).toBe(harnessKey.public_raw_b64u)
+  })
+
+  it('takes up its own pending request on return instead of asking again', async () => {
+    const amp = fakeAmp({ cancelLost: true })
+    const crypto = renderPage(amp)
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+    await screen.findByText(/Waiting… asked/)
+    cleanup()
+    renderPage(amp, crypto)
+    await screen.findByText(/Waiting… asked/)
+    await waitFor(() => expect(amp.calls.filter(c => c === 'listRequests')).toHaveLength(2))
+    expect(amp.created).toHaveLength(1)
+    await amp.decide('approved')
+    await screen.findByText('Laptop online')
+  })
+
+  it('finishes pairing when the poll says pinned and the stream skipped the result', async () => {
+    const amp = fakeAmp()
+    const crypto = renderPage(amp)
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+    await amp.decide('approved', 0, false)
+    await screen.findByText('Laptop online', {}, { timeout: 8_000 })
+    expect(amp.created).toHaveLength(1)
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).not.toBeNull()
+  })
+
+  it('never pins on amp-api\'s pinned state alone: without the signed result it asks again (7.8.5)', async () => {
+    const amp = fakeAmp()
+    const crypto = renderPage(amp)
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+    await amp.decide('approved', 0, false)
+    amp.forgetBuffer()
+    expect(await screen.findByText('Approval not confirmed here', {}, { timeout: 10_000 })).toBeInTheDocument()
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).toBeNull()
+    expect(screen.getByRole('button', { name: 'Ask again' })).toBeInTheDocument()
+  })
+
+  it('approves this device from its own waiting screen and opens the session in the same page (AMP #6409)', async () => {
+    const user = userEvent.setup()
+    const amp = fakeAmp()
+    const crypto = renderPage(amp)
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+    await user.click(await screen.findByRole('button', { name: 'Approve this device' }))
+    await screen.findByText('Laptop online')
+    expect(amp.calls.filter(c => c === 'approveRequest')).toHaveLength(1)
+    expect(amp.created).toHaveLength(1)
+    expect(amp.cancelled).toEqual([])
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).not.toBeNull()
+  })
+
+  it('asks for a fresh sign-in when approving in place needs one (8.5.2 reauth_required)', async () => {
+    const user = userEvent.setup()
+    const amp = fakeAmp({ approveError: { status: 403, code: 'reauth_required' } })
+    renderPage(amp)
+    await user.click(await screen.findByRole('button', { name: 'Approve this device' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/needs a recent sign-in/)
+    expect(screen.getByRole('link', { name: 'Sign in again' })).toBeInTheDocument()
+    expect(screen.getByText('Waiting for approval')).toBeInTheDocument()
   })
 
   it('explains keyboard pairing when the org turned AMP approval off', async () => {

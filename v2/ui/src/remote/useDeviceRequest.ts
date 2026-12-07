@@ -14,18 +14,28 @@
  *    only from a link's `h` or from amp-api's harness record, never from the relay).
  *
  * Leaving the page, or Cancel, deletes the request (best effort).
+ *
+ * Approval while no page listens (AMP #6409). The owner often approves on this very device, so the
+ * page may be gone when the laptop's `pair_result` comes. Before asking again the page adopts this
+ * device's own open or just-approved request for this session (from `GET …?state=all`) instead of
+ * POSTing a new one, and reads the session's event stream from its oldest buffered event (the relay
+ * keeps 10 minutes, protocol 11), where the signed `pair_result` for that request still is. It is
+ * verified and pinned exactly as above. amp-api's `pinned` state alone never pins anything: when a
+ * poll says `pinned` but no signed result came, the page re-reads the stream once, then asks again.
+ * The waiting screen can also approve the request in place (`approve`), so nobody has to leave it.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useRemote } from './remote-context'
 import { checkEvent, isSecurityVerdict } from './envelope'
-import { b64uDecode, displayFingerprint, keyMatchesId, type DeviceRequestBody } from './protocol'
+import { b64uDecode, displayFingerprint, keyMatchesId } from './protocol'
 import { deviceNameFromUA } from './deviceName'
 import {
   buildDeviceRequest, createRefusalText, DEVICE_REQUEST_POLL_MS, DEVICE_REQUEST_TTL_MS, errorCode, httpDeviceApproval,
-  noApprovalFor, requestEndText, type NoApproval,
+  missedResultText, noApprovalFor, requestEndText, type NoApproval,
 } from './deviceRequest'
 import { MAX_PIN_MS } from './webCrypto'
 import { isSessionEnded } from '../lib/session'
+import type { DeviceRequestDetail } from '../api/client'
 import type { HarnessPin, PairResultBody, SessionDetail } from './types'
 
 export type DeviceRequestState =
@@ -37,16 +47,42 @@ export type DeviceRequestState =
   | { kind: 'paired' }
   | { kind: 'failed'; title: string; message: string; canRetry: boolean }
 
+/** How far back the relay's ring reaches (protocol 11): an approval older than this has no result left to read. */
+const RING_MS = 10 * 60_000
+
+/**
+ * This device's request for this session that the page can take up again instead of asking anew:
+ * still pending, or approved or pinned within the relay ring's reach and not revoked since. Newest first.
+ */
+export function adoptableRequest(list: DeviceRequestDetail[], i: {
+  device_id: string; harness_id: string; session_id: string; now: number; skip: ReadonlySet<string>
+}): DeviceRequestDetail | null {
+  const ok = list.filter(r => r.device_id === i.device_id && r.harness?.harness_id === i.harness_id
+    && r.session_id === i.session_id && !r.revoked_at_ms && !i.skip.has(r.request_id)
+    && (r.state === 'pending' ? r.expires_at_ms > i.now
+      : (r.state === 'approved' || r.state === 'pinned') && (r.decided_at_ms ?? r.created_at_ms) > i.now - RING_MS))
+  return ok.sort((a, b) => b.created_at_ms - a.created_at_ms)[0] ?? null
+}
+
 interface Prepared {
   /** The laptop key from amp-api's record, as a provisional pin to check events with. */
   pin: HarnessPin
-  request: DeviceRequestBody
+  request_id: string
+  device_id: string
+  device_name: string
+  /** When the request was made: now for a new one, its `created_at_ms` for an adopted one. */
+  asked_at_ms: number
+  /** An earlier request of this device taken up again, with its state when read (AMP #6409). */
+  adopted: { state: string } | null
   fp: string
   /** The display fingerprint of `pin`'s key: the laptop key this page checks events with and pins. */
   laptopFp: string
-  /** Signs and POSTs the request, once: later calls return the same answer. */
-  send(): Promise<{ expires_at_ms: number }>
+  /** Signs and POSTs the request, once: later calls return the same answer. An adopted request isn't sent again. */
+  send(): Promise<{ expires_at_ms: number | null }>
 }
+
+/** What an in-place approval (`approve`) came to, for the waiting screen. */
+export type ApproveOutcome = { ok: true } | { ok: false; error: unknown }
 
 export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
   const { transport, crypto, approval = httpDeviceApproval } = useRemote()
@@ -63,6 +99,10 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
   const live = useRef<string | null>(null)
   /** A cleanup's cancel, held one tick so StrictMode's re-run can take it back. */
   const pendingCancel = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  /** The request this page waits on (sent or adopted), for the in-place approve. */
+  const current = useRef<string | null>(null)
+  /** Adopted requests whose signed result couldn't be found: never taken up again. */
+  const skip = useRef(new Set<string>())
   const onPairedRef = useRef(onPaired)
   useEffect(() => { onPairedRef.current = onPaired })
 
@@ -98,14 +138,26 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
           const rec = harnesses.find(h => h.harness_id === detail.harness_id)
           if (!rec || !(await keyMatchesId(rec.harness_pub, detail.harness_id))) return { none: 'unregistered' as const }
           const pin: HarnessPin = { harness_id: rec.harness_id, harness_pub: rec.harness_pub, host: detail.host, pinned_until_ms: Number.MAX_SAFE_INTEGER }
-          // 2. The device key, then the signed request (sent once the stream is open, below).
+          // 2. The device key, then this device's earlier request if one can be taken up again (it may
+          // have been approved while no page listened), else a new signed request (sent once the
+          // stream is open, below). A failed read just means a new request.
           const device = await crypto.ensureDevice()
-          const request = buildDeviceRequest({ session_id: detail.session_id, harness_id: rec.harness_id, device, device_name: deviceNameFromUA(navigator.userAgent) })
           const fp = await displayFingerprint(b64uDecode(device.device_pub))
           const laptopFp = await displayFingerprint(b64uDecode(rec.harness_pub))
-          let created: Promise<{ expires_at_ms: number }> | null = null
+          const mine = await approval.listRequests().catch(() => [] as DeviceRequestDetail[])
+          const old = adoptableRequest(mine, { device_id: device.device_id, harness_id: rec.harness_id, session_id: detail.session_id, now: Date.now(), skip: skip.current })
+          if (old) {
+            const until = old.state === 'pending' ? old.expires_at_ms : null
+            return {
+              pin, request_id: old.request_id, device_id: device.device_id, device_name: old.device_name,
+              asked_at_ms: old.created_at_ms, adopted: { state: old.state }, fp, laptopFp,
+              send: () => Promise.resolve({ expires_at_ms: until }),
+            }
+          }
+          const request = buildDeviceRequest({ session_id: detail.session_id, harness_id: rec.harness_id, device, device_name: deviceNameFromUA(navigator.userAgent) })
+          let created: Promise<{ expires_at_ms: number | null }> | null = null
           const send = () => created ??= crypto.signDeviceRequest(request).then(sig => approval.createRequest({ request, sig }))
-          return { pin, request, fp, laptopFp, send }
+          return { pin, request_id: request.request_id, device_id: request.device_id, device_name: request.device_name, asked_at_ms: request.ts, adopted: null, fp, laptopFp, send }
         })()
         prepared.current.set(attempt, p)
       }
@@ -115,9 +167,13 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
       }
       if (stopped) return
       if ('none' in prep) return finish({ kind: 'no_approval', why: prep.none })
-      const { pin, request } = prep
+      const { pin, request_id } = prep
+      const adoptedApproved = prep.adopted != null && prep.adopted.state !== 'pending'
+      current.current = request_id
       setLaptopFp(prep.laptopFp)
-      setState(s => s.kind === 'waiting' ? s : { kind: 'waiting', fp: prep.fp, device_name: request.device_name, asked_at_ms: null, approved: false })
+      setState(s => s.kind === 'waiting' ? s : { kind: 'waiting', fp: prep.fp, device_name: prep.device_name, asked_at_ms: null, approved: adoptedApproved })
+      /** Polls that saw `pinned` without the signed result having arrived (AMP #6409). */
+      let pinnedUnheard = 0
 
       const onResult = async (b: PairResultBody) => {
         if (b.result !== 'accepted') {
@@ -142,9 +198,26 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
         clearTimeout(poll)
         if (stopped) return
         if (document.visibilityState === 'hidden') { poll = setTimeout(check, DEVICE_REQUEST_POLL_MS); return }
-        approval.getRequest(request.request_id).then(r => {
+        approval.getRequest(request_id).then(r => {
           if (stopped) return
           if (r.state === 'approved' || r.state === 'pinned') setState(s => s.kind === 'waiting' && !s.approved ? { ...s, approved: true } : s)
+          if ((r.state === 'approved' || r.state === 'pinned') && r.revoked_at_ms) {
+            const end = requestEndText('revoked')
+            return fail(end.title, end.message, true)
+          }
+          if (r.state === 'pinned') {
+            // The laptop has pinned this device, but its signed result hasn't reached this page (the
+            // page wasn't listening, or the stream skipped it). Read the relay's buffer again from
+            // its oldest event once; if the result isn't there either, it's gone: ask again rather
+            // than pin on amp-api's word alone (7.8.5).
+            pinnedUnheard += 1
+            if (pinnedUnheard === 1) { close?.(); close = null; clearTimeout(retry); lastApplied = 0; connect() }
+            else {
+              skip.current.add(request_id)
+              const end = missedResultText()
+              return fail(end.title, end.message, true)
+            }
+          }
           if (r.state === 'failed' && noApprovalFor(r.result_code ?? undefined)) return finish({ kind: 'no_approval', why: 'disabled' })
           if (r.state === 'denied' || r.state === 'expired' || r.state === 'cancelled' || r.state === 'failed') {
             const end = requestEndText(r.state, r.result_code)
@@ -157,11 +230,13 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
       const post = () => {
         prep.send().then(r => {
           if (stopped) return
-          live.current = request.request_id
-          setState(s => s.kind === 'waiting' ? { ...s, asked_at_ms: s.asked_at_ms ?? request.ts } : s)
-          const until = r.expires_at_ms ?? request.ts + DEVICE_REQUEST_TTL_MS
+          live.current = request_id
+          setState(s => s.kind === 'waiting' ? { ...s, asked_at_ms: s.asked_at_ms ?? prep.asked_at_ms } : s)
+          // An adopted request that is already approved or pinned has no 10 minutes left to run out:
+          // the poll settles it (above).
+          const until = adoptedApproved ? null : r.expires_at_ms ?? prep.asked_at_ms + DEVICE_REQUEST_TTL_MS
           clearTimeout(expiry)
-          expiry = setTimeout(() => {
+          if (until != null) expiry = setTimeout(() => {
             const end = requestEndText('expired')
             fail(end.title, end.message, true)
           }, Math.max(0, until - Date.now()) + 5_000)
@@ -187,7 +262,7 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
             if ((r.verdict === 'ok' || r.verdict === 'ignored_unknown_op') && r.env) {
               lastApplied = r.env.seq
               const b = r.env.body as PairResultBody
-              if (r.verdict === 'ok' && r.env.op === 'pair_result' && r.env.device_id === request.device_id && b.pairing_id === request.request_id) await onResult(b)
+              if (r.verdict === 'ok' && r.env.op === 'pair_result' && r.env.device_id === prep.device_id && b.pairing_id === request_id) await onResult(b)
             } else if (r.verdict === 'unsupported_version') {
               fail('Update AMP', 'This laptop runs a newer harness; update AMP.', false)
             } else if (isSecurityVerdict(r.verdict)) {
@@ -237,5 +312,22 @@ export function useDeviceRequest(detail: SessionDetail, onPaired: () => void) {
     setAttempt(a => a + 1)
   }, [])
 
-  return { state, untrusted, laptopFp, cancel, askAgain }
+  /**
+   * The signed-in owner approves this very device from its waiting screen (AMP #6409), with the
+   * same call as an approval card (8.5.2: amp-api still requires a sign-in under 12 h). The page
+   * keeps listening, so the laptop's signed result opens the session in this tab.
+   */
+  const approve = useCallback(async (): Promise<ApproveOutcome> => {
+    const id = current.current
+    if (!id) return { ok: false, error: new Error('There is no request to approve yet.') }
+    try {
+      await approval.approveRequest(id)
+    } catch (error) {
+      return { ok: false, error }
+    }
+    setState(s => s.kind === 'waiting' && !s.approved ? { ...s, approved: true } : s)
+    return { ok: true }
+  }, [approval])
+
+  return { state, untrusted, laptopFp, cancel, askAgain, approve }
 }
