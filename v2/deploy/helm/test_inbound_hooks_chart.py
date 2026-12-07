@@ -50,6 +50,31 @@ def check_harness(routes, label, enabled):
               f"{label}: /harness/ with the switch off reaches {h}")
 
 
+# Web-app paths that load signed out (ext_authz off). The PWA manifest and
+# its icons (#6250, #6370) are here because browsers fetch
+# <link rel="manifest"> without cookies; the service worker's own files are
+# fetched with cookies and stay behind the session.
+PUBLIC_UI = {"/home", "/home/", "/", "/assets/", "/favicon.svg", "/manifest.webmanifest", "/icons/"}
+
+
+def check_public_ui(routes, label):
+    for path, match in (("/manifest.webmanifest", {"path": "/manifest.webmanifest"}),
+                        ("/icons/icon-192.png", {"prefix": "/icons/"}),
+                        ("/icons/apple-touch-icon.png", {"prefix": "/icons/"})):
+        r = first_match(routes, path)
+        check(r is not None and r.get("match") == match and r.get("route", {}).get("cluster") == "ui"
+              and authz_disabled(r), f"{label}: {path} isn't public to the web app: {r}")
+    for path in ("/sw.js", "/offline-shell.html", "/workbox-abc123.js", "/board", "/iconsx"):
+        r = first_match(routes, path)
+        check(r is not None and not authz_disabled(r), f"{label}: {path} skips the session: {r}")
+    for r in routes:
+        m = r.get("match", {})
+        p = m.get("prefix", m.get("path", ""))
+        to_ui = r.get("route", {}).get("cluster") == "ui" or "redirect" in r
+        if to_ui and authz_disabled(r):
+            check(p in PUBLIC_UI, f"{label}: web-app path {p} skips ext_authz")
+
+
 def test(args, label, enabled=True, harness=True):
     _, docs = render(*args)
     ev = envoy_config(docs)
@@ -95,6 +120,7 @@ def test(args, label, enabled=True, harness=True):
             p = m.get("prefix", m.get("path", ""))
             if p.startswith("/api") and authz_disabled(r):
                 check(p in ("/api/hooks/", "/api/receipt-uploads/", "/api/artifact-uploads/"), f"{label}/{listener}: {p} skips ext_authz")
+        check_public_ui(routes, f"{label}/{listener}")
     # Nothing in front of Envoy: no Ingress or Gateway objects for it.
     kinds = {d.get("kind") for d in docs}
     check(not kinds & {"Ingress", "HTTPRoute", "Gateway", "IngressRoute", "VirtualService"},

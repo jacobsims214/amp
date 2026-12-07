@@ -370,6 +370,13 @@ configs:
                               - match: { path: "/favicon.svg" }
                                 route: { cluster: ui }
                                 typed_per_filter_config: *noauth
+                              # PWA manifest and icons load without cookies (#6370).
+                              - match: { path: "/manifest.webmanifest" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/icons/" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
                               # Behind the session from here on.
                               - match: { path: "/api/events" }
                                 route: { cluster: amp_api_rest, timeout: 0s }

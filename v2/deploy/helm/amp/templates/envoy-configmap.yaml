@@ -154,6 +154,21 @@ data:
                                 envoy.filters.http.ext_authz:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
+                            # PWA manifest and its icons (#6250, #6370): browsers fetch <link rel="manifest">
+                            # without cookies, so these must load signed out or the app is not installable.
+                            # Not /sw.js, /offline-shell.html or workbox-*.js: the service worker sends cookies.
+                            - match: { path: "/manifest.webmanifest" }
+                              route: { cluster: ui }
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
+                            - match: { prefix: "/icons/" }
+                              route: { cluster: ui }
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
                             # ---- Everything below requires a browser session via oauth2-proxy ----
                             # The UI's own SSE stream (live board updates) needs the same unbounded
                             # timeout, matched before the general /api prefix below.
@@ -366,6 +381,21 @@ data:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
                             - match: { path: "/favicon.svg" }
+                              route: { cluster: ui }
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
+                            # PWA manifest and its icons (#6250, #6370): browsers fetch <link rel="manifest">
+                            # without cookies, so these must load signed out or the app is not installable.
+                            # Not /sw.js, /offline-shell.html or workbox-*.js: the service worker sends cookies.
+                            - match: { path: "/manifest.webmanifest" }
+                              route: { cluster: ui }
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
+                            - match: { prefix: "/icons/" }
                               route: { cluster: ui }
                               typed_per_filter_config:
                                 envoy.filters.http.ext_authz:
