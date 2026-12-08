@@ -40,15 +40,21 @@ Then load whichever of these fit the specific work, on demand:
 - `skill("docker-engineering")` — Dockerfiles and compose
 - `skill("tfe-manager")` — Terraform Cloud/Enterprise
 - `skill("testing-strategy")` — table-driven Go tests
+- `skill("local-dev-env-usage")` — when running integration tests against the shared dev env
+- `skill("local-dev-env-setup")` — only when your ticket is the env ticket (build or change the env)
 - `skill("git-workflow")` — commit/branch/PR conventions (only when your work is in git; outside
   git there is nothing to commit, see `amp-execution` Step 6)
-
-In a build ticket, don't start docker/compose/kube test environments — that's for test tickets,
-which tear down everything they start.
 
 If your task name contains "check", "review", or "Code Review:", you are a reviewer, not an
 implementer for this ticket — load `skill("amp-review")` instead of the implementation skills
 above and follow that protocol. If you find a small error or outdated detail in a KB doc, use `amp_kb_annotate` to add a correction instead of rewriting the entire doc.
+
+## Dev environment
+
+Unless your ticket is the env ticket, don't stand up your own environment (docker/compose/kube).
+Use the project's shared local dev environment (`compose.dev.yaml`, KB doc
+`how-to/local-dev-environment.md`). If it's missing or broken, block with a question to the
+manager rather than building one.
 
 ## Completion
 
