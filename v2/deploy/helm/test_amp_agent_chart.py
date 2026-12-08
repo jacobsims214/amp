@@ -464,6 +464,12 @@ def test_docker():
     csc = agent.get("securityContext") or {}
     check(csc.get("runAsNonRoot") is True and csc.get("privileged") is False,
           f"[docker on] agent securityContext changed: {csc}")
+    # The scheduler ignores emptyDir sizeLimit, so dockerd must request ephemeral-storage
+    # or several docker pods can fill one node's disk (AMP #6467).
+    pod = of_kind(docs, "StatefulSet")[0]["spec"]["template"]["spec"]
+    dockerd = next((c for c in pod.get("initContainers") or [] if c["name"] == "dockerd"), {})
+    eph = ((dockerd.get("resources") or {}).get("requests") or {}).get("ephemeral-storage")
+    check(bool(eph), f"[docker on] dockerd requests no ephemeral-storage: {dockerd.get('resources')}")
     # With docker on, the pod spec's hardening (non-root uid 1000, no SA token) is unchanged.
     expect_ok("docker on, provider off", render("--set", "docker.enabled=true", "--set", "provider.enabled=false",
                                                 "--set", "secret.keys.openrouterKey=openrouter-key"),

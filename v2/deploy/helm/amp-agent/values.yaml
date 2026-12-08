@@ -169,13 +169,28 @@ docker:
   # Pinned; keep the major in step with the docker CLI in the agent image (v2/agent-container).
   image: docker:29.10.1-dind
   imagePullPolicy: IfNotPresent
+  # Security: enabling Docker gives the agent root-equivalent access to the node. Through the
+  # privileged dockerd it can start privileged containers and mount the host. This is accepted for
+  # the agent containers (KB decisions/agent-container-docker-playwright-2026-12-08.md).
+  # The workspace is on NFS: containers that write to bind-mounted workspace paths should run
+  # with `--user 1000:1000` (the agent's uid). Otherwise they leave root-owned files the agent
+  # can't change or delete.
+  #
   # Requests only: image builds and test stacks are bursty. Set limits here if the node needs them.
+  # The scheduler ignores emptyDir sizeLimit, so ephemeral-storage reserves node disk for
+  # /var/lib/docker. Without it, several docker-enabled pods can fill one ~56GB node and push it
+  # into DiskPressure, which evicts other workloads too. 10Gi covers a typical session (a few
+  # base images, build cache and a small test stack) without reserving the full 30Gi cap, which
+  # would let only one docker pod onto a node.
   resources:
     requests:
       cpu: "1"
       memory: 2Gi
+      ephemeral-storage: 10Gi
   # /var/lib/docker is an emptyDir (overlay2 can't run on the NFS StorageClass), so images and
-  # containers are lost on every pod restart. This caps the node-local disk it may use.
+  # containers are lost on every pod restart. This caps the node-local disk it may use. If
+  # /var/lib/docker grows past it, the kubelet evicts the whole pod and the session is lost. In
+  # long sessions, run `docker system prune` (add -a --volumes to drop unused images and volumes).
   dataSizeLimit: 30Gi
 
 # Extra MCP servers for the harness (AMP #6450), rendered as [mcp.<name>] tables appended to
