@@ -175,6 +175,29 @@ docker:
   # containers are lost on every pod restart. This caps the node-local disk it may use.
   dataSizeLimit: 30Gi
 
+# Extra MCP servers for the harness (AMP #6450), rendered as [mcp.<name>] tables appended to
+# AMP_HARNESS_CONFIG_TOML. Keys follow v2/harness/crates/amp-core/src/mcp_config.rs (command,
+# args, env, env_inherit, cwd, url, headers, roles, startup, ...); unknown keys fail the render.
+# Names: 1-32 of a-z, 0-9 and -, not amp/harness. Never put a secret here: env/header values whose
+# name or value looks secret fail the render. Use secret_env / secret_headers, or ${env:VAR}.
+#   mcpServers:
+#     fetch:
+#       command: uvx
+#       args: ["mcp-server-fetch"]
+#       startup: lazy
+mcpServers: {}
+
+# Convenience: [mcp.playwright], the image's @playwright/mcp (KB architecture/agent-image-playwright-mcp.md)
+# over stdio, headless full Chromium from /ms-playwright, no sandbox, an isolated profile per
+# session (several harness sessions can run at once), snapshots under /tmp, not the repo.
+playwright:
+  enabled: false
+  command: /usr/local/bin/playwright-mcp
+  outputDir: /tmp/playwright-mcp
+  browsersPath: /ms-playwright
+  # Appended after the fixed flags, e.g. ["--viewport-size", "1280,720"].
+  extraArgs: []
+
 podAnnotations: {}
 podLabels: {}
 nodeSelector: {}

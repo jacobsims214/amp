@@ -129,7 +129,7 @@ spec:
             - name: DOCKER_HOST
               value: "unix:///run/docker/docker.sock"
             {{- end }}
-          {{- if .Values.provider.enabled }}
+          {{- if include "amp-agent.harnessConfig" . }}
           # Non-secret provider config (ConfigMap). AMP_HARNESS_PROFILE is deliberately unset.
           envFrom:
             - configMapRef:
