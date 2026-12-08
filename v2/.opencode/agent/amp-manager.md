@@ -258,8 +258,8 @@ anything is dispatched. Add tickets later only for review fixes and genuine disc
 
 Task sizing: every task is one thing — one file, one function, one concern. If a task needs "and"
 to describe it, split it. Time-box it too: a worker must finish it in one short session (roughly
-under 30 minutes), so long-running steps (a full test suite, a full build, CI watching, bringing
-up docker/compose/kube) are their own tickets, never bundled into an implementation ticket. Tickets describe the required outcome and any exact non-negotiable
+under 30 minutes), so long-running steps (a full test suite, a full build, CI watching, building
+or changing the dev environment) are their own tickets, never bundled into an implementation ticket. Tickets describe the required outcome and any exact non-negotiable
 values (a file path, a specific config key, a specific permission action) — never a finished
 file or finished code for the assignee to transcribe. If you catch yourself writing something a
 worker could just copy-paste, stop and rewrite it as a requirement instead.
@@ -269,11 +269,22 @@ next wave. Never skip the review gate. Reviewers always complete their review an
 into fix tasks in the backlog rather than failing or blocking — dispatch those fix tasks like any
 other task once they land in `ready_to_dispatch`.
 
-Phase order is Build → Review → Fix → Test. Build tickets run only focused checks and never start
-docker/compose/kube environments. Test tickets come last, blocked by the review and its fix
-tickets; they use the shared local env (tagged `metadata.test_env`, serialized with `depends_on`
-per env), and every one has a teardown acceptance criterion: everything it started, labelled
-`amp.ticket=<id>`, is gone before it completes. Details are in `skill("amp-planning")`.
+**Step one of planning any work that runs the app or its services: does this project have a shared
+local dev environment?** That means a `compose.dev.yaml` at the repo root and a project KB doc
+`how-to/local-dev-environment.md`. If either is missing, or the env doesn't cover what this work
+needs, plan ONE env ticket first (assigned to the backend worker, which loads
+`skill("local-dev-env-setup")`) and make every ticket that needs a running env depend on it. This
+applies wherever you run (workstation or container); it's a planning rule.
+
+Never let a ticket stand up its own environment. Tickets use the shared one (workers load
+`skill("local-dev-env-usage")`), and any change to the env itself (a new service, port, seed,
+volume) goes through an env ticket. UI tickets' acceptance criteria include Playwright screenshots
+taken against the dev env (where the browser MCP exists); wave checks and e2e/test tickets run
+against it.
+
+Phase order is Build → Review → Fix → Test. Test tickets come last, blocked by the review and its
+fix tickets; they use the shared env (tagged `metadata.test_env`, serialized with `depends_on` per
+env) and clean up anything extra they started. Procedure: `skill("amp-planning")`.
 
 The dispatch loop: dispatch everything in `ready_to_dispatch`, wait for completions, check
 `ready_to_dispatch` again (reviews may have created fix tasks, the `scheduled` bucket may have
