@@ -41,6 +41,10 @@ ARG GO_VERSION=1.25
 ARG DOCKER_CLI_VERSION=29.10.0
 ARG DOCKER_BUILDX_VERSION=0.39.1
 ARG DOCKER_COMPOSE_VERSION=v5.8.1
+# Browser testing (#6449): the Playwright MCP server, pinned. It depends on an exact Playwright
+# (0.0.86 -> playwright 1.66.0-alpha-2026-11-18, Chromium 159 / revision 1255), and the browser
+# baked in below is the one that Playwright expects. Bump this ARG and rebuild; nothing else.
+ARG PLAYWRIGHT_MCP_VERSION=0.0.86
 
 # Toolchain sources: copied into the runtime instead of installed from the network, so each is a
 # pinned, checksummed image layer for the target platform.
@@ -120,6 +124,35 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-buildx /buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
 COPY --from=docker-compose /docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+
+# Playwright MCP server and Chromium (#6449), installed at build time: the runtime is non-root with
+# capabilities dropped and an ephemeral home, so nothing can be downloaded or apt-installed later.
+# - `playwright-mcp` is the MCP server (stdio by default). Headless Chromium needs
+#   `--headless --browser chromium --no-sandbox`: the default browser is the Google Chrome
+#   channel, which this image doesn't have (and which has no linux/arm64 build). Playwright
+#   already launches Chromium unsandboxed by default; pass --no-sandbox anyway so the intent is
+#   explicit, since Chromium's sandbox can't start without the user namespaces a restricted pod
+#   doesn't get. With --browser chromium the server runs the full Chromium (chromium-1255), not
+#   the headless shell. It writes snapshots to ./.playwright-mcp unless --output-dir is given.
+# - `playwright` is the CLI from the same nested package, so it and the MCP server share one
+#   Playwright version and one browser revision. A project's own @playwright/test must be that
+#   version to reuse these browsers; any other version would need a download it can't do.
+# - `install --with-deps chromium` adds Chromium and its headless shell (both have linux/amd64
+#   and linux/arm64 builds) plus the apt packages they need, into /ms-playwright, world-readable.
+#   Both are needed: the MCP server runs the full Chromium, while a plain headless
+#   `chromium.launch()` in an agent's script runs the headless shell. Together they add ~450 MB
+#   compressed to the image (measured on linux/arm64).
+# This sits before the harness binary on purpose: it is the image's largest layer and changes
+# only with PLAYWRIGHT_MCP_VERSION, so a harness rebuild doesn't re-push it.
+ARG PLAYWRIGHT_MCP_VERSION
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN npm install -g --no-fund --no-audit "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
+    && ln -s ../lib/node_modules/@playwright/mcp/node_modules/playwright/cli.js /usr/local/bin/playwright \
+    && apt-get update \
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/* /root/.npm /tmp/* \
+    && chmod -R a+rX /ms-playwright \
+    && playwright-mcp --version && playwright --version
 
 COPY --from=builder /out/amp-harness /usr/local/bin/amp-harness
 # Validates the env-only configuration, writes config.toml and execs `amp-harness serve` (#6288).
