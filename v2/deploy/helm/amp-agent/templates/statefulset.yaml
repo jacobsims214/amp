@@ -166,14 +166,21 @@ spec:
             - name: docker-sock
               mountPath: /run/docker
             {{- end }}
-        {{- if .Values.docker.enabled }}
-        # Docker daemon for the agent (values.yaml `docker`). Privileged and root by necessity; it gets
-        # no Secret, no state volume and no service account token. dockerd listens only on the unix
-        # socket in the shared emptyDir, owned by group 1000 so the agent (uid/gid 1000) can use it.
-        # The explicit `dockerd` argument stops the image entrypoint from adding its TCP listener.
+      {{- if .Values.docker.enabled }}
+      # Docker daemon for the agent (values.yaml `docker`), run as a native sidecar: an init container
+      # with restartPolicy Always (Kubernetes >= 1.29, on by default). The kubelet starts it first and
+      # starts `agent` only once its startupProbe sees the daemon answer, and on pod deletion stops it
+      # only after `agent` has exited, so docker is there for the harness's whole graceful stop.
+      # Listed after `containers` only for template layout; the API orders init containers first.
+      # Privileged and root by necessity; it gets no Secret, no state volume and no service account
+      # token. dockerd listens only on the unix socket in the shared emptyDir, owned by group 1000 so
+      # the agent (uid/gid 1000) can use it. The explicit `dockerd` argument stops the image
+      # entrypoint from adding its TCP listener.
+      initContainers:
         - name: dockerd
           image: {{ .Values.docker.image | quote }}
           imagePullPolicy: {{ .Values.docker.imagePullPolicy }}
+          restartPolicy: Always
           args:
             - dockerd
             - --host=unix:///run/docker/docker.sock
@@ -185,6 +192,13 @@ spec:
             # Empty: no TLS certs generated, no TLS listener.
             - name: DOCKER_TLS_CERTDIR
               value: ""
+          # Gates the agent's start: up to 60s for the daemon to answer on the socket.
+          startupProbe:
+            exec:
+              command: ["docker", "-H", "unix:///run/docker/docker.sock", "version"]
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
           securityContext:
             privileged: true
             allowPrivilegeEscalation: true
@@ -205,7 +219,7 @@ spec:
             # Same path as in the agent, so compose bind mounts of workspace paths resolve.
             - name: workspace
               mountPath: /workspace
-        {{- end }}
+      {{- end }}
       volumes:
         - name: secrets
           secret:

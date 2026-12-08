@@ -20,8 +20,10 @@ This test pins down, for the default example values and a few variants:
 - The harness ConfigMap sets AMP_HARNESS_MODEL, and its TOML parses and has no
   [models], [roles.*] or [server] table.
 - The render guards refuse secrets in extraEnv.
-- docker.enabled (AMP #6448): containers are exactly [agent] or [agent, dockerd]; the hardening
-  above is asserted on the `agent` container by name, and only dockerd is privileged. dockerd gets
+- docker.enabled (AMP #6448): containers are exactly [agent]; initContainers are none, or exactly
+  [dockerd] with docker on, as a native sidecar (restartPolicy Always, so it starts before and stops
+  after the agent; AMP #6466) gated by a startupProbe running `docker -H <socket> version`. The
+  hardening above is asserted on the `agent` container by name, and only dockerd is privileged. dockerd gets
   no Secret/state/home mount and no envFrom, listens only on the unix socket in the shared emptyDir
   (no TCP host, TLS certdir empty), keeps --exec-root=/run/dockerd and seccomp Unconfined, and
   mounts the workspace at the agent's path; the agent gets DOCKER_HOST=unix:///run/docker/docker.sock.
@@ -144,18 +146,20 @@ def invariant_failures(docs, provider=True, docker=False, mcp=False):
 
     containers = pod.get("containers") or []
     by_name = {c["name"]: c for c in containers}
-    want_names = ["agent", "dockerd"] if docker else ["agent"]
-    need(len(containers) == len(want_names) and sorted(by_name) == sorted(want_names),
-         f"containers are {[c['name'] for c in containers]}, want exactly {want_names}")
-    need(not pod.get("initContainers"), "initContainers rendered (they would see the Secret mount and env)")
+    need([c["name"] for c in containers] == ["agent"],
+         f"containers are {[c['name'] for c in containers]}, want exactly ['agent']")
+    # dockerd is a native sidecar (AMP #6466); no other init container (it would need the same review).
+    inits = pod.get("initContainers") or []
+    init_by_name = {c["name"]: c for c in inits}
+    want_inits = ["dockerd"] if docker else []
+    need([c["name"] for c in inits] == want_inits,
+         f"initContainers are {[c['name'] for c in inits]}, want exactly {want_inits}")
     need(not pod.get("ephemeralContainers"), "ephemeralContainers rendered")
     vols = {v["name"]: v for v in pod.get("volumes") or []}
     secret_vols = {n for n, v in vols.items() if "secret" in v or "projected" in v}
 
-    # Only dockerd may be privileged (or escalate, or run as root); every other container is hardened.
-    for c in containers:
-        if c["name"] == "dockerd":
-            continue
+    # Only the dockerd sidecar may be privileged (or escalate, or run as root); every other container is hardened.
+    for c in containers + [i for i in inits if i["name"] != "dockerd"]:
         csc = c.get("securityContext") or {}
         need(not csc.get("privileged"), f"{c['name']}: privileged (only dockerd may be)")
 
@@ -239,8 +243,16 @@ def invariant_failures(docs, provider=True, docker=False, mcp=False):
         need((agent_mounts.get("docker-sock") or {}).get("mountPath") == "/run/docker",
              f"agent does not mount the docker-sock volume at /run/docker: {agent_mounts.get('docker-sock')}")
         need("emptyDir" in (vols.get("docker-sock") or {}), f"docker-sock volume is not an emptyDir: {vols.get('docker-sock')}")
-        d = by_name.get("dockerd")
+        d = init_by_name.get("dockerd")
         if d:
+            # Native sidecar: starts before the agent, stops after it (AMP #6466).
+            need(d.get("restartPolicy") == "Always",
+                 f"dockerd: restartPolicy is {d.get('restartPolicy')!r}, want Always (a native sidecar)")
+            sp = d.get("startupProbe") or {}
+            need((sp.get("exec") or {}).get("command") == ["docker", "-H", DOCKER_SOCK_URL, "version"],
+                 f"dockerd: startupProbe is not `docker -H {DOCKER_SOCK_URL} version` (the agent would start before the daemon answers): {sp}")
+            need(int(sp.get("periodSeconds") or 10) * int(sp.get("failureThreshold") or 3) >= 30,
+                 f"dockerd: startupProbe allows under 30s for the daemon to start: {sp}")
             dsc = d.get("securityContext") or {}
             need(dsc.get("privileged") is True, "dockerd: not privileged (dind needs it)")
             need((dsc.get("seccompProfile") or {}).get("type") == "Unconfined",
@@ -442,7 +454,8 @@ def harness_toml(docs):
 
 
 def test_docker():
-    """docker.enabled adds exactly a privileged dockerd container; the agent stays hardened (AMP #6448)."""
+    """docker.enabled adds exactly a privileged dockerd native sidecar (initContainers, restartPolicy
+    Always, startupProbe); containers stay [agent] and the agent stays hardened (AMP #6448, #6466)."""
     expect_ok("docker off (default)", render())
     expect_ok("docker off (explicit)", render("--set", "docker.enabled=false"))
     docs = render("--set", "docker.enabled=true")
@@ -599,8 +612,16 @@ def self_test():
             ("default exec-root", "            - --exec-root=/run/dockerd\n", "", "--exec-root=/run/dockerd missing"),
             ("seccomp RuntimeDefault", "            seccompProfile:\n              type: Unconfined\n",
              "            seccompProfile:\n              type: RuntimeDefault\n", "want Unconfined"),
-            ("workspace elsewhere in dockerd", "            - name: workspace\n              mountPath: /workspace\n        {{- end }}",
-             "            - name: workspace\n              mountPath: /work\n        {{- end }}", "agent's workspace path"),
+            ("workspace elsewhere in dockerd", "            - name: workspace\n              mountPath: /workspace\n      {{- end }}",
+             "            - name: workspace\n              mountPath: /work\n      {{- end }}", "agent's workspace path"),
+            # Native sidecar shape (AMP #6466).
+            ("dockerd a plain init container", "          restartPolicy: Always\n", "", "want Always"),
+            ("dockerd without startupProbe", "          startupProbe:\n", "          readinessProbe:\n", "startupProbe is not"),
+            ("extra privileged init container", "      initContainers:\n",
+             "      initContainers:\n        - name: setup\n          image: busybox:1.36\n"
+             "          securityContext:\n            privileged: true\n", "setup: privileged"),
+            ("dockerd back in containers", "      initContainers:\n        - name: dockerd\n", "        - name: dockerd\n",
+             "want exactly ['agent']"),
             ("no DOCKER_HOST", '              value: "unix:///run/docker/docker.sock"\n',
              '              value: "unix:///run/docker/other.sock"\n', "agent DOCKER_HOST"),
             ("agent privileged", "            allowPrivilegeEscalation: false\n            privileged: false\n",
@@ -614,7 +635,7 @@ def self_test():
                 f.write(src.replace(old, new, 1))
             errs = invariant_failures(render(*dk, chart=chart), docker=True)
             check(any(want in e for e in errs), f"self-test: {label} not detected; got {errs}")
-        # A third container alongside agent + dockerd.
+        # A second container alongside agent.
         with open(sts_path, "w") as f:
             f.write(src.replace("      volumes:\n", "        - name: extra\n          image: busybox:1.36\n      volumes:\n", 1))
         errs = invariant_failures(render(*dk, chart=chart), docker=True)

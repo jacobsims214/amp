@@ -155,9 +155,12 @@ scratch:
   homeSizeLimit: ""
 
 # Optional Docker daemon for the agent (AMP #6448; KB decisions/agent-container-docker-playwright-2026-12-08.md).
-# Enabled, the pod gets a privileged `dockerd` container (docker:dind, root). The namespace must
-# admit privileged pods (pod-security.kubernetes.io/enforce=privileged). The agent container is
-# unchanged: non-root, all capabilities dropped. It reaches dockerd only through a unix socket on
+# Enabled, the pod gets a privileged `dockerd` container (docker:dind, root) as a native sidecar
+# (an init container with restartPolicy: Always; Kubernetes >= 1.29): it starts first, the agent
+# starts only once its startupProbe (`docker version` on the socket) passes, and it stops last, after
+# the agent's graceful stop. The namespace must admit privileged pods
+# (pod-security.kubernetes.io/enforce=privileged). The agent container is unchanged: non-root, all
+# capabilities dropped. It reaches dockerd only through a unix socket on
 # a shared emptyDir (DOCKER_HOST=unix:///run/docker/docker.sock), never over TCP. dockerd mounts the
 # workspace PVC at /workspace, the same path as the agent, so compose bind mounts of workspace
 # paths resolve. Bind mounts of other agent paths (/tmp, /home/agent) do NOT exist in dockerd.
