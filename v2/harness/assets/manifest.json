@@ -1,7 +1,7 @@
 {
  "generated_by": "v2/scripts/build-harness-assets.sh — do not edit; edit v2/.opencode or v2/scripts/lib/harness_overrides.yaml",
  "source": "v2/.opencode",
- "source_sha256": "6007cac34a0321a328338284dde051ce6442310b7ac97e797f965f0f4890b12f",
+ "source_sha256": "86250d8e3b20554ddb38ea9ef887821186539ff42bffec0b1487733351d8ec31",
  "default_agent": "amp-manager",
  "excluded_skills": [
   "amp-agent-builder"
@@ -206,6 +206,20 @@
   {
    "name": "kubectl-eks",
    "description": "Use when you need to interact with Kubernetes clusters (especially EKS) using kubectl — viewing pods, reading logs, exec into containers, restarting deployments, and troubleshooting. Covers context switching, pod management, log retrieval, exec into containers, rollout restart, EKS-specific commands with aws-sso wrapper, and common debugging patterns.",
+   "files": [
+    "SKILL.md"
+   ]
+  },
+  {
+   "name": "local-dev-env-setup",
+   "description": "Use on the ticket that builds or changes a project's SHARED local dev environment (compose.dev.yaml at the repo root plus the KB doc how-to/local-dev-environment.md). Covers the convention, designing it to be shared by parallel workers, building it, the setup-time smoke check, keeping it current, and the agent container's Docker limits. To use an existing env on an ordinary ticket, load local-dev-env-usage instead.",
+   "files": [
+    "SKILL.md"
+   ]
+  },
+  {
+   "name": "local-dev-env-usage",
+   "description": "For workers and reviewers who need to run or check their change against the project's shared local dev environment (compose.dev.yaml). Covers finding the env and checking it is up, running your worktree's app against the shared backing services without clashing with parallel workers, UI/UX checks with the Playwright MCP tools (mcp__playwright__*), backend integration tests and migrations, and hygiene and troubleshooting. It does not set the env up or change it.",
    "files": [
     "SKILL.md"
    ]

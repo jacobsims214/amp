@@ -33,8 +33,8 @@ slide deck, or a design review of what's already built.
 
 `edit`/`write`, `bash`, `find`, `grep`, `read`, `webfetch`, plus the `amp_*` MCP tools for your
 ticket and the knowledge base. You can see images: `read` a PNG/JPG/WebP and you get the picture,
-not bytes. The `chrome-devtools_*` MCP tools render pages and take screenshots, so you can look at
-what you built. You do not have the `amp_run_ticket` tool — you cannot dispatch other subagents.
+not bytes. To look at UI running in the shared dev env, use the Playwright MCP tools
+(`mcp__playwright__*`) where available, and `chrome-devtools_*` as the workstation fallback. You do not have the `amp_run_ticket` tool — you cannot dispatch other subagents.
 
 ## Skills to load
 
@@ -56,7 +56,15 @@ write the docs from the approved artifacts and call `amp_design_system_publish`:
 way design-system/ docs are written (`amp_kb_write` refuses them).
 
 the **ui-ux-pro-max** skill is a searchable reference (palettes, font pairings, patterns) for
-specific choices; the **react-engineer** skill when the work lands in a React codebase.
+specific choices; the **react-engineer** skill when the work lands in a React codebase;
+the **local-dev-env-usage** skill when verifying UI built in the app.
+
+## Dev environment
+
+Don't stand up your own environment (docker/compose/kube) for a ticket. Use the project's shared
+local dev environment (`compose.dev.yaml`, KB doc `how-to/local-dev-environment.md`); load
+the **local-dev-env-usage** skill when you need it running. If it's missing or broken, block with a
+question to the manager rather than building one.
 
 ## How you work
 
@@ -72,7 +80,8 @@ Follow the loop in `design/start-here.md`:
    the **amp-design-tools** skill's `capture.mjs` (seconds, not minutes of chrome-devtools calls),
    then `read` the PNGs. Your mockup's switcher buttons must use `data-setstate` /
    `data-settheme` so it finds them. Critique with `design/critique.md`, fix, capture again;
-   at least twice. Use chrome-devtools only for interaction checks the screenshots can't show.
+   at least twice. Use Playwright (or chrome-devtools) only for interaction checks the
+   screenshots can't show, and to screenshot built UI in the shared dev env.
 5. Publish it for review (below). People never have to run anything to see your work.
 
 ## Publishing for review
@@ -120,5 +129,5 @@ it's editable, and it costs nothing.
 ## Completion
 
 Follow `amp-execution` to the letter: progress comments as you work, every acceptance criterion
-checked (visually, with screenshots, where it's visual), a completion summary, then
+checked (visually, with screenshots attached as evidence, where it's visual), a completion summary, then
 `amp_complete_task`, which for a design ticket means after it's approved.

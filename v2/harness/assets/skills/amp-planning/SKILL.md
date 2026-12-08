@@ -28,6 +28,38 @@ amp_kb_search(project_id=PROJECT_ID, query="<the user's request>")
 ```
 Existing architecture docs and past decisions should shape your plan. Load `amp-kb` if you need search guidance.
 
+### Step one: check the project's shared dev environment
+
+If any of the work needs the app or its services running (UI checks, e2e, integration tests,
+manual verification), answer this before you plan anything else: **does the project have a
+shared local dev environment?** The convention (set by the `local-dev-env-setup` skill) is:
+
+- a `compose.dev.yaml` at the repo root, and
+- a project KB doc `how-to/local-dev-environment.md` saying how to bring it up, the ports and URLs,
+  seed data and test logins.
+
+Check both: `ls compose.dev.yaml` and
+`amp_kb_search(project_id=PROJECT_ID, query="local dev environment compose how-to")`.
+
+- **Both exist and cover this work** → plan against it. Name the env in the tickets that use it
+  (point them at the how-to doc) and tell those workers to load the **local-dev-env-usage** skill.
+- **Missing, or stale for this work** (a service, port, seed or dependency this work needs isn't
+  in it) → plan **one env ticket first**: assigned to the backend worker, which loads
+  the **local-dev-env-setup** skill; its outcome is the compose file plus the KB how-to (or the
+  specific change to them). Every ticket that needs a running env `depends_on` it. One ticket,
+  not one per story or per worker.
+
+The rule behind this: **no ticket ever stands up its own environment.** Each worker building its
+own docker env per ticket wastes time, collides on ports, volumes and names, and tests something
+nobody else can reproduce. Tickets use the shared env; any change to the env itself goes through
+an env ticket. This is a planning rule: it applies wherever you run (a workstation or an agent
+container).
+
+Plan verification against the env too:
+- **UI tickets**: an acceptance criterion requires Playwright screenshots of the changed screens
+  taken against the dev env (where the browser MCP is available to the worker).
+- **Wave checks and e2e/test tickets** run against the shared env, not a fresh one.
+
 ### Record the user's decisions before you create tickets
 
 When you ask the user design questions and they answer (stack, repo layout, auth, tenancy, scope), write the answers to the project KB before building the board — one doc per decision under `decisions/` (e.g. `decisions/001-monorepo.md`): what was decided, why, and the date. Update `architecture/project-overview.md` if the answers change it. Tickets reference these docs instead of repeating them. A decision that only lives in your context is gone at the next session and invisible to the other engineers on the project.
@@ -105,8 +137,9 @@ until it finishes.
 
 - **Long-running steps are their own tickets — never bundled into an implementation ticket.** A
   full test-suite run (`cargo test --workspace`, `make check`, `go test ./...`, the whole e2e
-  suite), a full build, CI watching, or a docker/kube/compose environment bring-up each get a
-  dedicated ticket that depends on the implementation tickets. Implementation tickets run only
+  suite), a full build, CI watching, or building/changing the dev environment each get a
+  dedicated ticket (the env ticket comes first; see "Step one" above; the others depend on the
+  implementation tickets). Implementation tickets run only
   the focused check for what they changed (one package's tests, one crate's `cargo check`).
 - **"Build the whole feature" is a story, not a ticket.** If the outcome is a feature, a screen,
   an endpoint set, or a subsystem, create a story and break it into tickets per layer and file.
@@ -228,8 +261,8 @@ Code review: #16                          ← blocked by #15 (all story work don
 
 Within a story, runtime testing comes last. The order is always:
 
-1. **Build** — implementation tickets. They compile and run focused unit tests only; they never
-   start docker, compose or kube environments.
+1. **Build** — implementation tickets. They compile and run focused unit tests; a ticket that
+   must see the app running (e.g. UI screenshots) uses the shared dev env, never its own.
 2. **Wave check / code review** — verifies the build tickets against their acceptance criteria.
 3. **Fix** — fix tickets the check or review created (blocked by it). Skip if there are none.
 4. **Test** — dedicated test tickets that exercise the change in a running environment, blocked
@@ -237,7 +270,8 @@ Within a story, runtime testing comes last. The order is always:
    code twice.
 
 ```
-Build:  #30 (API), #31 (UI)                       ← parallel, no deps
+Env:    #29 shared dev env (only if missing/stale) ← no deps; everything that runs the app depends on it
+Build:  #30 (API), #31 (UI)                       ← parallel; #31's screenshots need #29
 Review: #32 wave check / code review              ← blocked by #30, #31
 Fix:    #33 fix from review                       ← blocked by #32
 Test:   #34 e2e: API on local compose             ← blocked by #33  (metadata test_env=local-compose)
@@ -246,19 +280,20 @@ Test:   #35 e2e: UI flows on local compose        ← blocked by #34  (same test
 
 ### Test tickets share one environment, serialized, and tear it down
 
-- **Use the shared local dev env** (the project's docker compose stack or local kube cluster),
-  not a fresh env per ticket. Two test tickets standing up their own copies of the same stack
+- **Use the shared local dev env** (`compose.dev.yaml` + `how-to/local-dev-environment.md`; see
+  "Step one" above), not a fresh env per ticket. Two test tickets standing up their own copies of the same stack
   collide on ports, volumes and cluster names, and double the machine load.
 - **Tag each test ticket with the env it uses**: `metadata: {"test_env": "<env name>"}` (e.g.
   `local-compose`, `kind-amp`). Every test ticket with the same `test_env` value is
   **serialized with `depends_on`** — chain them so only one runs against that env at a time.
   Test tickets on different envs may run in parallel.
-- **Teardown is an acceptance criterion on every test ticket.** One criterion must read, in
-  substance: "Everything this ticket started (containers, volumes, networks, pods, namespaces,
+- **Teardown is an acceptance criterion on every test ticket.** The shared env's own lifecycle
+  follows `local-dev-env-usage`; beyond that, one criterion must read, in substance: "Everything
+  this ticket started (containers, volumes, networks, pods, namespaces,
   port-forwards, background processes) is torn down, proven by an empty
   `docker ps -a --filter label=amp.ticket=<id>` / `kubectl get all -l amp.ticket=<id>`."
   Tell the worker to label what it starts with `amp.ticket=<id>` so the proof is a filter, not a
-  guess. A test ticket that leaves its env running is not done, even if every test passed.
+  guess. A test ticket that leaves its own extras running is not done, even if every test passed.
 
 ### Git flow: one integration branch per workstream per repo (the default)
 
@@ -513,6 +548,8 @@ every acceptance criterion was actually met. It does NOT do a full code review.
 - [Acceptance criterion from task #N]
 - [Acceptance criterion from task #N]
 - Build passes: [exact command — go build ./... or npm run build]
+- Runtime checks (if the wave changed runnable behaviour): against the shared dev env
+  (how-to/local-dev-environment.md), never a fresh one
 
 ## How to check
 Run: [build command]
