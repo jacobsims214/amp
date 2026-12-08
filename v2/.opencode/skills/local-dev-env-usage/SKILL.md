@@ -27,15 +27,24 @@ from a worker ticket.
 
    Don't work from memory or from this skill where the doc says something else.
 2. The compose file is always `compose.dev.yaml` at the repo root. Read it to check the service
-   names and published ports.
-3. Check whether it is running. Run this from the repo root or your worktree. The project name
-   must match the KB doc's, so pass `-p <name>` if the doc gives one:
+   names and the fixed host ports. It sets a top-level `name: <project>-dev`, so every checkout
+   and worktree addresses the **same** stack. Never pass `-p` with a different name, because that
+   starts a second copy.
+3. Check whether it is running:
    ```bash
    docker compose -f compose.dev.yaml ps
    ```
    - Services are `running` / `healthy`: use them.
-   - Nothing is running: start it with `docker compose -f compose.dev.yaml up -d --wait`, then
-     run `ps` again. Starting the env as written is fine. Editing it is not.
+   - Nothing is running: start the backing services **from the main checkout** (the repo root
+     under `/workspace`, not your worktree, which is removed when your ticket ends):
+     `docker compose -f compose.dev.yaml up -d --wait`. That starts only the backing services.
+     The shared app service sits behind `profiles: ["app"]` and starts only with `--profile app`,
+     so don't add that unless the KB doc says the project uses shared mode. Run `ps` again
+     afterwards. Starting the env as written is fine. Editing it is not.
+   - A pod restart wipes everything Docker holds: images, containers and named volumes,
+     **including DB data**. A stack that is down or empty after a restart is normal. Bring it back
+     with `up -d --wait` plus the KB doc's seed or reset command. The seed is reproducible from
+     the repo by design, so don't hand-patch data.
    - A service is unhealthy or keeps restarting: check `docker compose -f compose.dev.yaml logs
      --tail 100 <service>`. Restart that one service only if you are sure nobody else depends on
      its current state. Otherwise comment on your ticket and ask.
@@ -52,11 +61,14 @@ Follow the run mode in the KB doc.
 **Per-worker app (default).** Run the app process from **your worktree** on the host (or agent
 container), pointed at the shared services through the connection settings the KB doc lists.
 Then:
-- **Pick a free port.** Parallel workers run their own copy of the app at the same time, so
-  don't assume the default port (3000, 5173, 8080) is free. Check it first (`lsof -i :<port>`, or
-  `ss -ltn`) and pass an explicit port, e.g. `PORT=<p>`, `vite --port <p> --strictPort`, or
-  `--addr :<p>`. A good choice is a port derived from your ticket number, such as
-  `20000 + ticket_id % 10000`. Note the port in your ticket comment.
+- **Use your ticket's port, never the app's default.** Parallel workers each run their own app,
+  so the default ports (3000, 5173, 8080) clash. The convention is
+  `PORT=$((20000 + TASK_ID % 10000))`. Pass it through the env var or flag the KB doc names,
+  e.g. `vite --port $PORT --strictPort`. A frontend dev server's API proxy target must point at
+  *your* backend port too. If that port is taken (`lsof -i :$PORT`), ask the OS for a free port
+  instead. Note the port in your ticket comment.
+- **Backing services are on fixed ports** (`localhost:<port>` from the KB doc). Connect to them.
+  Never start a second copy.
 - **Run long processes in the background with a bound.** Use `run_in_background`, or `nohup
   ... &` with the PID recorded, and wait for readiness with a time limit, never an unbounded wait:
   ```bash
@@ -67,8 +79,10 @@ Then:
 - **Stop your app process when you are done.** Never stop the shared services.
 
 **Shared hot-reload service.** If the doc says the app is one shared compose service, don't run
-your own copy. That service watches one checkout, so follow the doc on how to point it at your
-change, and expect other workers' edits to show up too. Then coordinate as the doc says.
+your own copy. It is the service under `profiles: ["app"]`, started with
+`docker compose -f compose.dev.yaml --profile app up -d --wait`. It bind-mounts **one** checkout,
+so only one worker's code is live at a time. The manager serializes tickets that test against it.
+Follow the doc on how to point it at your change, and don't assume you have it to yourself.
 
 Inside an agent container, dockerd runs as a sidecar in the same pod. Published compose ports are
 reachable at `localhost:<port>` from the agent. Bind mounts work only for paths under
@@ -136,7 +150,7 @@ container work.
 - **Integration tests** run against the compose services, using the connection settings in the KB
   doc. Prefer the project's own test command (e.g. `make test-integration`, or `go test -tags
   integration ./...`) with those env vars. Give long runs a `timeout`.
-- **Use a database of your own when you can.** Create `<db>_t<ticket_id>` (or a schema), point
+- **Use a database of your own when you can.** Create one named the way the KB doc says (e.g. `app_<task_id>`), or a schema, point
   your tests and app at it, and drop it when you are done. This is the safe way to test
   migrations, destructive fixtures and truncating tests while other workers share the server.
 - **Migrations.** Apply new migrations to *your* database first. Don't run them against the shared
@@ -170,4 +184,5 @@ container work.
 | Chromium crashes, `Target closed`, or the page renders blank | Usually memory. Close tabs (`browser_close`), avoid huge `fullPage` screenshots, then retry once. Check `free -m` / `dmesg` for OOM. If it keeps crashing, comment with the error and fall back to snapshots or API checks. |
 | `browser_navigate` can't connect | The app isn't listening on that port, or it's bound to a different interface. Check with `curl -fsS localhost:<p>` first. |
 | `No space left on device` / disk pressure | `docker system df`. Remove only your own images and containers, and `docker builder prune` for build cache. Never prune volumes. In agent pods `/var/lib/docker` is capped (30Gi by default), and passing it evicts the whole pod. |
+| Stack gone, or the DB empty after the pod restarted | Expected, because a restart wipes images, containers and named volumes. From the main checkout: `docker compose -f compose.dev.yaml up -d --wait`, then the KB doc's seed or reset command. |
 | Shared service unhealthy and the cause isn't yours | Don't recreate it. Comment with the logs and ask (`amp_block_task`) if it blocks your ticket. |
