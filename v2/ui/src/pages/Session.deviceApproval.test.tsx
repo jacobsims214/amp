@@ -464,6 +464,37 @@ describe('a stored pin the harness no longer honours (AMP #6497)', () => {
     expect(await crypto.harnessPin(otherKey.fingerprint)).not.toBeNull()
   })
 
+  it('keeps the re-approved pin when the stream replays the old signed refusal (AMP #6500)', async () => {
+    // After the drop the stream re-attaches from the oldest buffered event, so the harness's signed
+    // `refused` of the old pin's command arrives again once the new pin is ready. It answers a
+    // command sent under the dropped pin and must not drop the new one.
+    const user = userEvent.setup()
+    const amp = fakeAmp({ harnessRefuses: 'unknown_device' })
+    const crypto = await pairedBefore()
+    renderPage(amp, crypto)
+    await screen.findByText('Laptop online')
+    await user.type(screen.getByLabelText('Message'), 'status?{Enter}')
+    expect(await screen.findByText('Waiting for approval')).toBeInTheDocument()
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+    await amp.decide('approved')
+    await screen.findByText('Laptop online', {}, { timeout: 6_000 })
+    // Give the replayed refusal time to arrive and (wrongly) drop the pin again.
+    await new Promise(r => setTimeout(r, 300))
+    expect(screen.queryByTestId('device-waiting')).toBeNull()
+    expect(screen.getByText('Laptop online')).toBeInTheDocument()
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).not.toBeNull()
+    expect(amp.created).toHaveLength(1)
+
+    // A reload replays the whole ring too: still the new pin, still ready.
+    cleanup()
+    renderPage(amp, crypto)
+    await screen.findByText('Laptop online')
+    await new Promise(r => setTimeout(r, 300))
+    expect(screen.queryByTestId('device-waiting')).toBeNull()
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).not.toBeNull()
+    expect(amp.created).toHaveLength(1)
+  })
+
   it('on an interactive laptop session, points to the laptop as well (device_expired)', async () => {
     const user = userEvent.setup()
     const amp = fakeAmp({ harnessRefuses: 'device_expired', detail: { mode: 'interactive' } })

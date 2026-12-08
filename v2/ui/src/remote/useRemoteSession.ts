@@ -117,6 +117,11 @@ export function useRemoteSession(sessionId: string) {
   /** The pin this page dropped after an `unknown_device` (AMP #6497): never trusted again on a reload,
    *  even if deleting it from the store failed. A new pairing writes a different pin. */
   const disowned = useRef<HarnessPin | null>(null)
+  /** The seqs this page signed and posted under the current pin (prompts, resends and history alike).
+   *  Only a refusal of one of them may drop the pin (AMP #6500): after a drop the stream re-attaches
+   *  from the relay ring's oldest event and replays the old pin's signed `refused`, and a reloaded
+   *  page meets it too. Neither answers a command sent under the new pin. */
+  const pinSeqs = useRef(new Set<number>())
   /** Bumped after a pairing succeeds, to load the new pin. */
   const [loads, setLoads] = useState(0)
   /** Set while the event stream waits for the person (too many tabs, or replaced by another tab). */
@@ -224,6 +229,7 @@ export function useRemoteSession(sessionId: string) {
       for (const t of ackTimers.current.values()) clearTimeout(t)
       ackTimers.current.clear()
       sent.current.clear()
+      pinSeqs.current.clear()
       lastApplied.current = 0
       lastAppliedTs.current = null
       dispatch({ type: 'reset' })
@@ -244,6 +250,7 @@ export function useRemoteSession(sessionId: string) {
   const post = useCallback(async (seq: number, op: CommandOp, body: CommandBody) => {
     if (!deviceId || !harnessId) throw new NotPairedError()
     const env = await crypto.signCommand(buildCommand({ session_id: sessionId, harness_id: harnessId, device_id: deviceId, seq, ts: Date.now(), op, body }))
+    pinSeqs.current.add(seq)
     await transport.postCommand(sessionId, env)
     dispatch({ type: 'outgoing_update', seq, patch: { state: 'forwarded' } })
     clearTimeout(ackTimers.current.get(seq))
@@ -347,6 +354,7 @@ export function useRemoteSession(sessionId: string) {
     try {
       const env = await crypto.signCommand(buildCommand({ session_id: sessionId, harness_id: harnessId, device_id: deviceId, seq, ts: Date.now(),
         op: 'history', body: historyBody(before) }))
+      pinSeqs.current.add(seq)
       await transport.postCommand(sessionId, env)
       clearTimeout(ackTimers.current.get(seq))
       // The 10 s "no answer from the laptop" timer (5.2) applies; the page or a refusal clears it.
@@ -435,7 +443,8 @@ export function useRemoteSession(sessionId: string) {
         // Signed by the pinned harness: it no longer knows this device (AMP #6497).
         if (env.op === 'refused' && deviceId && env.device_id === deviceId) {
           const b = env.body as RefusedBody
-          if (b.ref?.device_id === deviceId && DEVICE_UNKNOWN_CODES.has(b.code)) { halt(); dropPin(b.code) }
+          // Only a refusal of a command this page sent under this pin: the ring may replay the old pin's (AMP #6500).
+          if (b.ref?.device_id === deviceId && pinSeqs.current.has(b.ref.seq) && DEVICE_UNKNOWN_CODES.has(b.code)) { halt(); dropPin(b.code) }
         }
       } else if (r.verdict === 'ignored_unknown_op' && r.env) {
         lastApplied.current = r.env.seq

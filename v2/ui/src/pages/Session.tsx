@@ -339,7 +339,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
     return <Frame title={sessionName(phase.detail)}>
       <DeviceWaiting detail={phase.detail} onPaired={paired} stale={phase.stale} keyboardPairing={<>
         <LinkEntry detail={phase.detail} onAccepted={retryLoad} />
-        <p className="m-0 amp-num text-[12px] text-ink-3">Laptop key {phase.detail.harness_fp_display}</p>
+        <p className="m-0 amp-num text-[12px] text-ink-3">{phase.detail.mode === 'daemon' ? 'Agent key' : 'Laptop key'} {phase.detail.harness_fp_display}</p>
       </>} />
     </Frame>
   }
