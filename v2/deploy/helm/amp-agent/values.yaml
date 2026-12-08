@@ -154,6 +154,27 @@ scratch:
   tmpSizeLimit: ""
   homeSizeLimit: ""
 
+# Optional Docker daemon for the agent (AMP #6448; KB decisions/agent-container-docker-playwright-2026-12-08.md).
+# Enabled, the pod gets a privileged `dockerd` container (docker:dind, root). The namespace must
+# admit privileged pods (pod-security.kubernetes.io/enforce=privileged). The agent container is
+# unchanged: non-root, all capabilities dropped. It reaches dockerd only through a unix socket on
+# a shared emptyDir (DOCKER_HOST=unix:///run/docker/docker.sock), never over TCP. dockerd mounts the
+# workspace PVC at /workspace, the same path as the agent, so compose bind mounts of workspace
+# paths resolve. Bind mounts of other agent paths (/tmp, /home/agent) do NOT exist in dockerd.
+docker:
+  enabled: false
+  # Pinned; keep the major in step with the docker CLI in the agent image (v2/agent-container).
+  image: docker:29.10.1-dind
+  imagePullPolicy: IfNotPresent
+  # Requests only: image builds and test stacks are bursty. Set limits here if the node needs them.
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+  # /var/lib/docker is an emptyDir (overlay2 can't run on the NFS StorageClass), so images and
+  # containers are lost on every pod restart. This caps the node-local disk it may use.
+  dataSizeLimit: 30Gi
+
 podAnnotations: {}
 podLabels: {}
 nodeSelector: {}
