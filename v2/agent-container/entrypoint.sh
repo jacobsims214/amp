@@ -44,6 +44,7 @@
 # | AMP_HARNESS_DUMPABLE     | no   | `1`/`true`: amp-harness skips its non-dumpable hardening. OpenShell only (openshell/run.sh sets it). Refused here (exit 64) unless AMP_AGENT_TOKEN is an `aat_OPENSHELL-RESOLVE-ENV-` placeholder and the model keys are `openshell:resolve:env:` placeholders (none from a *_FILE): with real secrets it would leave them readable in amp-harness's /proc/<pid>/environ. |
 # | XDG_STATE_HOME           | no   | State dir (image: `/data/state`, a volume): sessions, the remote session record, the harness key and approved browsers, so a restart or recreate resumes. |
 # | XDG_CONFIG_HOME          | no   | Config dir (image: `/data/config`). The entrypoint (re)writes `amp-harness/config.toml` there on each start unless a hand-made one is mounted, which it leaves alone. |
+# | DOCKER_HOST              | no   | Set by the deployment when a Docker daemon sidecar runs. With it (or an `[mcp.playwright]` table in AMP_HARNESS_CONFIG_TOML or a mounted config.toml) the entrypoint installs the image's /etc/amp-harness/AGENTS.md as the global `amp-harness/AGENTS.md` (dev-environment facts) on each start, unless a hand-made one is mounted, which it leaves alone. |
 #
 # * one of AMP_MCP_URL / AMP_URL.  † one of AMP_PROJECT_ID / an existing `.amp.json`.
 # ‡ one of OPENROUTER_API_KEY / ANTHROPIC_API_KEY / a config.toml.  § one of AMP_AGENT_TOKEN_FILE / AMP_AGENT_TOKEN.
@@ -359,6 +360,39 @@ else
 	} >"$tmp"
 	mv -f "$tmp" "$config_file"
 	log "config: wrote $config_file"
+fi
+
+# --- Global AGENTS.md ---------------------------------------------------------------------------
+# The image's AGENTS.md describes the dev environment (the Docker sidecar, the Playwright MCP
+# server), so it is installed only when that environment is present: DOCKER_HOST is set, or an
+# [mcp.playwright] table is configured. amp-harness reads it from the user config dir (the one
+# config.toml's dir defaults to). Like config.toml, a hand-made one (first line not our marker) is
+# left alone; ours is rewritten on every start, and removed when the environment is gone.
+agents_src=/etc/amp-harness/AGENTS.md
+agents_file=$config_dir/AGENTS.md
+agents_marker='<!-- Installed by the amp-agent entrypoint from /etc/amp-harness/AGENTS.md on every start. Mount your own AGENTS.md to stop it. -->'
+playwright_table='^[[:space:]]*\[mcp\.(playwright|"playwright")\][[:space:]]*(#.*)?$'
+dev_env=
+if [ -n "${DOCKER_HOST:-}" ]; then
+	dev_env=DOCKER_HOST
+elif grep -qE "$playwright_table" <<<"${AMP_HARNESS_CONFIG_TOML:-}"; then
+	dev_env='[mcp.playwright] in AMP_HARNESS_CONFIG_TOML'
+elif [ "$mounted_config" = 1 ] && grep -qE "$playwright_table" "$config_file" 2>/dev/null; then
+	dev_env="[mcp.playwright] in $config_file"
+fi
+if [ -e "$agents_file" ] && ! head -n 1 "$agents_file" | grep -qxF "$agents_marker"; then
+	log "AGENTS.md: using mounted $agents_file as is"
+elif [ -n "$dev_env" ] && [ -f "$agents_src" ]; then
+	mkdir -p "$config_dir"
+	tmp=$(mktemp "$config_dir/.AGENTS.md.XXXXXX")
+	{
+		echo "$agents_marker"
+		cat "$agents_src"
+	} >"$tmp"
+	mv -f "$tmp" "$agents_file"
+	log "AGENTS.md: installed $agents_file ($dev_env)"
+else
+	rm -f "$agents_file"
 fi
 
 # --- Run ----------------------------------------------------------------------------------------
