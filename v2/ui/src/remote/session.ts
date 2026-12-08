@@ -172,6 +172,8 @@ export type SessionAction =
   | { type: 'history_failed'; seq: number; problem: string | null }
   /** A command answered by this page itself (`/help`, 5.9.1): shown like a slash command's output. */
   | { type: 'local_command'; text: string; output: string }
+  /** Start over: the pin was dropped (AMP #6497), so the page re-pairs and then reads the session afresh. */
+  | { type: 'reset' }
 
 let keyCounter = 0
 const nextKey = (p: string) => `${p}-${++keyCounter}`
@@ -199,6 +201,13 @@ export function refusalText(code: string, message?: string | null): string {
   }
   return known[code] ?? (message ? message : `The laptop refused it (${code}).`)
 }
+
+/**
+ * Refusal codes that mean the harness (or the relay, on its behalf, 5.8) doesn't know this device any
+ * more: it was revoked, or its pin ran out. The browser's pin for that harness is then dead weight,
+ * and the page asks for approval again instead of staying read-only (AMP #6497).
+ */
+export const DEVICE_UNKNOWN_CODES: ReadonlySet<string> = new Set(['unknown_device', 'device_expired'])
 
 /** The harness dropped events here (a relay outage outlasted what it holds, protocol 11, #2438). */
 export const GAP_NOTICE = 'events_dropped'
@@ -584,6 +593,8 @@ export function sessionReducer(s: SessionState, a: SessionAction): SessionState 
         loading: a.before === null ? 'latest' : 'older', pendingSeq: a.seq, error: null } }
     case 'local_command':
       return { ...s, items: [...s.items, { kind: 'command', key: nextKey('c'), text: a.text, output: a.output, at: Date.now() }] }
+    case 'reset':
+      return initialSessionState
     case 'history_failed': {
       const h = s.history
       if (a.seq !== h.pendingSeq) return s

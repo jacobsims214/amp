@@ -60,5 +60,7 @@ export function sessionPageOnly(inner: RemoteCrypto, allowed: () => boolean = ()
     signPairRequest: gate(req => inner.signPairRequest(req)),
     signDeviceRequest: gate(req => inner.signDeviceRequest(req)),
     pinHarness: gate(pin => inner.pinHarness(pin)),
+    // Removing a pin only takes trust away, so it isn't gated (AMP #6497).
+    forgetHarness: async id => { await inner.forgetHarness?.(id) },
   }
 }

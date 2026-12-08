@@ -15,6 +15,11 @@
  * this device", AMP #6409): leaving the page to approve it elsewhere in the same tab would close
  * the stream the laptop's result arrives on. It is the approval card's call and errors (a sign-in
  * older than 12 h gets "Sign in again"); the page stays and opens the session itself.
+ *
+ * `stale` (AMP #6497): the page held a pin, but the harness or relay refused this device as
+ * `unknown_device` / `device_expired` (its approval was revoked or ran out), so the page dropped the
+ * pin and asks again. The screen says why it is back here. A daemon (`mode: 'daemon'`) has no laptop
+ * or keyboard to go to, so its copy names the agent and AMP's My work / Sessions instead.
  */
 import { useState, type ReactNode } from 'react'
 import { Check, LogIn, ShieldAlert, ShieldCheck } from 'lucide-react'
@@ -26,9 +31,11 @@ import type { SessionDetail } from '../../remote/types'
 import { BandLoader } from '../brand/BandLoader'
 import { signInAgainUrl } from '../../lib/session'
 
-export function DeviceWaiting({ detail, onPaired, keyboardPairing }: {
+export function DeviceWaiting({ detail, onPaired, keyboardPairing, stale }: {
   detail: SessionDetail
   onPaired: () => void
+  /** The refusal code that made the page drop its pin for this harness (AMP #6497), if it did. */
+  stale?: string
   /** Link pairing (paste or scan the laptop's link), offered when AMP approval isn't available. */
   keyboardPairing: ReactNode
 }) {
@@ -49,6 +56,17 @@ export function DeviceWaiting({ detail, onPaired, keyboardPairing }: {
   return (
     <div className="py-5 px-[calc(1.25rem+env(safe-area-inset-left))] sm:p-8 max-w-[560px] w-full" data-testid="device-waiting">
       <span className="amp-label">Remote control</span>
+
+      {stale && (
+        <div className="mt-3 flex items-start gap-2 border-l-[3px] border-warning bg-surface px-2.5 py-2 text-[13px] text-ink-2" role="status" data-testid="device-stale">
+          <ShieldAlert size={15} className="shrink-0 mt-0.5 text-warning-ink" aria-hidden="true" />
+          <span>
+            {daemon
+              ? <><b className="text-ink">{host}</b> no longer has this device: {stale === 'device_expired' ? 'its approval ran out' : 'its approval was revoked or ran out'}. It needs to be approved again in AMP, on <b className="text-ink">My work</b> or <b className="text-ink">Sessions</b>.</>
+              : <>The laptop no longer knows this browser: {stale === 'device_expired' ? 'its pairing ran out' : 'its pairing was revoked or ran out'}. Approve it again in AMP, or pair it again from the laptop.</>}
+          </span>
+        </div>
+      )}
 
       {state.kind === 'checking' && (
         <>
@@ -80,7 +98,7 @@ export function DeviceWaiting({ detail, onPaired, keyboardPairing }: {
             <div className="flex items-center gap-2.5 min-h-6">
               <span className="amp-band-loader-seg" aria-hidden="true"><i /><i /><i /><i /></span>
               <span role="status" className="text-ink-2" data-testid="device-waiting-status">
-                {state.approved ? 'Approved. Waiting for the laptop to add this device…'
+                {state.approved ? (daemon ? <>Approved. Waiting for {host} to add this device…</> : 'Approved. Waiting for the laptop to add this device…')
                   : state.asked_at_ms == null ? 'Sending the request to AMP…'
                   : <>Waiting… asked {ago(state.asked_at_ms, now)}</>}
               </span>
@@ -143,13 +161,13 @@ export function DeviceWaiting({ detail, onPaired, keyboardPairing }: {
       {/* The key this page pins, from AMP's record of the laptop (checked against the harness id),
           never the relay's harness_fp_display (AMP #6329). Unknown until that record is read. */}
       {state.kind !== 'no_approval' && laptopFp && (
-        <p className="m-0 mt-4 amp-num text-[12px] text-ink-3" data-testid="laptop-key">Laptop key {laptopFp}</p>
+        <p className="m-0 mt-4 amp-num text-[12px] text-ink-3" data-testid="laptop-key">{daemon ? 'Agent key' : 'Laptop key'} {laptopFp}</p>
       )}
 
       {untrusted > 0 && (
         <div className="mt-4 flex items-start gap-2 border border-danger bg-surface px-2.5 py-2 text-[12.5px] text-danger-ink" role="alert">
           <ShieldAlert size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
-          <span>Untrusted data from the relay was dropped ({untrusted}). Only messages signed by the laptop AMP has on record are used.</span>
+          <span>Untrusted data from the relay was dropped ({untrusted}). Only messages signed by the {daemon ? 'agent' : 'laptop'} AMP has on record are used.</span>
         </div>
       )}
     </div>
