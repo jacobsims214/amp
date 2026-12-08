@@ -36,11 +36,21 @@
 ARG RUST_VERSION=1.98.1
 ARG NODE_VERSION=22
 ARG GO_VERSION=1.25
+# Docker client only (#6447): the CLI and its compose and buildx plugins. The daemon is not in this
+# image; it runs in a sidecar the chart adds, and the chart sets DOCKER_HOST to reach it.
+ARG DOCKER_CLI_VERSION=29.10.0
+ARG DOCKER_BUILDX_VERSION=0.39.1
+ARG DOCKER_COMPOSE_VERSION=v5.8.1
 
 # Toolchain sources: copied into the runtime instead of installed from the network, so each is a
 # pinned, checksummed image layer for the target platform.
 FROM node:${NODE_VERSION}-bookworm-slim AS node
 FROM golang:${GO_VERSION}-bookworm AS go
+# Static binaries from Docker's own multi-arch images: no apt repo or signing key to manage, and no
+# dockerd or containerd comes along with them.
+FROM docker:${DOCKER_CLI_VERSION}-cli AS docker-cli
+FROM docker/buildx-bin:${DOCKER_BUILDX_VERSION} AS docker-buildx
+FROM docker/compose-bin:${DOCKER_COMPOSE_VERSION} AS docker-compose
 
 # ---------------------------------------------------------------------------------------------
 # Builder: Debian bookworm (glibc 2.36). Its binary runs on Ubuntu 24.04 (glibc 2.39), and the
@@ -103,6 +113,13 @@ COPY --from=go /usr/local/go /usr/local/go
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
+
+# Docker CLI with the compose and buildx plugins, in the system plugin directory the CLI searches,
+# so `docker compose` and `docker buildx` work for any user without a ~/.docker. No daemon here:
+# DOCKER_HOST (set by the deployment) points the CLI at the sidecar's socket.
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-buildx /buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
+COPY --from=docker-compose /docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 
 COPY --from=builder /out/amp-harness /usr/local/bin/amp-harness
 # Validates the env-only configuration, writes config.toml and execs `amp-harness serve` (#6288).
