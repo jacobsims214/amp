@@ -13,7 +13,9 @@
 #     --from-file=agent-token=<file> --from-file=git-token=<file> --from-file=gateway-key=<file>
 image:
   repository: ghcr.io/jacobsims214/amp/agent
-  tag: "0.6.3"
+  # Built from main @ c4ed7a5 (PR #218): Docker CLI, Playwright MCP + Chromium, AGENTS.md and the
+  # local-dev-environment skill (AMP #6457).
+  tag: "sha-c4ed7a5"
 amp:
   url: https://amp.simstech.cloud
   projectId: 49
@@ -35,3 +37,8 @@ provider:
   baseUrl: https://ai-gateway.cloud.avware.io/v1
   keySecretKey: gateway-key
   model: avware-general
+# AMP #6457: privileged dockerd native sidecar + [mcp.playwright] (KB decisions/agent-container-docker-playwright-2026-12-08.md).
+docker:
+  enabled: true
+playwright:
+  enabled: true
