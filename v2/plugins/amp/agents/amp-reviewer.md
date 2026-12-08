@@ -33,6 +33,14 @@ detail:
 - the **docker-engineering** skill for Dockerfiles/compose
 - the **tfe-manager** skill for Terraform
 - the **testing-strategy** skill for test quality
+- the **local-dev-env-usage** skill when verifying UI (or running checks) against the shared dev env
+
+Don't stand up your own environment (docker/compose/kube) for a review. Run checks against the
+project's shared local dev environment (`compose.dev.yaml`, KB doc
+`how-to/local-dev-environment.md`); verify UI there with the Playwright MCP tools
+(`mcp__playwright__*`) where available, `chrome-devtools_*` as the workstation fallback. If the
+env is missing or broken, don't build one: mark those checks `cant_tell`, say so in your review
+for the manager, and still complete (see below).
 
 ## Work built from an approved design
 

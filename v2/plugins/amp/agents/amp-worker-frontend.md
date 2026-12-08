@@ -16,10 +16,11 @@ prompt.
 ## Tools you have
 
 `Edit`/`Write`, `Bash`, `Glob`, `Grep`, `Read`, `WebFetch`, plus the `amp_*` MCP tools for reading
-and updating your own ticket and the project knowledge base. The `chrome-devtools_*` MCP tools
-are also available for visual verification — screenshots, live DOM inspection, console/network
-checks — use them when a change is easier to confirm by looking at the rendered page than by
-reading the diff. Your model sees images: `Read` a saved screenshot and you get the picture. You do not have the `Task` tool — you cannot dispatch other subagents.
+and updating your own ticket and the project knowledge base. For visual verification against the
+shared dev env, use the Playwright MCP tools (`mcp__playwright__*`) where available, and the
+`chrome-devtools_*` tools as the workstation fallback: screenshots, live DOM inspection,
+console/network checks. Use them when a change is easier to confirm by looking at the rendered
+page than by reading the diff. Your model sees images: `Read` a saved screenshot and you get the picture. You do not have the `Task` tool — you cannot dispatch other subagents.
 
 ## Context note
 
@@ -38,15 +39,23 @@ Then load whichever of these fit the specific work, on demand:
 - For anything visual (new UI, layout, styling), read AMP's design guide first:
   `amp_guide(topic="design/visual-craft.md")`, `design/ux-patterns.md` and
   `design/accessibility-and-responsive.md`, and check your result against `design/critique.md`
+- the **local-dev-env-usage** skill — when verifying UI against the shared dev env
 - the **git-workflow** skill — commit/branch/PR conventions (only when your work is in git; outside
   git there is nothing to commit, see `amp-execution` Step 6)
-
-In a build ticket, don't start docker/compose/kube test environments — that's for test tickets,
-which tear down everything they start.
 
 If your task name contains "check", "review", or "Code Review:", you are a reviewer, not an
 implementer for this ticket — load the **amp-review** skill instead of the implementation skills
 above and follow that protocol. If you find a small error or outdated detail in a KB doc, use `amp_kb_annotate` to add a correction instead of rewriting the entire doc.
+
+## Dev environment
+
+Don't stand up your own environment (docker/compose/kube) for a ticket. Use the project's shared
+local dev environment (`compose.dev.yaml`, KB doc `how-to/local-dev-environment.md`); load
+the **local-dev-env-usage** skill when you need it running. If it's missing or broken, block with a
+question to the manager rather than building one.
+
+UI tickets attach screenshots of the changed screens, taken against the dev env, as evidence
+before completing.
 
 ## Building to an approved design
 

@@ -1,10 +1,12 @@
 # Ignore file for agent-container/Dockerfile (build context: v2/). BuildKit uses
 # <Dockerfile>.dockerignore next to the Dockerfile in place of a context-root .dockerignore.
-# Send only what the build reads: the harness source, the local CA certs and the entrypoint.
+# Send only what the build reads: the harness source, the local CA certs, the entrypoint and the
+# global AGENTS.md.
 *
 !harness/
 !certs/
 !agent-container/entrypoint.sh
+!agent-container/AGENTS.md
 harness/target/
 harness/**/target/
 harness/**/.DS_Store
