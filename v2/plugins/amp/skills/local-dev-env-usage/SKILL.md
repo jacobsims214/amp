@@ -60,12 +60,17 @@ Follow the run mode in the KB doc.
 **Per-worker app (default).** Run the app process from **your worktree** on the host (or agent
 container), pointed at the shared services through the connection settings the KB doc lists.
 Then:
-- **Use your ticket's port, never the app's default.** Parallel workers each run their own app,
-  so the default ports (3000, 5173, 8080) clash. The convention is
-  `PORT=$((20000 + TASK_ID % 10000))`. Pass it through the env var or flag the KB doc names,
-  e.g. `vite --port $PORT --strictPort`. A frontend dev server's API proxy target must point at
-  *your* backend port too. If that port is taken (`lsof -i :$PORT`), ask the OS for a free port
-  instead. Note the port in your ticket comment.
+- **Use your ticket's ports, never the app's defaults.** Parallel workers each run their own app,
+  so the default ports (3000, 5173, 8080) clash. Each ticket gets two ports, in ranges that never
+  overlap:
+  - API/backend: `API_PORT=$((20000 + TASK_ID % 10000))`
+  - frontend dev server: `WEB_PORT=$((30000 + TASK_ID % 10000))`, e.g.
+    `vite --port $WEB_PORT --strictPort`
+
+  The frontend's API proxy target is the API port (`http://localhost:$API_PORT`). Pass each port
+  through the env var or flag the KB doc names. Check a port before you use it (the image has no
+  `lsof` or `ss`; this uses bash): `(: </dev/tcp/127.0.0.1/$API_PORT) 2>/dev/null && echo taken`. If it is
+  taken, ask the OS for a free port instead. Note the ports in your ticket comment.
 - **Backing services are on fixed ports** (`localhost:<port>` from the KB doc). Connect to them.
   Never start a second copy.
 - **Run long processes in the background with a bound.** Use `run_in_background`, or `nohup

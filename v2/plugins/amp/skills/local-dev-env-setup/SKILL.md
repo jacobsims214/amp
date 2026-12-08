@@ -74,11 +74,15 @@ mode is opted into with `--profile app`.
 ### Avoiding port clashes
 
 - Backing services use fixed ports from the KB doc, and no worker starts a second copy.
-- Per-worker app instances **must not** use the app's default port. Each worker derives its port
-  from its ticket ID, e.g. `PORT=$((20000 + TASK_ID % 10000))`, or asks the OS for a free port.
-  Document the formula and the env var or flag the app reads it from.
-- The frontend dev server needs the same treatment (`vite --port $PORT --strictPort`), and so does
-  its API proxy target.
+- Per-worker app instances **must not** use the app's default ports. Each worker derives two
+  ports from its ticket ID, in ranges that never overlap:
+  - API/backend: `API_PORT=$((20000 + TASK_ID % 10000))`
+  - frontend dev server: `WEB_PORT=$((30000 + TASK_ID % 10000))`, e.g.
+    `vite --port $WEB_PORT --strictPort`
+
+  The frontend's API proxy target is the API port (`http://localhost:$API_PORT`). If a port is
+  taken, the worker asks the OS for a free one instead. Document the formulas and the env vars or
+  flags the app and the dev server read them from.
 - Bind published ports to `127.0.0.1` (`"127.0.0.1:5432:5432"`). The dind sidecar shares the
   pod's network, so `localhost` in the agent container reaches them.
 
