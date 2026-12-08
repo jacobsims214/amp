@@ -154,6 +154,68 @@ scratch:
   tmpSizeLimit: ""
   homeSizeLimit: ""
 
+# Optional Docker daemon for the agent (AMP #6448; KB decisions/agent-container-docker-playwright-2026-12-08.md).
+# Enabled, the pod gets a privileged `dockerd` container (docker:dind, root) as a native sidecar
+# (an init container with restartPolicy: Always; Kubernetes >= 1.29): it starts first, the agent
+# starts only once its startupProbe (`docker version` on the socket) passes, and it stops last, after
+# the agent's graceful stop. The namespace must admit privileged pods
+# (pod-security.kubernetes.io/enforce=privileged). The agent container is unchanged: non-root, all
+# capabilities dropped. It reaches dockerd only through a unix socket on
+# a shared emptyDir (DOCKER_HOST=unix:///run/docker/docker.sock), never over TCP. dockerd mounts the
+# workspace PVC at /workspace, the same path as the agent, so compose bind mounts of workspace
+# paths resolve. Bind mounts of other agent paths (/tmp, /home/agent) do NOT exist in dockerd.
+docker:
+  enabled: false
+  # Pinned; keep the major in step with the docker CLI in the agent image (v2/agent-container).
+  image: docker:29.10.1-dind
+  imagePullPolicy: IfNotPresent
+  # Security: enabling Docker gives the agent root-equivalent access to the node. Through the
+  # privileged dockerd it can start privileged containers and mount the host. This is accepted for
+  # the agent containers (KB decisions/agent-container-docker-playwright-2026-12-08.md).
+  # The workspace is on NFS: containers that write to bind-mounted workspace paths should run
+  # with `--user 1000:1000` (the agent's uid). Otherwise they leave root-owned files the agent
+  # can't change or delete.
+  #
+  # Requests only: image builds and test stacks are bursty. Set limits here if the node needs them.
+  # The scheduler ignores emptyDir sizeLimit, so ephemeral-storage reserves node disk for
+  # /var/lib/docker. Without it, several docker-enabled pods can fill one ~56GB node and push it
+  # into DiskPressure, which evicts other workloads too. 10Gi covers a typical session (a few
+  # base images, build cache and a small test stack) without reserving the full 30Gi cap, which
+  # would let only one docker pod onto a node.
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+      ephemeral-storage: 10Gi
+  # /var/lib/docker is an emptyDir (overlay2 can't run on the NFS StorageClass), so images and
+  # containers are lost on every pod restart. This caps the node-local disk it may use. If
+  # /var/lib/docker grows past it, the kubelet evicts the whole pod and the session is lost. In
+  # long sessions, run `docker system prune` (add -a --volumes to drop unused images and volumes).
+  dataSizeLimit: 30Gi
+
+# Extra MCP servers for the harness (AMP #6450), rendered as [mcp.<name>] tables appended to
+# AMP_HARNESS_CONFIG_TOML. Keys follow v2/harness/crates/amp-core/src/mcp_config.rs (command,
+# args, env, env_inherit, cwd, url, headers, roles, startup, ...); unknown keys fail the render.
+# Names: 1-32 of a-z, 0-9 and -, not amp/harness. Never put a secret here: env/header values whose
+# name or value looks secret fail the render. Use secret_env / secret_headers, or ${env:VAR}.
+#   mcpServers:
+#     fetch:
+#       command: uvx
+#       args: ["mcp-server-fetch"]
+#       startup: lazy
+mcpServers: {}
+
+# Convenience: [mcp.playwright], the image's @playwright/mcp (KB architecture/agent-image-playwright-mcp.md)
+# over stdio, headless full Chromium from /ms-playwright, no sandbox, an isolated profile per
+# session (several harness sessions can run at once), snapshots under /tmp, not the repo.
+playwright:
+  enabled: false
+  command: /usr/local/bin/playwright-mcp
+  outputDir: /tmp/playwright-mcp
+  browsersPath: /ms-playwright
+  # Appended after the fixed flags, e.g. ["--viewport-size", "1280,720"].
+  extraArgs: []
+
 podAnnotations: {}
 podLabels: {}
 nodeSelector: {}

@@ -124,7 +124,12 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if .Values.provider.enabled }}
+            {{- if .Values.docker.enabled }}
+            # The dockerd container's socket (shared emptyDir below). Never TCP.
+            - name: DOCKER_HOST
+              value: "unix:///run/docker/docker.sock"
+            {{- end }}
+          {{- if include "amp-agent.harnessConfig" . }}
           # Non-secret provider config (ConfigMap). AMP_HARNESS_PROFILE is deliberately unset.
           envFrom:
             - configMapRef:
@@ -157,6 +162,64 @@ spec:
             - name: secrets
               mountPath: {{ $secretDir }}
               readOnly: true
+            {{- if .Values.docker.enabled }}
+            - name: docker-sock
+              mountPath: /run/docker
+            {{- end }}
+      {{- if .Values.docker.enabled }}
+      # Docker daemon for the agent (values.yaml `docker`), run as a native sidecar: an init container
+      # with restartPolicy Always (Kubernetes >= 1.29, on by default). The kubelet starts it first and
+      # starts `agent` only once its startupProbe sees the daemon answer, and on pod deletion stops it
+      # only after `agent` has exited, so docker is there for the harness's whole graceful stop.
+      # Listed after `containers` only for template layout; the API orders init containers first.
+      # Privileged and root by necessity; it gets no Secret, no state volume and no service account
+      # token. dockerd listens only on the unix socket in the shared emptyDir, owned by group 1000 so
+      # the agent (uid/gid 1000) can use it. The explicit `dockerd` argument stops the image
+      # entrypoint from adding its TCP listener.
+      initContainers:
+        - name: dockerd
+          image: {{ .Values.docker.image | quote }}
+          imagePullPolicy: {{ .Values.docker.imagePullPolicy }}
+          restartPolicy: Always
+          args:
+            - dockerd
+            - --host=unix:///run/docker/docker.sock
+            - --group=1000
+            # dockerd's default exec-root is /var/run/docker, which is the shared socket dir: keep its
+            # runtime state (containerd socket, netns, shims) out of the agent's view.
+            - --exec-root=/run/dockerd
+          env:
+            # Empty: no TLS certs generated, no TLS listener.
+            - name: DOCKER_TLS_CERTDIR
+              value: ""
+          # Gates the agent's start: up to 60s for the daemon to answer on the socket.
+          startupProbe:
+            exec:
+              command: ["docker", "-H", "unix:///run/docker/docker.sock", "version"]
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          securityContext:
+            privileged: true
+            allowPrivilegeEscalation: true
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            seccompProfile:
+              type: Unconfined
+          {{- with .Values.docker.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: docker-sock
+              mountPath: /run/docker
+            - name: docker-data
+              mountPath: /var/lib/docker
+            # Same path as in the agent, so compose bind mounts of workspace paths resolve.
+            - name: workspace
+              mountPath: /workspace
+      {{- end }}
       volumes:
         - name: secrets
           secret:
@@ -178,6 +241,17 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- if .Values.docker.enabled }}
+        - name: docker-sock
+          emptyDir: {}
+        - name: docker-data
+          {{- if .Values.docker.dataSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ .Values.docker.dataSizeLimit }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

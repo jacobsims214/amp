@@ -81,6 +81,70 @@ auth_command = {{ toJson (list "cat" $keyFile) }}
 {{- end }}
 {{- end -}}
 
+{{/* An inline table with arbitrary (quoted) keys, for [mcp.<name>] env, headers and oauth. Values
+     are rendered by amp-agent.tomlValue (strings, bools, integers, lists of strings). */}}
+{{- define "amp-agent.tomlInline" -}}
+{{- $pairs := list -}}
+{{- range $k, $v := . -}}
+{{- $pairs = append $pairs (printf "%s = %s" (toJson (toString $k)) (include "amp-agent.tomlValue" $v)) -}}
+{{- end -}}
+{{- printf "{ %s }" (join ", " $pairs) -}}
+{{- end -}}
+
+{{/* The MCP servers to render: .Values.mcpServers, plus [mcp.playwright] when playwright.enabled.
+     Returned as YAML (include can only return text); read back with fromYaml. */}}
+{{- define "amp-agent.mcpServers" -}}
+{{- $servers := deepCopy (.Values.mcpServers | default dict) -}}
+{{- $pw := .Values.playwright | default dict -}}
+{{- if $pw.enabled -}}
+{{- if hasKey $servers "playwright" }}{{ fail "amp-agent: playwright.enabled and mcpServers.playwright both define [mcp.playwright]; use one" }}{{ end -}}
+{{- $args := list "--headless" "--browser" "chromium" "--no-sandbox" "--isolated" "--output-dir" ($pw.outputDir | default "/tmp/playwright-mcp") -}}
+{{- $args = concat $args ($pw.extraArgs | default list) -}}
+{{- $_ := set $servers "playwright" (dict "type" "stdio" "command" ($pw.command | default "/usr/local/bin/playwright-mcp") "args" $args "env" (dict "PLAYWRIGHT_BROWSERS_PATH" ($pw.browsersPath | default "/ms-playwright"))) -}}
+{{- end -}}
+{{- toYaml $servers -}}
+{{- end -}}
+
+{{/* Whether the harness ConfigMap exists: a custom provider or at least one MCP server. */}}
+{{- define "amp-agent.harnessConfig" -}}
+{{- if or .Values.provider.enabled (gt (len (include "amp-agent.mcpServers" . | fromYaml)) 0) }}true{{ end -}}
+{{- end -}}
+
+{{/* [mcp.<name>] tables (schema: v2/harness/crates/amp-core/src/mcp_config.rs). Keys are checked
+     against the harness's (it refuses unknown keys), names against its server-name rule, and env
+     and header values must not be literal secrets (use secret_env / secret_headers / ${env:..}). */}}
+{{- define "amp-agent.mcpToml" -}}
+{{- $servers := include "amp-agent.mcpServers" . | fromYaml -}}
+{{- $allowed := list "type" "command" "args" "env" "secret_env" "env_file" "cwd" "env_inherit" "url" "headers" "secret_headers" "bearer_env" "auth" "oauth" "ca_file" "protocol" "socket" "fallback_sse" "enabled" "roles" "startup" "startup_timeout_secs" "call_timeout_secs" "max_output_tokens" "instructions" "scope" -}}
+{{- $secretName := "(?i)(AUTHORIZATION|TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|COOKIE|CREDENTIAL)|_KEY$|^KEY$" -}}
+{{- $secretValue := "(?i)^\\s*(bearer |basic |sk-|ghp_|gho_|ghs_|github_pat_|glpat-|xoxb-|xoxp-|akia)\\S" -}}
+{{- range $name, $spec := $servers }}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,31}$" $name) }}{{ fail (printf "amp-agent: mcpServers name %q must be 1-32 characters of a-z, 0-9 and -, starting with a letter or digit" $name) }}{{ end }}
+{{- if or (eq $name "amp") (eq $name "harness") }}{{ fail (printf "amp-agent: mcpServers name %q is reserved for AMP" $name) }}{{ end }}
+{{- if not (kindIs "map" $spec) }}{{ fail (printf "amp-agent: mcpServers.%s must be a table" $name) }}{{ end }}
+{{- range $k, $v := $spec }}
+{{- if not (has $k $allowed) }}{{ fail (printf "amp-agent: mcpServers.%s.%s is not an [mcp.<name>] key (mcp_config.rs refuses unknown keys)" $name $k) }}{{ end }}
+{{- if and (has $k (list "env" "headers")) (not (kindIs "map" $v)) }}{{ fail (printf "amp-agent: mcpServers.%s.%s must be a map" $name $k) }}{{ end }}
+{{- end }}
+{{- range $section := list "env" "headers" }}
+{{- range $var, $val := (get $spec $section | default dict) }}
+{{- if not (kindIs "string" $val) }}{{ fail (printf "amp-agent: mcpServers.%s.%s.%s must be a string" $name $section $var) }}{{ end }}
+{{- if and (regexMatch $secretName (replace "-" "_" $var)) $val (not (hasPrefix "${" $val)) }}{{ fail (printf "amp-agent: mcpServers.%s.%s.%s looks like a secret; never put it in values: list it in secret_env / secret_headers, or reference ${env:VAR}" $name $section $var) }}{{ end }}
+{{- if regexMatch $secretValue $val }}{{ fail (printf "amp-agent: mcpServers.%s.%s.%s holds a credential-looking literal; never put it in values" $name $section $var) }}{{ end }}
+{{- end }}
+{{- end }}
+
+[mcp.{{ $name }}]
+{{- range $k, $v := $spec }}
+{{- if kindIs "map" $v }}
+{{ $k }} = {{ include "amp-agent.tomlInline" $v }}
+{{- else }}
+{{ $k }} = {{ include "amp-agent.tomlValue" $v }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{/* Render-time checks: required values, and no secret in the environment. */}}
 {{- define "amp-agent.validate" -}}
 {{- $v := .Values -}}
