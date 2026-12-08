@@ -20,6 +20,16 @@ This test pins down, for the default example values and a few variants:
 - The harness ConfigMap sets AMP_HARNESS_MODEL, and its TOML parses and has no
   [models], [roles.*] or [server] table.
 - The render guards refuse secrets in extraEnv.
+- docker.enabled (AMP #6448): containers are exactly [agent] or [agent, dockerd]; the hardening
+  above is asserted on the `agent` container by name, and only dockerd is privileged. dockerd gets
+  no Secret/state/home mount and no envFrom, listens only on the unix socket in the shared emptyDir
+  (no TCP host, TLS certdir empty), keeps --exec-root=/run/dockerd and seccomp Unconfined, and
+  mounts the workspace at the agent's path; the agent gets DOCKER_HOST=unix:///run/docker/docker.sock.
+- mcpServers / playwright.enabled (AMP #6450): the TOML may hold [providers] and [mcp.*] only
+  (still no [roles]/[models]/[server]); playwright renders the documented [mcp.playwright]; the
+  ConfigMap and envFrom render when the provider is on or any MCP server exists (provider off +
+  playwright included), and AMP_HARNESS_MODEL only with the provider. Unknown keys, bad or reserved
+  names, a double playwright definition and secret-looking env/headers fail the render.
 - A provider.model change alone changes the pod's harness-config checksum.
 - For the deployed values (amp-v2, avware-website, content-pipeline, turnstone), the model every role runs
   on has a thinking_map sending only a reasoning_effort the Avware gateway
@@ -60,6 +70,14 @@ SECRET_LITERAL = re.compile(
     r"(aat_[A-Za-z0-9]|sk-[A-Za-z0-9_-]{8,}|sk-ant-|sk-or-|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_"
     r"|xox[abposr]-|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|eyJ[A-Za-z0-9_-]{10,}\.eyJ)"
 )
+DOCKER_SOCK_URL = "unix:///run/docker/docker.sock"
+# The [mcp.<name>] keys the harness accepts (RawServer in v2/harness/crates/amp-core/src/mcp_config.rs).
+MCP_KEYS = {
+    "type", "command", "args", "env", "secret_env", "env_file", "cwd", "env_inherit", "url", "headers",
+    "secret_headers", "bearer_env", "auth", "oauth", "ca_file", "protocol", "socket", "fallback_sse",
+    "enabled", "roles", "startup", "startup_timeout_secs", "call_timeout_secs", "max_output_tokens",
+    "instructions", "scope",
+}
 SECRET_NAME_RE = re.compile(r"(?i)(_KEY|_TOKEN|_SECRET|_PASSWORD|_PASS)$")
 
 failures = []
@@ -71,19 +89,25 @@ def check(cond, msg):
         print("FAIL:", msg)
 
 
-def render(*args, chart=CHART):
-    out = subprocess.run(
-        ["helm", "template", "agent", chart, "-n", "amp-agents", "-f", EXAMPLE_VALUES, *args],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    return [d for d in yaml.safe_load_all(out) if d]
+def _helm(args, chart, values):
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml") as vf:
+        yaml.safe_dump(values or {}, vf)
+        vf.flush()
+        return subprocess.run(
+            ["helm", "template", "agent", chart, "-n", "amp-agents", "-f", EXAMPLE_VALUES, "-f", vf.name, *args],
+            capture_output=True, text=True,
+        )
 
 
-def render_error(*args):
-    p = subprocess.run(
-        ["helm", "template", "agent", CHART, "-n", "amp-agents", "-f", EXAMPLE_VALUES, *args],
-        capture_output=True, text=True,
-    )
+def render(*args, chart=CHART, values=None):
+    p = _helm(args, chart, values)
+    if p.returncode != 0:
+        raise RuntimeError(f"helm template {' '.join(args)} values={values} failed: {p.stderr}")
+    return [d for d in yaml.safe_load_all(p.stdout) if d]
+
+
+def render_error(*args, values=None):
+    p = _helm(args, CHART, values)
     return None if p.returncode == 0 else p.stderr
 
 
@@ -91,7 +115,7 @@ def of_kind(docs, kind):
     return [d for d in docs if d.get("kind") == kind]
 
 
-def invariant_failures(docs, provider=True):
+def invariant_failures(docs, provider=True, docker=False, mcp=False):
     """Every invariant violated by a render, as messages (empty: all hold)."""
     errs = []
 
@@ -119,11 +143,24 @@ def invariant_failures(docs, provider=True):
     need(not pod.get("shareProcessNamespace"), "shareProcessNamespace is on")
 
     containers = pod.get("containers") or []
-    need(len(containers) == 1, f"want 1 container, got {len(containers)}")
+    by_name = {c["name"]: c for c in containers}
+    want_names = ["agent", "dockerd"] if docker else ["agent"]
+    need(len(containers) == len(want_names) and sorted(by_name) == sorted(want_names),
+         f"containers are {[c['name'] for c in containers]}, want exactly {want_names}")
     need(not pod.get("initContainers"), "initContainers rendered (they would see the Secret mount and env)")
+    need(not pod.get("ephemeralContainers"), "ephemeralContainers rendered")
     vols = {v["name"]: v for v in pod.get("volumes") or []}
+    secret_vols = {n for n, v in vols.items() if "secret" in v or "projected" in v}
 
+    # Only dockerd may be privileged (or escalate, or run as root); every other container is hardened.
     for c in containers:
+        if c["name"] == "dockerd":
+            continue
+        csc = c.get("securityContext") or {}
+        need(not csc.get("privileged"), f"{c['name']}: privileged (only dockerd may be)")
+
+    # The per-container hardening below applies to the agent container, selected by name.
+    for c in [by_name[n] for n in ("agent",) if n in by_name]:
         name = c["name"]
         csc = c.get("securityContext") or {}
         drop = ((csc.get("capabilities") or {}).get("drop")) or []
@@ -188,13 +225,65 @@ def invariant_failures(docs, provider=True):
             need(bool(rel) and all(p not in ("", ".", "..") for p in rel.split("/")),
                  f"{name}: AMP_WORKSPACE={wsenv!r} is not a subdirectory of the workspace mount {root}")
 
+    # Docker sidecar (AMP #6448).
+    agent_c = by_name.get("agent") or {}
+    agent_env = {e["name"]: e.get("value") for e in agent_c.get("env") or []}
+    agent_mounts = {m["name"]: m for m in agent_c.get("volumeMounts") or []}
+    if not docker:
+        need("DOCKER_HOST" not in agent_env, "docker.enabled=false still sets DOCKER_HOST on the agent")
+        need("docker-sock" not in vols and "docker-data" not in vols,
+             f"docker.enabled=false still renders docker volumes: {sorted(vols)}")
+    else:
+        need(agent_env.get("DOCKER_HOST") == DOCKER_SOCK_URL,
+             f"agent DOCKER_HOST is {agent_env.get('DOCKER_HOST')!r}, want {DOCKER_SOCK_URL}")
+        need((agent_mounts.get("docker-sock") or {}).get("mountPath") == "/run/docker",
+             f"agent does not mount the docker-sock volume at /run/docker: {agent_mounts.get('docker-sock')}")
+        need("emptyDir" in (vols.get("docker-sock") or {}), f"docker-sock volume is not an emptyDir: {vols.get('docker-sock')}")
+        d = by_name.get("dockerd")
+        if d:
+            dsc = d.get("securityContext") or {}
+            need(dsc.get("privileged") is True, "dockerd: not privileged (dind needs it)")
+            need((dsc.get("seccompProfile") or {}).get("type") == "Unconfined",
+                 f"dockerd: seccompProfile is {dsc.get('seccompProfile')}, want Unconfined")
+            need("command" not in d, "dockerd: sets command (args must start with `dockerd` instead)")
+            args = [str(a) for a in d.get("args") or []]
+            need(bool(args) and args[0] == "dockerd",
+                 f"dockerd: args do not start with `dockerd` (the image entrypoint would add a TCP listener): {args}")
+            hosts = [a.split("=", 1)[1] for a in args if a.startswith("--host=")]
+            hosts += [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-H", "--host")]
+            need(hosts == [DOCKER_SOCK_URL], f"dockerd: hosts are {hosts}, want only {DOCKER_SOCK_URL}")
+            need(not any("tcp://" in a for a in args), f"dockerd: a TCP listener in args: {args}")
+            need("--exec-root=/run/dockerd" in args,
+                 f"dockerd: --exec-root=/run/dockerd missing (default /var/run/docker is the shared socket dir): {args}")
+            denv = {e["name"]: e for e in d.get("env") or []}
+            need("DOCKER_TLS_CERTDIR" in denv and denv["DOCKER_TLS_CERTDIR"].get("value") == "",
+                 "dockerd: DOCKER_TLS_CERTDIR is not set empty (the image would start a TLS listener)")
+            for e in denv.values():
+                need("valueFrom" not in e, f"dockerd: env {e['name']} uses valueFrom")
+                need(not SECRET_LITERAL.search(str(e.get("value", ""))), f"dockerd: env {e['name']} holds a secret-looking literal")
+            need(not d.get("envFrom"), f"dockerd: envFrom {d.get('envFrom')} (it gets no harness config or secrets)")
+            dmounts = d.get("volumeMounts") or []
+            for m in dmounts:
+                need(m["name"] not in secret_vols, f"dockerd: mounts Secret volume {m['name']} at {m['mountPath']}")
+                need(not m["mountPath"].startswith(SECRET_MOUNT), f"dockerd: mounts something at the Secret path {m['mountPath']}")
+                need(m["name"] not in ("state", "home", "config"), f"dockerd: mounts the agent's {m['name']} volume")
+            dm = {m["name"]: m for m in dmounts}
+            need((dm.get("docker-sock") or {}).get("mountPath") == "/run/docker",
+                 f"dockerd: docker-sock not mounted at /run/docker: {dm.get('docker-sock')}")
+            need((dm.get("workspace") or {}).get("mountPath") == (agent_mounts.get("workspace") or {}).get("mountPath"),
+                 "dockerd: workspace is not mounted at the agent's workspace path (compose bind mounts would not resolve)")
+            need("subPath" not in (dm.get("workspace") or {}), "dockerd: workspace mounted with a subPath")
+
     vct = {t["metadata"]["name"] for t in spec.get("volumeClaimTemplates") or []}
     need({"state", "workspace"} <= vct, f"volumeClaimTemplates are {sorted(vct)}, want state and workspace")
 
-    # Harness ConfigMap.
+    # Harness ConfigMap: rendered (and loaded by the agent with envFrom) when the provider is on or
+    # there is at least one MCP server (AMP #6450).
     cms = of_kind(docs, "ConfigMap")
-    if not provider:
-        need(not cms, "provider.enabled=false still renders the harness ConfigMap")
+    envfrom = [ef.get("configMapRef", {}).get("name") for c in containers for ef in c.get("envFrom") or []]
+    if not provider and not mcp:
+        need(not cms, "provider.enabled=false with no MCP servers still renders the harness ConfigMap")
+        need(not envfrom, f"no harness ConfigMap, but envFrom references {envfrom}")
         return errs
     need(len(cms) == 1, f"want 1 ConfigMap, got {len(cms)}")
     for cm in cms:
@@ -202,9 +291,12 @@ def invariant_failures(docs, provider=True):
         for k, v in data.items():
             need(not SECRET_LITERAL.search(str(v)), f"ConfigMap {k} holds a secret-looking literal")
         model = data.get("AMP_HARNESS_MODEL", "")
-        need(bool(model) and "/" in model, f"AMP_HARNESS_MODEL is {model!r}, want <provider>/<model>")
+        if provider:
+            need(bool(model) and "/" in model, f"AMP_HARNESS_MODEL is {model!r}, want <provider>/<model>")
+        else:
+            need("AMP_HARNESS_MODEL" not in data, f"provider.enabled=false still sets AMP_HARNESS_MODEL={model!r}")
         toml_text = data.get("AMP_HARNESS_CONFIG_TOML", "")
-        need(bool(toml_text), "AMP_HARNESS_CONFIG_TOML missing")
+        need(bool(toml_text.strip()), "AMP_HARNESS_CONFIG_TOML missing")
         need(not re.search(r"(?m)^\s*\[\s*roles[.\]]", toml_text), "TOML has a [roles.*] table")
         need(not re.search(r"(?m)^\s*\[\s*(models|server)\s*\]", toml_text), "TOML has a [models] or [server] table")
         if tomllib is not None and toml_text:
@@ -213,16 +305,23 @@ def invariant_failures(docs, provider=True):
             except tomllib.TOMLDecodeError as e:
                 need(False, f"AMP_HARNESS_CONFIG_TOML does not parse: {e}")
                 cfg = {}
-            need(set(cfg) <= {"providers"}, f"TOML top-level tables are {sorted(cfg)}, want only providers")
-            pid, _, mname = model.partition("/")
-            prov = (cfg.get("providers") or {}).get(pid) or {}
-            need(mname in (prov.get("models") or {}), f"AMP_HARNESS_MODEL {model} not declared in the TOML")
-            need(prov.get("auth") == "command", f"provider auth is {prov.get('auth')!r}, want command")
-            ac = prov.get("auth_command") or []
-            need(len(ac) == 2 and ac[0] == "cat" and ac[1].startswith(SECRET_MOUNT + "/"),
-                 f"auth_command {ac} does not read a file in {SECRET_MOUNT}")
-        envfrom = [ef.get("configMapRef", {}).get("name") for c in containers for ef in c.get("envFrom") or []]
-        need(cm["metadata"]["name"] in envfrom, f"ConfigMap {cm['metadata']['name']} not loaded with envFrom")
+            want_top = ({"providers"} if provider else set()) | ({"mcp"} if mcp else set())
+            need(set(cfg) == want_top, f"TOML top-level tables are {sorted(cfg)}, want exactly {sorted(want_top)}")
+            for sname, srv in (cfg.get("mcp") or {}).items():
+                need(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", sname) is not None and sname not in ("amp", "harness"),
+                     f"TOML [mcp.{sname}] has an invalid or reserved name")
+                need(isinstance(srv, dict) and set(srv) <= MCP_KEYS,
+                     f"TOML [mcp.{sname}] has keys outside the harness schema: {sorted(set(srv) - MCP_KEYS)}")
+            if provider:
+                pid, _, mname = model.partition("/")
+                prov = (cfg.get("providers") or {}).get(pid) or {}
+                need(mname in (prov.get("models") or {}), f"AMP_HARNESS_MODEL {model} not declared in the TOML")
+                need(prov.get("auth") == "command", f"provider auth is {prov.get('auth')!r}, want command")
+                ac = prov.get("auth_command") or []
+                need(len(ac) == 2 and ac[0] == "cat" and ac[1].startswith(SECRET_MOUNT + "/"),
+                     f"auth_command {ac} does not read a file in {SECRET_MOUNT}")
+        agent_envfrom = [ef.get("configMapRef", {}).get("name") for ef in agent_c.get("envFrom") or []]
+        need(cm["metadata"]["name"] in agent_envfrom, f"ConfigMap {cm['metadata']['name']} not loaded into the agent with envFrom")
     return errs
 
 
@@ -332,6 +431,106 @@ def test_guards():
         check(err is not None and want in err, f"render with {' '.join(args)} should fail with {want!r}, got {err!r}")
 
 
+def agent_container(docs):
+    pod = of_kind(docs, "StatefulSet")[0]["spec"]["template"]["spec"]
+    return next(c for c in pod["containers"] if c["name"] == "agent")
+
+
+def harness_toml(docs):
+    cm = of_kind(docs, "ConfigMap")[0]["data"]
+    return tomllib.loads(cm["AMP_HARNESS_CONFIG_TOML"])
+
+
+def test_docker():
+    """docker.enabled adds exactly a privileged dockerd container; the agent stays hardened (AMP #6448)."""
+    expect_ok("docker off (default)", render())
+    expect_ok("docker off (explicit)", render("--set", "docker.enabled=false"))
+    docs = render("--set", "docker.enabled=true")
+    expect_ok("docker on", docs, docker=True)
+    agent = agent_container(docs)
+    csc = agent.get("securityContext") or {}
+    check(csc.get("runAsNonRoot") is True and csc.get("privileged") is False,
+          f"[docker on] agent securityContext changed: {csc}")
+    # With docker on, the pod spec's hardening (non-root uid 1000, no SA token) is unchanged.
+    expect_ok("docker on, provider off", render("--set", "docker.enabled=true", "--set", "provider.enabled=false",
+                                                "--set", "secret.keys.openrouterKey=openrouter-key"),
+              provider=False, docker=True)
+    expect_ok("docker on, playwright on", render("--set", "docker.enabled=true", "--set", "playwright.enabled=true"),
+              docker=True, mcp=True)
+
+
+PLAYWRIGHT_ARGS = ["--headless", "--browser", "chromium", "--no-sandbox", "--isolated",
+                   "--output-dir", "/tmp/playwright-mcp"]
+
+
+def test_mcp():
+    """mcpServers and playwright.enabled render [mcp.<name>] tables next to the provider (AMP #6450)."""
+    if tomllib is None:
+        return
+    # Default: no [mcp] table at all.
+    check("mcp" not in harness_toml(render()), "default render has an [mcp] table")
+
+    docs = render("--set", "playwright.enabled=true")
+    expect_ok("playwright", docs, mcp=True)
+    pw = (harness_toml(docs).get("mcp") or {}).get("playwright") or {}
+    check(pw.get("type") == "stdio", f"[playwright] type is {pw.get('type')!r}, want stdio")
+    check(pw.get("command") == "/usr/local/bin/playwright-mcp", f"[playwright] command is {pw.get('command')!r}")
+    check(pw.get("args") == PLAYWRIGHT_ARGS, f"[playwright] args are {pw.get('args')}, want {PLAYWRIGHT_ARGS}")
+    check(pw.get("env") == {"PLAYWRIGHT_BROWSERS_PATH": "/ms-playwright"}, f"[playwright] env is {pw.get('env')}")
+
+    docs = render("--set", "playwright.enabled=true", values={"playwright": {"extraArgs": ["--viewport-size", "1280,720"]}})
+    pw = harness_toml(docs)["mcp"]["playwright"]
+    check(pw.get("args") == PLAYWRIGHT_ARGS + ["--viewport-size", "1280,720"],
+          f"[playwright extraArgs] args are {pw.get('args')}")
+
+    # A custom server, with a secret referenced by ${env:...} (allowed) and secret_env.
+    custom = {"mcpServers": {
+        "fetch": {"command": "uvx", "args": ["mcp-server-fetch"]},
+        "gh": {"type": "http", "url": "https://mcp.example/gh", "headers": {"Authorization": "${env:GH_MCP_TOKEN}"},
+               "env": {"LOG_LEVEL": "info"}},
+    }}
+    docs = render(values=custom)
+    expect_ok("mcpServers", docs, mcp=True)
+    m = harness_toml(docs).get("mcp") or {}
+    check(set(m) == {"fetch", "gh"}, f"[mcpServers] [mcp] tables are {sorted(m)}, want fetch and gh")
+    check((m.get("fetch") or {}).get("args") == ["mcp-server-fetch"], f"[mcpServers] fetch is {m.get('fetch')}")
+    check(((m.get("gh") or {}).get("headers") or {}).get("Authorization") == "${env:GH_MCP_TOKEN}",
+          f"[mcpServers] gh headers are {(m.get('gh') or {}).get('headers')}")
+    # mcp tables come after the provider, and the provider table still holds.
+    expect_ok("mcpServers + playwright", render("--set", "playwright.enabled=true", values=custom), mcp=True)
+
+    # Provider disabled + playwright: the ConfigMap still renders (TOML = [mcp] only, no
+    # AMP_HARNESS_MODEL) and the agent loads it with envFrom.
+    docs = render("--set", "provider.enabled=false", "--set", "secret.keys.openrouterKey=openrouter-key",
+                  "--set", "playwright.enabled=true")
+    expect_ok("provider off + playwright", docs, provider=False, mcp=True)
+    check(set(harness_toml(docs)) == {"mcp"}, f"[provider off + playwright] TOML tables are {sorted(harness_toml(docs))}")
+    expect_ok("provider off + mcpServers", render("--set", "provider.enabled=false",
+                                                  "--set", "secret.keys.openrouterKey=openrouter-key", values=custom),
+              provider=False, mcp=True)
+
+
+def test_mcp_guards():
+    cases = [
+        ({"mcpServers": {"x": {"command": "a", "bogus": 1}}}, (), "is not an [mcp.<name>] key"),
+        ({"mcpServers": {"amp": {"command": "a"}}}, (), "is reserved for AMP"),
+        ({"mcpServers": {"harness": {"command": "a"}}}, (), "is reserved for AMP"),
+        ({"mcpServers": {"Bad_Name": {"command": "a"}}}, (), "must be 1-32 characters"),
+        ({"mcpServers": {"x": "uvx"}}, (), "must be a table"),
+        ({"mcpServers": {"x": {"command": "a", "env": ["A=1"]}}}, (), "must be a map"),
+        ({"mcpServers": {"x": {"command": "a", "env": {"N": 1}}}}, (), "must be a string"),
+        ({"mcpServers": {"playwright": {"command": "a"}}}, ("--set", "playwright.enabled=true"), "both define [mcp.playwright]"),
+        ({"mcpServers": {"x": {"command": "a", "env": {"GITHUB_TOKEN": "abc123"}}}}, (), "looks like a secret"),
+        ({"mcpServers": {"x": {"command": "a", "env": {"OPENAI_API_KEY": "abc"}}}}, (), "looks like a secret"),
+        ({"mcpServers": {"x": {"url": "https://m.example", "headers": {"Authorization": "abc"}}}}, (), "looks like a secret"),
+        ({"mcpServers": {"x": {"command": "a", "env": {"OPTS": "sk-abcdefghijklmnop"}}}}, (), "credential-looking literal"),
+        ({"mcpServers": {"x": {"url": "https://m.example", "headers": {"X-Auth": "Bearer abcdef"}}}}, (), "credential-looking literal"),
+    ]
+    for values, args, want in cases:
+        err = render_error(*args, values=values)
+        check(err is not None and want in err, f"render with {values} {args} should fail with {want!r}, got {err!r}")
+
+
 def self_test():
     """Mutate a copy of the chart so the agent token is an env var from a Secret;
     the invariant checks must flag it. Also feed a secret-looking literal."""
@@ -388,6 +587,62 @@ def self_test():
             f.write(src.replace(ck, '{{ include "amp-agent.providerToml" . | sha256sum }}', 1))
         check(not model_change_rolls_pod(chart), "self-test: providerToml-only checksum not detected")
 
+        # Docker sidecar regressions (AMP #6448): each mutation of the dockerd container must be caught.
+        dk = ("--set", "docker.enabled=true")
+        mutations = [
+            ("Secret mounted in dockerd", "            - name: docker-data\n              mountPath: /var/lib/docker\n",
+             "            - name: docker-data\n              mountPath: /var/lib/docker\n"
+             "            - name: secrets\n              mountPath: /secrets\n              readOnly: true\n",
+             "mounts Secret volume"),
+            ("TCP listener", "            - --group=1000\n",
+             "            - --group=1000\n            - --host=tcp://0.0.0.0:2375\n", "TCP listener"),
+            ("default exec-root", "            - --exec-root=/run/dockerd\n", "", "--exec-root=/run/dockerd missing"),
+            ("seccomp RuntimeDefault", "            seccompProfile:\n              type: Unconfined\n",
+             "            seccompProfile:\n              type: RuntimeDefault\n", "want Unconfined"),
+            ("workspace elsewhere in dockerd", "            - name: workspace\n              mountPath: /workspace\n        {{- end }}",
+             "            - name: workspace\n              mountPath: /work\n        {{- end }}", "agent's workspace path"),
+            ("no DOCKER_HOST", '              value: "unix:///run/docker/docker.sock"\n',
+             '              value: "unix:///run/docker/other.sock"\n', "agent DOCKER_HOST"),
+            ("agent privileged", "            allowPrivilegeEscalation: false\n            privileged: false\n",
+             "            allowPrivilegeEscalation: false\n            privileged: true\n", "only dockerd may be"),
+            ("agent keeps a capability", '              drop: ["ALL"]\n',
+             '              drop: ["ALL"]\n              add: ["SYS_ADMIN"]\n', "adds capabilities"),
+        ]
+        for label, old, new, want in mutations:
+            assert src.count(old) == 1, f"self-test: anchor for {label!r} not found exactly once in statefulset.yaml"
+            with open(sts_path, "w") as f:
+                f.write(src.replace(old, new, 1))
+            errs = invariant_failures(render(*dk, chart=chart), docker=True)
+            check(any(want in e for e in errs), f"self-test: {label} not detected; got {errs}")
+        # A third container alongside agent + dockerd.
+        with open(sts_path, "w") as f:
+            f.write(src.replace("      volumes:\n", "        - name: extra\n          image: busybox:1.36\n      volumes:\n", 1))
+        errs = invariant_failures(render(*dk, chart=chart), docker=True)
+        check(any("want exactly" in e for e in errs), f"self-test: extra container not detected; got {errs}")
+        with open(sts_path, "w") as f:
+            f.write(src)
+
+        # ConfigMap condition (AMP #6450): the old provider-only condition drops MCP servers when the
+        # provider is off, and a [roles] table must still be refused next to [mcp].
+        cm_path = os.path.join(chart, "templates", "configmap.yaml")
+        with open(cm_path) as f:
+            cm_src = f.read()
+        cond = '{{- if include "amp-agent.harnessConfig" . }}'
+        assert cond in cm_src, "self-test: harnessConfig condition not found in configmap.yaml"
+        with open(cm_path, "w") as f:
+            f.write(cm_src.replace(cond, "{{- if .Values.provider.enabled }}", 1))
+        errs = invariant_failures(render("--set", "provider.enabled=false", "--set", "secret.keys.openrouterKey=openrouter-key",
+                                         "--set", "playwright.enabled=true", chart=chart), provider=False, mcp=True)
+        check(any("want 1 ConfigMap" in e for e in errs), f"self-test: provider-only ConfigMap condition not detected; got {errs}")
+        tail = '    {{- . | nindent 4 }}\n'
+        assert tail in cm_src, "self-test: mcp TOML anchor not found in configmap.yaml"
+        with open(cm_path, "w") as f:
+            f.write(cm_src.replace(tail, tail + '    [roles.default]\n    model = "x/y"\n', 1))
+        errs = invariant_failures(render("--set", "playwright.enabled=true", chart=chart), mcp=True)
+        check(any("[roles.*]" in e for e in errs), f"self-test: [roles] next to [mcp] not detected; got {errs}")
+        with open(cm_path, "w") as f:
+            f.write(cm_src)
+
 
 def main():
     test_example_render()
@@ -395,6 +650,9 @@ def main():
     test_checksum()
     test_reasoning_effort()
     test_guards()
+    test_docker()
+    test_mcp()
+    test_mcp_guards()
     if "--self-test" in sys.argv[1:]:
         self_test()
     if tomllib is None:
