@@ -48,6 +48,10 @@ from a worker ticket.
    local dev env first (local-dev-env-setup ticket), or test against X?". Don't build your own
    env to work around it.
 
+   **Reviewers (wave checks, code reviews) don't block.** Record the affected checks as
+   `cant_tell` with the reason, say so in the review for the manager, and complete. Blocking with
+   a question is for workers only.
+
 ## 2. Run your change against it
 
 Follow the run mode in the KB doc.
@@ -172,16 +176,18 @@ container work.
   ticket comment.
 - Containers that write into bind-mounted workspace paths should run as `--user 1000:1000`.
   Otherwise they leave root-owned files nobody can delete.
+- Label any container you start beyond the shared env with `amp.ticket=<id>`
+  (`docker run --label amp.ticket=<id> ...`). amp-planning's teardown check filters on that label.
 
 **Troubleshooting**
 
 | Symptom | What to do |
 | --- | --- |
 | `permission denied` on a bind-mounted path, or root-owned files in the worktree | The container ran as root. Rerun with `--user 1000:1000` (or `user:` in compose, through the setup ticket). In an agent container, mount only `/workspace/...` paths. `/tmp` and the home directory don't exist inside dockerd. |
-| `Cannot connect to the Docker daemon` / `docker.sock` not found | Check `echo $DOCKER_HOST` (agent pods: `unix:///run/docker/docker.sock`) and `docker version`. If there's no daemon (the pod has `docker.enabled=false`) you can't use the env from here. Block with a question; don't try to start dockerd yourself. |
+| `Cannot connect to the Docker daemon` / `docker.sock` not found | Check `echo $DOCKER_HOST` (agent pods: `unix:///run/docker/docker.sock`) and `docker version`. If there's no daemon (the pod has `docker.enabled=false`) you can't use the env from here. Block with a question (reviewers: `cant_tell` and complete, see §1 step 4); don't try to start dockerd yourself. |
 | Port already allocated / `EADDRINUSE` | Another worker holds it. Pick another port for your app (section 2). Never kill a process you didn't start. |
 | Chromium crashes, `Target closed`, or the page renders blank | Usually memory. Close tabs (`browser_close`), avoid huge `fullPage` screenshots, then retry once. Check `free -m` / `dmesg` for OOM. If it keeps crashing, comment with the error and fall back to snapshots or API checks. |
 | `browser_navigate` can't connect | The app isn't listening on that port, or it's bound to a different interface. Check with `curl -fsS localhost:<p>` first. |
 | `No space left on device` / disk pressure | `docker system df`. Remove only your own images and containers, and `docker builder prune` for build cache. Never prune volumes. In agent pods `/var/lib/docker` is capped (30Gi by default), and passing it evicts the whole pod. |
 | Stack gone, or the DB empty after the pod restarted | Expected, because a restart wipes images, containers and named volumes. From the main checkout: `docker compose -f compose.dev.yaml up -d --wait`, then the KB doc's seed or reset command. |
-| Shared service unhealthy and the cause isn't yours | Don't recreate it. Comment with the logs and ask (`amp_block_task`) if it blocks your ticket. |
+| Shared service unhealthy and the cause isn't yours | Don't recreate it. Comment with the logs and ask (`amp_block_task`) if it blocks your ticket (reviewers: `cant_tell` and complete, see §1 step 4). |

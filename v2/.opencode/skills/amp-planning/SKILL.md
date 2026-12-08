@@ -39,7 +39,8 @@ shared local dev environment?** The convention (set by the `local-dev-env-setup`
   seed data and test logins.
 
 Check both: `ls compose.dev.yaml` and
-`amp_kb_search(project_id=PROJECT_ID, query="local dev environment compose how-to")`.
+`amp_kb_get(project_id=PROJECT_ID, path="how-to/local-dev-environment.md")` (a not-found error
+means the doc doesn't exist; don't detect it with a search).
 
 - **Both exist and cover this work** → plan against it. Name the env in the tickets that use it
   (point them at the how-to doc) and tell those workers to load `skill("local-dev-env-usage")`.
