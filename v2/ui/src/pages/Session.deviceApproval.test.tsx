@@ -38,6 +38,10 @@ function fakeAmp(opts: {
   approveError?: { status: number; code: string }
   /** The requester's DELETE never lands (prod, AMP #6406: none reached Envoy when the page was left). */
   cancelLost?: boolean
+  /** The relay's early check refuses every command (5.8), as after a revoke (AMP #6497). */
+  relayRefuses?: { status: number; code: string }
+  /** The harness answers every command from an unpinned device with a signed `refused` of this code. */
+  harnessRefuses?: string
 } = {}) {
   const h = new SignedHarness(SESSION)
   const listeners = new Set<EventStreamHandlers>()
@@ -74,6 +78,12 @@ function fakeAmp(opts: {
       return () => { listeners.delete(l) }
     },
     postCommand: async (_id, env) => {
+      if (opts.relayRefuses) { commands.push({ env, sigOk: false }); throw new RelayError(opts.relayRefuses.status, opts.relayRefuses.code, 'refused') }
+      if (opts.harnessRefuses && devicePub == null) {
+        commands.push({ env, sigOk: false })
+        await publish('refused', { ref: { device_id: env.device_id, seq: env.seq }, op: env.op, code: opts.harnessRefuses, message: 'no', last_seq: null }, env.device_id)
+        return
+      }
       const sigOk = devicePub != null && nodeVerifyES256(devicePub, envelopeSigningInput(env), env.sig)
       commands.push({ env, sigOk })
       if (sigOk) await publish('ack', { ref: { device_id: env.device_id, seq: env.seq }, op: env.op, result: 'started', prompt_id: 'p_9', queue_position: null }, env.device_id)
@@ -136,7 +146,7 @@ function fakeAmp(opts: {
   const inject = (wire: string) => { for (const l of listeners) l.onEnvelope(wire) }
   /** The relay's ring loses everything (evicted, or a failover to a replica with an empty buffer). */
   const forgetBuffer = () => { buffer.length = 0 }
-  return { transport, approval, calls, created, commands, cancelled, decide, inject, requests, forgetBuffer }
+  return { transport, approval, calls, created, commands, cancelled, decide, inject, requests, forgetBuffer, publish }
 }
 
 function renderPage(amp: ReturnType<typeof fakeAmp>, crypto = webRemoteCrypto(memoryStore())) {
@@ -202,7 +212,7 @@ describe('a new device asks for approval in AMP (protocol 7.8.2)', () => {
   it('shows the laptop key it pins from AMP\'s record, not the relay\'s display key (AMP #6329)', async () => {
     const amp = fakeAmp({ detail: { harness_pub: otherKey.public_raw_b64u, harness_fp_display: otherKey.fingerprint_display } })
     renderPage(amp)
-    expect(await screen.findByTestId('laptop-key')).toHaveTextContent(`Laptop key ${harnessKey.fingerprint_display}`)
+    expect(await screen.findByTestId('laptop-key')).toHaveTextContent(`Agent key ${harnessKey.fingerprint_display}`) // a daemon (#6497: no laptop wording)
     expect(screen.queryByText(new RegExp(otherKey.fingerprint_display))).toBeNull()
   })
 
@@ -387,5 +397,124 @@ describe('/sessions/h/:harness_id (protocol 8.3 by-harness)', () => {
   it('says so when the agent has no live session', async () => {
     renderByHarness({ sessionByHarness: async () => { throw new RelayError(404, 'not_found', 'Not found') } })
     expect(await screen.findByText('No live session')).toBeInTheDocument()
+  })
+})
+
+/**
+ * The browser still holds the harness's pin, but the harness no longer knows the device: the person
+ * revoked it and the daemon came back in a new session with devices:0 (prod 2026-12-08, AMP #6497).
+ * The page used to stay read-only with "Couldn't load the history: The laptop doesn't know this
+ * browser"; an installed PWA can't clear its storage to get out of it.
+ */
+describe('a stored pin the harness no longer honours (AMP #6497)', () => {
+  /** A browser that paired with harness-1 (and harness-2) before; returns the crypto and this device's id. */
+  async function pairedBefore() {
+    const crypto = webRemoteCrypto(memoryStore())
+    const until = Date.now() + 20 * 86_400_000
+    await crypto.ensureDevice()
+    await crypto.pinHarness({ harness_id: harnessKey.fingerprint, harness_pub: harnessKey.public_raw_b64u, host: 'amp-agent-1', pinned_until_ms: until })
+    await crypto.pinHarness({ harness_id: otherKey.fingerprint, harness_pub: otherKey.public_raw_b64u, host: 'amp-agent-2', pinned_until_ms: until })
+    return crypto
+  }
+  const helloWithHistory = (amp: ReturnType<typeof fakeAmp>) => amp.publish('hello', {
+    harness: { harness_id: harnessKey.fingerprint, harness_pub: harnessKey.public_raw_b64u, host: 'amp-agent-1', os: 'linux', version: '0.6.0' },
+    user_id: 1001, ops: ['prompt', 'stop', 'detach', 'history'], started_at_ms: Date.now(), expires_at_ms: null, idle_timeout_s: null,
+    status: { busy: false, model: 'm', provider: 'p', cwd: '/w', ticket: null, context: null },
+  })
+
+  it('drops the pin and asks for approval when the relay refuses the history request as unknown_device', async () => {
+    const amp = fakeAmp({ relayRefuses: { status: 403, code: 'unknown_device' } })
+    await helloWithHistory(amp)
+    const crypto = await pairedBefore()
+    renderPage(amp, crypto)
+
+    // The page opened as paired, sent its signed history request, and the relay said no.
+    await waitFor(() => expect(amp.commands.some(c => c.env.op === 'history')).toBe(true))
+    // No read-only dead end: a new signed device request and the waiting screen.
+    expect(await screen.findByText('Waiting for approval')).toBeInTheDocument()
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+    expect(amp.created[0].sigOk).toBe(true)
+    expect(amp.created[0].msg.request).toMatchObject({ harness_id: harnessKey.fingerprint, session_id: SESSION })
+    expect(screen.queryByText(/Couldn't load the history/)).toBeNull()
+    // Only this harness's pin went; the other agent's is untouched.
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).toBeNull()
+    expect(await crypto.harnessPin(otherKey.fingerprint)).not.toBeNull()
+
+    // A daemon's copy sends the person to AMP, never to a laptop.
+    const stale = screen.getByTestId('device-stale')
+    expect(stale).toHaveTextContent(/approved again in AMP, on My work or Sessions/)
+    expect(screen.getByTestId('device-waiting').textContent).not.toMatch(/laptop/i)
+
+    // Approving it re-pins the harness and opens the session.
+    await amp.decide('approved')
+    await screen.findByText('Laptop online')
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).not.toBeNull()
+  })
+
+  it('drops the pin when the harness itself refuses this device (a signed refused unknown_device)', async () => {
+    const user = userEvent.setup()
+    const amp = fakeAmp({ harnessRefuses: 'unknown_device' })
+    const crypto = await pairedBefore()
+    renderPage(amp, crypto)
+    await screen.findByText('Laptop online')
+    await user.type(screen.getByLabelText('Message'), 'status?{Enter}')
+    expect(await screen.findByText('Waiting for approval')).toBeInTheDocument()
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).toBeNull()
+    expect(await crypto.harnessPin(otherKey.fingerprint)).not.toBeNull()
+  })
+
+  it('keeps the re-approved pin when the stream replays the old signed refusal (AMP #6500)', async () => {
+    // After the drop the stream re-attaches from the oldest buffered event, so the harness's signed
+    // `refused` of the old pin's command arrives again once the new pin is ready. It answers a
+    // command sent under the dropped pin and must not drop the new one.
+    const user = userEvent.setup()
+    const amp = fakeAmp({ harnessRefuses: 'unknown_device' })
+    const crypto = await pairedBefore()
+    renderPage(amp, crypto)
+    await screen.findByText('Laptop online')
+    await user.type(screen.getByLabelText('Message'), 'status?{Enter}')
+    expect(await screen.findByText('Waiting for approval')).toBeInTheDocument()
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+    await amp.decide('approved')
+    await screen.findByText('Laptop online', {}, { timeout: 6_000 })
+    // Give the replayed refusal time to arrive and (wrongly) drop the pin again.
+    await new Promise(r => setTimeout(r, 300))
+    expect(screen.queryByTestId('device-waiting')).toBeNull()
+    expect(screen.getByText('Laptop online')).toBeInTheDocument()
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).not.toBeNull()
+    expect(amp.created).toHaveLength(1)
+
+    // A reload replays the whole ring too: still the new pin, still ready.
+    cleanup()
+    renderPage(amp, crypto)
+    await screen.findByText('Laptop online')
+    await new Promise(r => setTimeout(r, 300))
+    expect(screen.queryByTestId('device-waiting')).toBeNull()
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).not.toBeNull()
+    expect(amp.created).toHaveLength(1)
+  })
+
+  it('on an interactive laptop session, points to the laptop as well (device_expired)', async () => {
+    const user = userEvent.setup()
+    const amp = fakeAmp({ harnessRefuses: 'device_expired', detail: { mode: 'interactive' } })
+    const crypto = await pairedBefore()
+    renderPage(amp, crypto)
+    await screen.findByText('Laptop online')
+    await user.type(screen.getByLabelText('Message'), 'status?{Enter}')
+    expect(await screen.findByTestId('device-stale')).toHaveTextContent(/The laptop no longer knows this browser: its pairing ran out/)
+    await waitFor(() => expect(amp.created).toHaveLength(1))
+  })
+
+  it('keeps the pin on refusals that don\'t mean the device is unknown', async () => {
+    const user = userEvent.setup()
+    const amp = fakeAmp({ relayRefuses: { status: 429, code: 'rate_limited' } })
+    const crypto = await pairedBefore()
+    renderPage(amp, crypto)
+    await screen.findByText('Laptop online')
+    await user.type(screen.getByLabelText('Message'), 'status?{Enter}')
+    await screen.findByText(/Too many messages too quickly/)
+    expect(screen.queryByText('Waiting for approval')).toBeNull()
+    expect(await crypto.harnessPin(harnessKey.fingerprint)).not.toBeNull()
   })
 })

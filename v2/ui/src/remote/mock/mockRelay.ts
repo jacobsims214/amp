@@ -44,6 +44,7 @@ export function mockCrypto(opts: { paired?: boolean } = {}): RemoteCrypto {
     signPairRequest: async () => MOCK_SIG,
     signDeviceRequest: async () => MOCK_SIG,
     pinHarness: async pin => { paired = true; return pin },
+    forgetHarness: async harnessId => { if (harnessId === MOCK_HARNESS_ID) paired = false },
   }
 }
 

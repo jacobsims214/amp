@@ -11,7 +11,7 @@ import { KeyGateError } from './keyGate'
 import { cancelAttachment, CommandSender, RelayError, uploadAttachment, UploadAbortedError, type AttachFile, type UploadProgress } from './transport'
 import { isSessionEnded } from '../lib/session'
 import { forgetPairingLink, pairingLinkFor, type PairingLink } from './pairingLink'
-import { answerChoice, holdsReplayedTail, initialSessionState, refusalText, sessionReducer, type SessionState } from './session'
+import { answerChoice, DEVICE_UNKNOWN_CODES, holdsReplayedTail, initialSessionState, refusalText, sessionReducer, type SessionState } from './session'
 import type { AckBody, RelayFrame, CommandBody, CommandOp, CommandsBody, HarnessPin, PromptBody, QuestionItem, RefusedBody, SessionDetail, SlashBody } from './types'
 
 /** Reopen the stream after this long without a byte (keepalives come every 20 s). */
@@ -89,7 +89,11 @@ export type Phase =
   | { kind: 'gone'; reason: string }
   /** `retrying`: the failure can pass (relay down, network, 5xx) and the page tries again by itself. */
   | { kind: 'error'; message: string; retrying: boolean }
-  | { kind: 'unpaired'; detail: SessionDetail }
+  /**
+   * No usable pin: the page asks for approval (DeviceWaiting). `stale` is set when this page dropped
+   * the pin itself because the harness or relay refused this device with that code (AMP #6497).
+   */
+  | { kind: 'unpaired'; detail: SessionDetail; stale?: string }
   /** Not paired yet, but the page was opened from a pairing link (protocol 7.1). */
   | { kind: 'pairing'; detail: SessionDetail; link: PairingLink }
   | { kind: 'ready'; detail: SessionDetail; pin: HarnessPin; deviceId: string | null }
@@ -110,6 +114,14 @@ export function useRemoteSession(sessionId: string) {
   const ackTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>())
   /** Uploads in flight watch this device's acks and refusals (5.9.5). */
   const replyListeners = useRef(new Set<(r: CommandReply) => void>())
+  /** The pin this page dropped after an `unknown_device` (AMP #6497): never trusted again on a reload,
+   *  even if deleting it from the store failed. A new pairing writes a different pin. */
+  const disowned = useRef<HarnessPin | null>(null)
+  /** The seqs this page signed and posted under the current pin (prompts, resends and history alike).
+   *  Only a refusal of one of them may drop the pin (AMP #6500): after a drop the stream re-attaches
+   *  from the relay ring's oldest event and replays the old pin's signed `refused`, and a reloaded
+   *  page meets it too. Neither answers a command sent under the new pin. */
+  const pinSeqs = useRef(new Set<number>())
   /** Bumped after a pairing succeeds, to load the new pin. */
   const [loads, setLoads] = useState(0)
   /** Set while the event stream waits for the person (too many tabs, or replaced by another tab). */
@@ -138,7 +150,9 @@ export function useRemoteSession(sessionId: string) {
         const [pin, deviceId] = await Promise.all([crypto.harnessPin(detail.harness_id), crypto.deviceId()])
         if (cancelled) return
         // Only a pin for exactly this harness counts; a relay-supplied key is never trusted (7.7, T-R-1).
-        if (!pin || pin.harness_id !== detail.harness_id || pin.pinned_until_ms <= Date.now()) {
+        const d = disowned.current
+        const dead = !!pin && !!d && pin.harness_id === d.harness_id && pin.harness_pub === d.harness_pub && pin.pinned_until_ms === d.pinned_until_ms
+        if (!pin || dead || pin.harness_id !== detail.harness_id || pin.pinned_until_ms <= Date.now()) {
           const link = pairingLinkFor(sessionId)
           setPhase(link ? { kind: 'pairing', detail, link } : { kind: 'unpaired', detail })
         } else {
@@ -196,6 +210,38 @@ export function useRemoteSession(sessionId: string) {
   /** Try opening the session again now (the backoff starts over). */
   const retryLoad = paired
 
+  // ── A pin the harness disowned (AMP #6497) ─────────────────────────────────
+  // The device was revoked (or its pin ran out) while this browser still holds the harness's key:
+  // every command, the history request first, is refused `unknown_device` — by the relay's early
+  // check (403) or by the harness itself (a signed `refused`). Staying in the ready phase is a
+  // read-only dead end (an installed PWA can't even clear its storage), so the page drops the pin
+  // for this harness only, starts the session view over, and asks for approval again.
+  const phaseRef = useRef(phase)
+  useLayoutEffect(() => { phaseRef.current = phase })
+  const dropPin = useCallback((code: string) => {
+    const p = phaseRef.current
+    if (p.kind !== 'ready') return
+    const next: Phase = { kind: 'unpaired', detail: p.detail, stale: code }
+    phaseRef.current = next // once: later refusals of the same burst are ignored
+    disowned.current = p.pin
+    void (async () => {
+      try { await crypto.forgetHarness?.(p.pin.harness_id) } catch { /* `disowned` still keeps it out */ }
+      for (const t of ackTimers.current.values()) clearTimeout(t)
+      ackTimers.current.clear()
+      sent.current.clear()
+      pinSeqs.current.clear()
+      lastApplied.current = 0
+      lastAppliedTs.current = null
+      dispatch({ type: 'reset' })
+      setStreamPause(null)
+      setPhase(next)
+    })()
+  }, [crypto])
+  /** A relay refusal of one of this device's commands that means the pin is dead. */
+  const relayDisowned = useCallback((e: unknown) => {
+    if (e instanceof RelayError && e.status === 403 && DEVICE_UNKNOWN_CODES.has(e.code)) dropPin(e.code)
+  }, [dropPin])
+
   const deviceId = phase.kind === 'ready' ? phase.deviceId : null
   const pin = phase.kind === 'ready' ? phase.pin : null
   const harnessId = phase.kind === 'ready' ? phase.detail.harness_id : null
@@ -204,6 +250,7 @@ export function useRemoteSession(sessionId: string) {
   const post = useCallback(async (seq: number, op: CommandOp, body: CommandBody) => {
     if (!deviceId || !harnessId) throw new NotPairedError()
     const env = await crypto.signCommand(buildCommand({ session_id: sessionId, harness_id: harnessId, device_id: deviceId, seq, ts: Date.now(), op, body }))
+    pinSeqs.current.add(seq)
     await transport.postCommand(sessionId, env)
     dispatch({ type: 'outgoing_update', seq, patch: { state: 'forwarded' } })
     clearTimeout(ackTimers.current.get(seq))
@@ -237,8 +284,9 @@ export function useRemoteSession(sessionId: string) {
         : unsure ? 'Couldn\'t reach AMP, so it may not have arrived. Checking once the link is back…'
         : 'Couldn\'t reach AMP. Check your connection.'
       dispatch({ type: 'outgoing_update', seq, patch: { state: 'failed', problem, resendable: op === 'prompt' && !unsure, unsure } })
+      relayDisowned(e)
     }
-  }, [post])
+  }, [post, relayDisowned])
 
   /**
    * Send again on a prompt that certainly never ran (#6366): a new signed command, so a fresh seq, ts
@@ -306,6 +354,7 @@ export function useRemoteSession(sessionId: string) {
     try {
       const env = await crypto.signCommand(buildCommand({ session_id: sessionId, harness_id: harnessId, device_id: deviceId, seq, ts: Date.now(),
         op: 'history', body: historyBody(before) }))
+      pinSeqs.current.add(seq)
       await transport.postCommand(sessionId, env)
       clearTimeout(ackTimers.current.get(seq))
       // The 10 s "no answer from the laptop" timer (5.2) applies; the page or a refusal clears it.
@@ -316,8 +365,9 @@ export function useRemoteSession(sessionId: string) {
         : e instanceof CommandInputError ? e.message
         : 'Couldn\'t reach AMP. Check your connection.'
       dispatch({ type: 'history_failed', seq, problem })
+      relayDisowned(e)
     }
-  }, [crypto, transport, sessionId, deviceId, harnessId])
+  }, [crypto, transport, sessionId, deviceId, harnessId, relayDisowned])
 
   const history = state.history
   const historyOn = opAdvertised(state.hello, 'history')
@@ -390,6 +440,12 @@ export function useRemoteSession(sessionId: string) {
         }
         dispatch({ type: 'event', env, myDeviceId: deviceId })
         if (env.op === 'bye') halt()
+        // Signed by the pinned harness: it no longer knows this device (AMP #6497).
+        if (env.op === 'refused' && deviceId && env.device_id === deviceId) {
+          const b = env.body as RefusedBody
+          // Only a refusal of a command this page sent under this pin: the ring may replay the old pin's (AMP #6500).
+          if (b.ref?.device_id === deviceId && pinSeqs.current.has(b.ref.seq) && DEVICE_UNKNOWN_CODES.has(b.code)) { halt(); dropPin(b.code) }
+        }
       } else if (r.verdict === 'ignored_unknown_op' && r.env) {
         lastApplied.current = r.env.seq
         lastAppliedTs.current = r.env.ts
@@ -465,7 +521,7 @@ export function useRemoteSession(sessionId: string) {
     dispatch({ type: 'connection', connection: 'connecting' })
     connect()
     return halt
-  }, [pin, sessionId, transport, crypto, deviceId, maybeResend, attaches])
+  }, [pin, sessionId, transport, crypto, deviceId, maybeResend, attaches, dropPin])
 
   /** Open the event stream again after a pause; it resumes from the last applied event. */
   const reattach = useCallback(() => {
@@ -524,6 +580,7 @@ export function useRemoteSession(sessionId: string) {
           } catch (e) {
             if (refusal) throw failed()
             if (e instanceof UploadAbortedError || e instanceof UploadFailedError) throw e
+            relayDisowned(e)
             throw new UploadFailedError(e instanceof KeyGateError ? e.message
               : e instanceof RelayError ? refusalText(e.code, e.message)
               : e instanceof CommandInputError ? e.message
@@ -549,7 +606,7 @@ export function useRemoteSession(sessionId: string) {
       },
       cancel(upload_id) { void cancelAttachment(sender(), upload_id).catch(() => {}) },
     }
-  }, [attachOn, deviceId, harnessId, transport, crypto, sessionId])
+  }, [attachOn, deviceId, harnessId, transport, crypto, sessionId, relayDisowned])
 
   // What the composer may run (5.9.1): null when the harness doesn't advertise `slash` (a typed `/…` is
   // then prompt text, as with an older harness); an empty list until its `commands` event arrives.

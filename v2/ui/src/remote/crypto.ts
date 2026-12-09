@@ -42,6 +42,13 @@ export interface RemoteCrypto {
    * fingerprint isn't `harness_id`, and caps the pin at 30 days.
    */
   pinHarness(pin: HarnessPin): Promise<HarnessPin>
+  /**
+   * Drops this browser's pin for one harness, and only that one (AMP #6497): the harness or the
+   * relay said it no longer knows this device (`unknown_device` / `device_expired`, e.g. after a
+   * revoke), so the pin can only lead to refusals. Removing trust never needs the key gate.
+   * Optional: a fake without it just keeps its pin.
+   */
+  forgetHarness?(harnessId: string): Promise<void>
 }
 
 export class NotPairedError extends Error {
@@ -61,4 +68,5 @@ export const unpairedCrypto: RemoteCrypto = {
   signPairRequest: async () => { throw new NotPairedError() },
   signDeviceRequest: async () => { throw new NotPairedError() },
   pinHarness: async () => { throw new NotPairedError() },
+  forgetHarness: async () => {},
 }

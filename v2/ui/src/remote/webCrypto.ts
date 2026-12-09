@@ -86,6 +86,10 @@ export function webRemoteCrypto(store: RemoteStore = idbStore(), now: () => numb
       await store.putPin(capped)
       return capped
     },
+
+    async forgetHarness(harnessId) {
+      await store.deletePin(harnessId)
+    },
   }
 }
 
