@@ -62,7 +62,8 @@ app.kubernetes.io/component: agent
 {{- end }}
 {{- end -}}
 
-{{/* AMP_HARNESS_CONFIG_TOML: the [providers.<id>] table. No [models], [roles.*] or [server]. */}}
+{{/* AMP_HARNESS_CONFIG_TOML: the [providers.<id>] table, plus [roles.<role>] for provider.roles.
+     No [models] (AMP_HARNESS_MODEL sets inherit mode) and no [server]. */}}
 {{- define "amp-agent.providerToml" -}}
 {{- $p := .Values.provider -}}
 {{- $keyFile := printf "%s/%s" (trimSuffix "/" .Values.secret.mountPath) $p.keySecretKey -}}
@@ -78,6 +79,17 @@ auth_command = {{ toJson (list "cat" $keyFile) }}
 
 [providers.{{ $p.id }}.models.{{ toJson $model }}]
 {{- include "amp-agent.tomlFields" ($spec | default dict) }}
+{{- end }}
+{{- /* Per-role models: a role named here overrides AMP_HARNESS_MODEL (provider.model) for that
+     role only; roles not named keep provider.model. A value is a model name, or {model, thinking}. */}}
+{{- range $role, $spec := ($p.roles | default dict) }}
+{{- $m := "" }}{{- if kindIs "string" $spec }}{{ $m = $spec }}{{ else if kindIs "map" $spec }}{{ $m = toString ($spec.model | default "") }}{{ end }}
+
+[roles.{{ $role }}]
+model = {{ toJson (printf "%s/%s" $p.id $m) }}
+{{- if and (kindIs "map" $spec) $spec.thinking }}
+thinking = {{ toJson $spec.thinking }}
+{{- end }}
 {{- end }}
 {{- end -}}
 
@@ -165,6 +177,11 @@ auth_command = {{ toJson (list "cat" $keyFile) }}
 {{- if not $v.provider.baseUrl }}{{ fail "amp-agent: provider.baseUrl is required" }}{{ end -}}
 {{- if not $v.provider.keySecretKey }}{{ fail "amp-agent: provider.keySecretKey is required" }}{{ end -}}
 {{- if not (hasKey ($v.provider.models | default dict) $v.provider.model) }}{{ fail (printf "amp-agent: provider.model %q must be declared under provider.models" $v.provider.model) }}{{ end -}}
+{{- range $role, $spec := ($v.provider.roles | default dict) -}}
+{{- if not (regexMatch "^[a-z][a-z0-9-]*$" $role) }}{{ fail (printf "amp-agent: provider.roles key %q is not a role name" $role) }}{{ end -}}
+{{- $m := "" -}}{{- if kindIs "string" $spec }}{{ $m = $spec }}{{ else if kindIs "map" $spec }}{{ $m = toString ($spec.model | default "") }}{{ end -}}
+{{- if not (hasKey ($v.provider.models | default dict) $m) }}{{ fail (printf "amp-agent: provider.roles.%s model %q must be declared under provider.models" $role $m) }}{{ end -}}
+{{- end -}}
 {{- else if not (or $v.secret.keys.openrouterKey $v.secret.keys.anthropicKey) -}}
 {{- fail "amp-agent: provider.enabled is false: set secret.keys.openrouterKey or secret.keys.anthropicKey" -}}
 {{- end -}}

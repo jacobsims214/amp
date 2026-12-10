@@ -1,7 +1,7 @@
 # Release `amp-agent-turnstone` (AMP #6417): the always-online agent for AMP project 55
 # (turnstone), working in InfraManiacs/odoo_turnstone_integration on branch `main`. Deployed by
-# v2/deploy/argocd/amp-agent-turnstone.yaml into namespace `amp-agents`. Every agent and subagent
-# runs avware-general on the Avware AI Gateway (thinking_map from chart defaults).
+# v2/deploy/argocd/amp-agent-turnstone.yaml into namespace `amp-agents`. The manager runs
+# amp-manager and every specialist amp-worker on the Avware AI Gateway (provider.roles).
 #
 # No secret values here. The hand-made Secret `amp-agent-turnstone` (namespace amp-agents) must
 # hold these keys (names only):
@@ -36,6 +36,20 @@ provider:
   baseUrl: https://ai-gateway.cloud.avware.io/v1
   keySecretKey: gateway-key
   model: avware-general
+  # Manager on amp-manager, every specialist on amp-worker (AvWare's AMP-tuned routes);
+  # avware-general stays the default for any role not listed.
+  roles:
+    manager: amp-manager
+    worker-backend: amp-worker
+    worker-frontend: amp-worker
+    worker-docs: amp-worker
+    designer: amp-worker
+    reviewer: amp-worker
+    github-reviewer: amp-worker
+    researcher: amp-worker
+    github-researcher: amp-worker
+    kb-curator: amp-worker
+    media: amp-worker
 # AMP #6457: privileged dockerd native sidecar + [mcp.playwright] (KB decisions/agent-container-docker-playwright-2026-12-08.md).
 docker:
   enabled: true

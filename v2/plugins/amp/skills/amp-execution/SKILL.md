@@ -180,6 +180,48 @@ wait for a condition with a limit instead (chrome-devtools `wait_for`, or
 <cmd>`). If something takes more than a few minutes, stop it, comment what happened, and try a
 different way.
 
+### Ship early: edit, commit, then improve
+
+Edit as soon as you know which lines change; don't keep "building the full picture" first. Commit
+as soon as a change compiles (`git add -A && git commit -m "... (AMP #<ticket>)"`) and push, then
+keep improving. A run that hits its time or turn limit loses everything uncommitted; one that
+committed early hands the next worker a head start.
+
+### Never repeat a command whose answer you already have
+
+If a command (or a near-identical one) returned the same result twice, the next step must be
+different: edit, commit, complete, or ask (Step 5). Running it again is a loop, and a loop burns
+the whole run. Before a third try at anything, write one sentence on what will be different.
+
+### Keep tool output small
+
+Everything a tool returns stays in your context and slows every later turn. Read files with
+`Read` and an `offset`/`limit`, cap searches (`grep -n … | head -40`), read build and container
+logs from the end (`| tail -40`, `docker logs --tail 80`), and look at one function of a file
+from another branch (`git show <rev>:<file> | sed -n 'a,bp'`), never the whole file. Search the
+KB (`amp_kb_search`) before fetching a whole document, and never pull an artifact's full content
+when its metadata answers the question.
+
+### Your fix works and something else breaks: stop there
+
+When the change your ticket asks for works and a *different* error shows up (pre-existing, another
+module, "the next bug"), don't chase it. Commit and push, describe the new error in a comment
+(exact message, file, how to reproduce), and complete your ticket. The manager tickets the new
+error; chasing it inside your ticket is how a 20-minute fix becomes a 60-minute timeout.
+
+### A broken environment: ask after the second failure
+
+If something you need to run the work (Docker, a database, a package install, network, a
+credential) fails twice, stop and ask (Step 5) with the exact error and what you need. Don't
+build around it — no compiling services from source, no patching code you don't own to get it
+to start, no hour-long workarounds.
+
+### After a tool error, change something
+
+Re-read the exact lines before retrying a failed edit (and retry with one small edit), capture
+long output to a file and search it once, or take a different approach. Never resend the call
+that just failed.
+
 ## Step 4 — Write to the KB
 
 After completing substantive work, write at least one KB doc if you:

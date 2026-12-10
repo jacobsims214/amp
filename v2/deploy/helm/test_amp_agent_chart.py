@@ -317,7 +317,8 @@ def invariant_failures(docs, provider=True, docker=False, mcp=False):
             except tomllib.TOMLDecodeError as e:
                 need(False, f"AMP_HARNESS_CONFIG_TOML does not parse: {e}")
                 cfg = {}
-            want_top = ({"providers"} if provider else set()) | ({"mcp"} if mcp else set())
+            want_top = ({"providers"} if provider else set()) | ({"mcp"} if mcp else set()) | \
+                ({"roles"} if provider and "roles" in cfg else set())
             need(set(cfg) == want_top, f"TOML top-level tables are {sorted(cfg)}, want exactly {sorted(want_top)}")
             for sname, srv in (cfg.get("mcp") or {}).items():
                 need(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", sname) is not None and sname not in ("amp", "harness"),
@@ -328,6 +329,10 @@ def invariant_failures(docs, provider=True, docker=False, mcp=False):
                 pid, _, mname = model.partition("/")
                 prov = (cfg.get("providers") or {}).get(pid) or {}
                 need(mname in (prov.get("models") or {}), f"AMP_HARNESS_MODEL {model} not declared in the TOML")
+                for rname, rspec in (cfg.get("roles") or {}).items():
+                    rpid, _, rmodel = str((rspec or {}).get("model", "")).partition("/")
+                    need(rpid == pid and rmodel in (prov.get("models") or {}),
+                         f"[roles.{rname}] model {rspec.get('model')!r} is not a model of provider {pid}")
                 need(prov.get("auth") == "command", f"provider auth is {prov.get('auth')!r}, want command")
                 ac = prov.get("auth_command") or []
                 need(len(ac) == 2 and ac[0] == "cat" and ac[1].startswith(SECRET_MOUNT + "/"),
@@ -395,6 +400,46 @@ def role_model_spec(docs):
     pid, _, mname = cm["AMP_HARNESS_MODEL"].partition("/")
     cfg = tomllib.loads(cm["AMP_HARNESS_CONFIG_TOML"])
     return cfg["providers"][pid]["models"][mname]
+
+
+AMP_ROLES = {"manager": "amp-manager"}
+AMP_WORKER_ROLES = ("worker-backend", "worker-frontend", "worker-docs", "designer", "reviewer",
+                    "github-reviewer", "researcher", "github-researcher", "kb-curator", "media")
+
+
+def test_role_models():
+    """provider.roles -> [roles.<role>]: the deployed AvWare releases run the manager on
+    amp-manager and every specialist on amp-worker; avware-general stays AMP_HARNESS_MODEL."""
+    if tomllib is None:
+        return
+    for vf in DEPLOYED_VALUES:
+        out = subprocess.run(
+            ["helm", "template", "agent", CHART, "-n", "amp-agents", "-f", os.path.join(CHART, vf)],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        cm = of_kind([d for d in yaml.safe_load_all(out) if d], "ConfigMap")[0]["data"]
+        cfg = tomllib.loads(cm["AMP_HARNESS_CONFIG_TOML"])
+        check(cm["AMP_HARNESS_MODEL"] == "avware/avware-general",
+              f"[{vf}] AMP_HARNESS_MODEL is {cm['AMP_HARNESS_MODEL']!r}, want avware/avware-general")
+        want = {**{r: "avware/amp-manager" for r in AMP_ROLES},
+                **{r: "avware/amp-worker" for r in AMP_WORKER_ROLES}}
+        got = {r: v.get("model") for r, v in (cfg.get("roles") or {}).items()}
+        check(got == want, f"[{vf}] roles are {got}, want {want}")
+        models = cfg["providers"]["avware"]["models"]
+        for m in ("amp-manager", "amp-worker"):
+            tm = (models.get(m) or {}).get("thinking_map") or {}
+            check(set(tm) == set(THINKING_LEVELS) and set(tm.values()) <= GATEWAY_EFFORTS,
+                  f"[{vf}] {m} thinking_map {tm} must map every level to an accepted effort")
+    # The values example has no roles: inherit mode only.
+    out = render()   # the example values (render always layers them first)
+    cm = of_kind(out, "ConfigMap")[0]["data"]
+    check("[roles." not in cm["AMP_HARNESS_CONFIG_TOML"], "values-example.yaml renders [roles.*] without provider.roles")
+    for args, want in [
+        (("--set", "provider.roles.manager=nope"), 'provider.roles.manager model "nope" must be declared'),
+        (("--set", "provider.roles.Manager=amp-manager"), "is not a role name"),
+    ]:
+        err = render_error(*args)
+        check(err is not None and want in err, f"render with {' '.join(args)} should fail with {want!r}, got {err!r}")
 
 
 def test_reasoning_effort():
@@ -676,6 +721,7 @@ def main():
     test_variants()
     test_checksum()
     test_reasoning_effort()
+    test_role_models()
     test_guards()
     test_docker()
     test_mcp()

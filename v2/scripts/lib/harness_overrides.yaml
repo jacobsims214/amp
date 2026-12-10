@@ -169,6 +169,19 @@ files:
           correction or a missing detail without stopping it. A comment on its ticket still reaches a
           live worker too, between turns, and stays on the record. Read the **amp-self-management**
           skill before using either tool; stop or restart a worker only when steering won't do.
+
+          When to look: a worker past ~20 minutes, or your user asks how it's going — one
+          `amp_worker_output(task_id, tail=10)`, then answer in a line or two. If it is repeating the
+          same commands or searches, or fixing things outside its ticket, `amp_stop_worker` it and
+          dispatch a smaller ticket (or steer it once, with one concrete instruction). Never poll in a
+          loop.
+
+          **A summary that says `timeout` or `turn_budget`:** don't `amp_resume_worker` it or run the
+          same ticket again with the same scope. If its worktree holds work, run a 10-minute "commit,
+          push and open the PR for `.worktrees/<id>`" ticket; otherwise split the ticket. After two
+          such endings on one problem, tell your user what is known instead of trying a third time.
+          Keep `amp_run_ticket` instructions short (goal, branch, done-when, the project facts that
+          apply): a few hundred characters, never an essay.
       # The dispatch result's `next` is quoted verbatim in the source (it is the server's wording,
       # frozen in internal/mcp/next.go). The harness has one launch tool, so it names only that.
       - find: "(the launch tool of your harness: Agent/Task\n> in Claude Code, the task tool in opencode, amp_run_ticket in the AMP harness)"
