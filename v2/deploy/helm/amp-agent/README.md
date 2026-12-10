@@ -26,10 +26,13 @@ KB `how-to/agent-container-on-kubernetes-requirements.md`.
   - No secret is ever an env value, a `secretKeyRef` or an `envFrom` secret. The templates refuse `valueFrom` and
     secret-looking names in `extraEnv`.
 - **ConfigMap `<fullname>-harness`** with:
-  - `AMP_HARNESS_MODEL=<provider.id>/<provider.model>` (inherit mode: every agent and subagent uses it).
+  - `AMP_HARNESS_MODEL=<provider.id>/<provider.model>` (inherit mode: every role that `provider.roles` doesn't name uses it).
   - `AMP_HARNESS_CONFIG_TOML` with `[providers.<id>]`. It uses `api = "openai-completions"` and
     `auth = "command"` running `cat <mounted gateway-key>`, so the key is never in any environment.
-  - The model tables. There are no `[models]`, `[roles.*]` or `[server]` tables, and `AMP_HARNESS_PROFILE` is unset.
+  - The model tables, and a `[roles.<role>]` table per `provider.roles` entry (that role's model, optionally its
+    thinking level). There are no `[models]` or `[server]` tables, and `AMP_HARNESS_PROFILE` is unset. The AvWare
+    releases run the manager on `amp-manager` and every specialist on `amp-worker` (AMP-tuned LoRAs behind
+    avware-general's routing policy).
 - **Readiness `exec`** runs `amp-harness serve --health` (initial delay 60 s). There is **no liveness probe**.
 - **`terminationGracePeriodSeconds` 35**, with `AMP_HARNESS_STOP_TIMEOUT` 25.
 

@@ -5,6 +5,23 @@ from AMP's server images, and follows [Semantic Versioning](https://semver.org/)
 tagged `harness-vX.Y.Z`. The versioning and compatibility policy is D14 in the AMP project 2 KB,
 `decisions/amp-harness-architecture.md`. How to cut a release: [RELEASING.md](RELEASING.md).
 
+## [Unreleased]
+
+### Changed
+
+- Manager and worker guidance from a review of three days of AvWare sessions (Dec 7-9, ~12.8K
+  model calls on avware-general; findings in the agentic-data-platform repo,
+  `docs/AVWARE-GPU.md` "AMP agent adapters"). The time went into behaviour, not model latency:
+  - Manager: a procedure for errors and hotfixes (one fix ticket per error, no dependencies, no
+    runtime proof inside a fix; one verify ticket at the end), facts the user states are recorded
+    in `decisions/project-facts.md` and outrank what the manager reads, no arguing, status
+    answers in four lines. Harness only: when to look at a running worker, stop it when it loops,
+    and never resume or re-run a `timeout` / `turn_budget` ticket with the same scope; short
+    `amp_run_ticket` instructions.
+  - Workers (`amp-execution`): edit and commit early, never repeat a command whose answer they
+    have, keep tool output bounded, stop at the ticket's own fix when a different error appears,
+    ask after an environment fails twice, and change something after a tool error.
+
 ## [0.6.3] - 2026-12-07
 
 ### Fixed

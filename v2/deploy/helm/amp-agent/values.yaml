@@ -102,6 +102,32 @@ provider:
         high: high
         xhigh: xhigh
         max: xhigh
+    # AMP-tuned routes on the same gateway (2026-12-10): avware-general's routing policy (~90%
+    # self-hosted Qwen4, sensitive data always local, GPT escalation for hard non-sensitive work)
+    # with a LoRA trained on AMP harness traces as the local model - amp-manager for the manager
+    # role, amp-worker for every specialist. Same limits and thinking map as avware-general.
+    amp-manager: &avwareGatewayModel
+      context_window: 262144
+      max_tokens: 32768
+      input: ["text", "image"]
+      reasoning: true
+      thinking_map:
+        "off": none
+        minimal: low
+        low: low
+        medium: high
+        high: high
+        xhigh: xhigh
+        max: xhigh
+    amp-worker: *avwareGatewayModel
+  # Per-role models (optional): role -> a model declared under `models`, or {model, thinking}.
+  # Rendered as [roles.<role>] tables; a role named here overrides `model` above for that role
+  # only. Role names: manager, worker-backend, worker-frontend, worker-docs, designer, reviewer,
+  # github-reviewer, researcher, github-researcher, kb-curator, media (v2/harness/assets/agents).
+  #   roles:
+  #     manager: amp-manager
+  #     worker-backend: {model: amp-worker, thinking: high}
+  roles: {}
   # Extra top-level provider fields (scalars/lists only), e.g. request_timeout_secs: 600.
   extra: {}
 
