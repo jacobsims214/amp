@@ -12,9 +12,10 @@
 #     --from-file=agent-token=<file> --from-file=git-token=<file> --from-file=gateway-key=<file>
 image:
   repository: ghcr.io/jacobsims214/amp/agent
-  # Built from main @ c4ed7a5 (PR #218): Docker CLI, Playwright MCP + Chromium, AGENTS.md and the
-  # local-dev-environment skill (AMP #6457).
-  tag: "sha-c4ed7a5"
+  # amp-harness 0.6.5 (tag harness-v0.6.5): adds #221's manager/worker guidance (errors and
+  # hotfixes, user facts, worker loops/timeouts, ship-early worker rules) on top of #218's Docker
+  # CLI, Playwright MCP + Chromium, AGENTS.md and local-dev-environment skill.
+  tag: "0.6.5"
 amp:
   url: https://amp.simstech.cloud
   projectId: 2
