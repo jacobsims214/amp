@@ -5,7 +5,10 @@ from AMP's server images, and follows [Semantic Versioning](https://semver.org/)
 tagged `harness-vX.Y.Z`. The versioning and compatibility policy is D14 in the AMP project 2 KB,
 `decisions/amp-harness-architecture.md`. How to cut a release: [RELEASING.md](RELEASING.md).
 
-## [Unreleased]
+## [0.6.5] - 2026-12-10
+
+The `harness-v0.6.4` tag was cut before the crate version was bumped (it still read 0.6.3), so
+its release could not pass the tag/version check. 0.6.5 is the same content plus this bump.
 
 ### Changed
 
