@@ -42,6 +42,7 @@ data:
                         - name: amp
                           domains: ["*"]
                           routes:
+                            {{- include "amp.navigationPreloadRoutes" . | nindent 28 }}
                             # ---- Auth surfaces: never gated by ext_authz ----
                             - match: { prefix: "/dex" }
                               route: { cluster: dex_http }
@@ -156,7 +157,7 @@ data:
                                   disabled: true
                             # PWA manifest and its icons (#6250, #6370): browsers fetch <link rel="manifest">
                             # without cookies, so these must load signed out or the app is not installable.
-                            # Not /sw.js, /offline-shell.html or workbox-*.js: the service worker sends cookies.
+                            # The service worker's own files follow (amp.serviceWorkerRoutes).
                             - match: { path: "/manifest.webmanifest" }
                               route: { cluster: ui }
                               typed_per_filter_config:
@@ -169,6 +170,7 @@ data:
                                 envoy.filters.http.ext_authz:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
+                            {{- include "amp.serviceWorkerRoutes" . | nindent 28 }}
                             # ---- Everything below requires a browser session via oauth2-proxy ----
                             # The UI's own SSE stream (live board updates) needs the same unbounded
                             # timeout, matched before the general /api prefix below.
@@ -276,6 +278,7 @@ data:
                         - name: amp
                           domains: ["*"]
                           routes:
+                            {{- include "amp.navigationPreloadRoutes" . | nindent 28 }}
                             # ---- Auth surfaces: never gated by ext_authz ----
                             - match: { prefix: "/dex" }
                               route: { cluster: dex_http }
@@ -388,7 +391,7 @@ data:
                                   disabled: true
                             # PWA manifest and its icons (#6250, #6370): browsers fetch <link rel="manifest">
                             # without cookies, so these must load signed out or the app is not installable.
-                            # Not /sw.js, /offline-shell.html or workbox-*.js: the service worker sends cookies.
+                            # The service worker's own files follow (amp.serviceWorkerRoutes).
                             - match: { path: "/manifest.webmanifest" }
                               route: { cluster: ui }
                               typed_per_filter_config:
@@ -401,6 +404,7 @@ data:
                                 envoy.filters.http.ext_authz:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
+                            {{- include "amp.serviceWorkerRoutes" . | nindent 28 }}
                             # ---- Everything below requires a browser session via oauth2-proxy ----
                             - match: { path: "/api/events" }
                               route: { cluster: amp_api_rest, timeout: 0s }

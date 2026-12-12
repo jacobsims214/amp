@@ -298,3 +298,58 @@ local
 {{- define "amp.seaweedfsSecret" -}}
 {{- .Values.seaweedfs.existingSecret | default "amp-seaweedfs-s3" -}}
 {{- end -}}
+
+{{- define "amp.navigationPreloadRoutes" -}}
+# ---- Service-worker navigation preloads of the sign-in paths: dropped ----
+# A service worker with navigation preload on (the UI's had it until the fix
+# for the sign-in loop) makes Chrome send every navigation in its scope twice:
+# the preload, then, for a path the worker doesn't answer, the real request.
+# On /oauth2 and /dex that ran each sign-in step twice; two /oauth2/callback
+# requests redeemed one code and the sign-in ended on a 500. The worker never
+# uses these preloads, so answer them here and only the real request reaches
+# oauth2-proxy and Dex, whatever worker an open tab still runs.
+- match:
+    prefix: "/oauth2"
+    headers: [{ name: "service-worker-navigation-preload", present_match: true }]
+  direct_response: { status: 204 }
+  typed_per_filter_config:
+    envoy.filters.http.ext_authz:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+      disabled: true
+- match:
+    prefix: "/dex"
+    headers: [{ name: "service-worker-navigation-preload", present_match: true }]
+  direct_response: { status: 204 }
+  typed_per_filter_config:
+    envoy.filters.http.ext_authz:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+      disabled: true
+{{- end }}
+
+{{- define "amp.serviceWorkerRoutes" -}}
+# ---- The service worker's own files: public ----
+# Behind ext_authz, a signed-out browser's update check for /sw.js was
+# redirected to sign-in, which set a new CSRF cookie over the one of a
+# sign-in in progress, and a tab could never pick up a fixed worker until it
+# had signed in. They are build output with nothing private in them: the
+# precache list names files /assets/ already serves to anyone, and
+# offline-shell.html is the index.html "/" serves signed out.
+- match: { path: "/sw.js" }
+  route: { cluster: ui }
+  typed_per_filter_config:
+    envoy.filters.http.ext_authz:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+      disabled: true
+- match: { prefix: "/workbox-" }
+  route: { cluster: ui }
+  typed_per_filter_config:
+    envoy.filters.http.ext_authz:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+      disabled: true
+- match: { path: "/offline-shell.html" }
+  route: { cluster: ui }
+  typed_per_filter_config:
+    envoy.filters.http.ext_authz:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+      disabled: true
+{{- end }}

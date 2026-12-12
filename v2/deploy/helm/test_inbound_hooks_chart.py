@@ -52,9 +52,12 @@ def check_harness(routes, label, enabled):
 
 # Web-app paths that load signed out (ext_authz off). The PWA manifest and
 # its icons (#6250, #6370) are here because browsers fetch
-# <link rel="manifest"> without cookies; the service worker's own files are
-# fetched with cookies and stay behind the session.
-PUBLIC_UI = {"/home", "/home/", "/", "/assets/", "/favicon.svg", "/manifest.webmanifest", "/icons/"}
+# <link rel="manifest"> without cookies. The service worker's own files are
+# here too: behind the session, a signed-out update check for /sw.js started a
+# sign-in that overwrote the CSRF cookie of the one in progress.
+PUBLIC_UI = {"/home", "/home/", "/", "/assets/", "/favicon.svg", "/manifest.webmanifest", "/icons/",
+             "/sw.js", "/workbox-", "/offline-shell.html"}
+PRELOAD = "service-worker-navigation-preload"
 
 
 def check_public_ui(routes, label):
@@ -64,9 +67,29 @@ def check_public_ui(routes, label):
         r = first_match(routes, path)
         check(r is not None and r.get("match") == match and r.get("route", {}).get("cluster") == "ui"
               and authz_disabled(r), f"{label}: {path} isn't public to the web app: {r}")
-    for path in ("/sw.js", "/offline-shell.html", "/workbox-abc123.js", "/board", "/iconsx"):
+    for path, match in (("/sw.js", {"path": "/sw.js"}),
+                        ("/offline-shell.html", {"path": "/offline-shell.html"}),
+                        ("/workbox-abc123.js", {"prefix": "/workbox-"})):
+        r = first_match(routes, path)
+        check(r is not None and r.get("match") == match and r.get("route", {}).get("cluster") == "ui"
+              and authz_disabled(r), f"{label}: {path} isn't public to the web app: {r}")
+    for path in ("/board", "/iconsx", "/sw.jsx"):
         r = first_match(routes, path)
         check(r is not None and not authz_disabled(r), f"{label}: {path} skips the session: {r}")
+    # A service worker's navigation preload of a sign-in path is answered by
+    # Envoy (204): only the real request reaches oauth2-proxy and Dex, so a
+    # sign-in step never runs twice. Without the header they go through as before.
+    for path, cluster in (("/oauth2/callback", "oauth2_proxy"), ("/oauth2/start", "oauth2_proxy"),
+                          ("/dex/auth", "dex_http"), ("/dex/approval", "dex_http")):
+        pre = first_match(routes, path, headers=[PRELOAD])
+        check(pre is not None and pre.get("direct_response") == {"status": 204} and authz_disabled(pre),
+              f"{label}: preload of {path} isn't dropped: {pre}")
+        real = first_match(routes, path)
+        check(real is not None and real.get("route", {}).get("cluster") == cluster and authz_disabled(real),
+              f"{label}: {path} doesn't reach {cluster}: {real}")
+    for path in ("/", "/board", "/api/me"):
+        r = first_match(routes, path, headers=[PRELOAD])
+        check(r is not None and "direct_response" not in r, f"{label}: preload of {path} is dropped: {r}")
     for r in routes:
         m = r.get("match", {})
         p = m.get("prefix", m.get("path", ""))

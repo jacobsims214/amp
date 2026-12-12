@@ -158,10 +158,29 @@ def test_production_render():
                       f"{d['metadata']['name']} {e['name']} reads {r.get('name')}, which production no longer renders")
 
 
+def oauth2_args(docs):
+    proxy = find(docs, "Deployment", "oauth2-proxy")
+    return next(c for c in proxy["spec"]["template"]["spec"]["containers"] if c["name"] == "oauth2-proxy")["args"]
+
+
 def test_oauth2_redis_session_store():
-    docs = render("-f", PROD_VALUES, "--set", "oauth2Proxy.sessionStore=redis")
+    # Production keeps sessions in Valkey, which locks a session while one
+    # request refreshes it: with the cookie store, a page's parallel requests
+    # each redeemed the same refresh token and all but one failed.
+    docs = render("-f", PROD_VALUES)
     got = env_ref(find(docs, "Deployment", "oauth2-proxy"), "oauth2-proxy", "OAUTH2_PROXY_REDIS_PASSWORD")
     check(got == (VALKEY, "default"), f"oauth2-proxy redis password reads {got}, want {(VALKEY, 'default')}")
+    check("--session-store-type=redis" in oauth2_args(docs), "production oauth2-proxy doesn't keep sessions in Valkey")
+
+
+def test_oauth2_sign_in_flags():
+    # Signed-out API calls get a 401 instead of starting a sign-in (ext_authz
+    # asks /oauth2/auth + the path), and every sign-in has its own CSRF cookie,
+    # so nothing in the background can overwrite the cookie of a sign-in in progress.
+    for label, args in (("default", ()), ("production", ("-f", PROD_VALUES))):
+        got = oauth2_args(render(*args))
+        for flag in ("--api-route=^/oauth2/auth/api/", "--cookie-csrf-per-request=true", "--cookie-csrf-expire=5m"):
+            check(flag in got, f"{label} oauth2-proxy lacks {flag}")
 
 
 def test_default_render_unchanged():
@@ -193,6 +212,7 @@ def main():
     test_values_file()
     test_production_render()
     test_oauth2_redis_session_store()
+    test_oauth2_sign_in_flags()
     test_default_render_unchanged()
     test_guards()
     if failures:
