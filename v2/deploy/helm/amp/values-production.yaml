@@ -218,6 +218,15 @@ oauth2Proxy:
   # replica is a choice; see architecture/clustering.md). See
   # discoveries/prod-diagnostic-2026-08-02.md.
   replicas: 1
+  # One replica isn't enough on its own: a page load's parallel API calls
+  # past --cookie-refresh each redeemed the same refresh token, all but one
+  # failed ("already claimed"), and the browser could end up holding a
+  # session whose refresh token was spent. Sessions in Valkey are locked
+  # while one request refreshes them, so the token is redeemed once (tested
+  # on local-rc: 6 parallel requests, 1 refresh, 0 failures; with the cookie
+  # store, 5 of 6 failed). Switching logs everyone out once, and Valkey
+  # keeps no data on disk here, so a Valkey restart logs everyone out too.
+  sessionStore: redis
   # Hand-made Secret with keys client-secret and cookie-secret (AMP #6381).
   # oauth2-proxy and Dex's amp-ui static client both read client-secret from
   # it, so they always match.
