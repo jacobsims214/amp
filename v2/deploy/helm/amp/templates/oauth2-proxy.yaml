@@ -95,6 +95,21 @@ spec:
             # sign-in (AMP #2440). Checked against Dex v2.42.0 and
             # oauth2-proxy v7.7.1: refreshes keep working and keep the nonce.
             - --insecure-oidc-skip-nonce=false
+            # Envoy's ext_authz asks /oauth2/auth + the original path, so a
+            # signed-out /api call reaches oauth2-proxy as /oauth2/auth/api/...
+            # and was answered like a page load: a redirect to Dex with a new
+            # CSRF cookie. A background call (an event stream reconnecting,
+            # a poll) then overwrote the cookie of the sign-in the person was
+            # in the middle of, and its callback failed with a 500 or a
+            # "CSRF token mismatch" 403. API calls get a 401 instead, which
+            # the UI reads as "session ended" (lib/session.ts); page loads
+            # still redirect to sign-in.
+            - --api-route=^/oauth2/auth/api/
+            # One CSRF cookie per sign-in (named after its state), so two
+            # sign-ins started together (two tabs) can't overwrite each
+            # other's. Short-lived, as each one only has to outlive a sign-in.
+            - --cookie-csrf-per-request=true
+            - --cookie-csrf-expire=5m
             {{- if eq $sessionStore "redis" }}
             # Keep sessions in Valkey; the cookie only carries a ticket for
             # them. oauth2-proxy (v7.7.1) then locks a session while it

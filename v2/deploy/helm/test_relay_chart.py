@@ -89,11 +89,19 @@ def amp_api_env(docs, name):
     return None
 
 
-def first_match(routes, path):
-    """The route Envoy picks for path (prefix, path and safe_regex matches)."""
+def first_match(routes, path, headers=()):
+    """The route Envoy picks for path (prefix, path and safe_regex matches).
+
+    headers: names of the request headers that are present. A route with
+    header matchers (only present_match is used in the chart) is picked only
+    when all of its headers are among them.
+    """
     import re
+    present = {h.lower() for h in headers}
     for r in routes:
         m = r["match"]
+        if any(h["name"].lower() not in present for h in m.get("headers", [])):
+            continue
         if "path" in m and m["path"] == path:
             return r
         if "prefix" in m and path.startswith(m["prefix"]):

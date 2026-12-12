@@ -5,6 +5,7 @@ import { httpTransport, RelayError, SSEParser, type EventStreamHandlers } from '
 import { MOCK_DEVICE_ID, MOCK_HARNESS_ID, MOCK_SESSION_ID, MOCK_SIG, MockRelay } from './mock/mockRelay'
 import { relayHandlers } from './mock/handlers'
 import type { CommandEnvelope, RelayFrame } from './types'
+import { isSessionEnded, resetSession } from '../lib/session'
 
 let relay = new MockRelay({ stepMs: 0 })
 const server = setupServer(...relayHandlers(relay))
@@ -54,6 +55,21 @@ describe('httpTransport against the mocked browser leg (protocol 8.3)', () => {
     relay.setOnline(false)
     await vi.waitFor(() => expect(got.relay.at(-1)).toEqual({ type: 'offline' }))
     close()
+  })
+
+  // Signed out, fetch follows the proxy's redirect and the stream comes back as the sign-in page,
+  // a 200 in HTML. Taken for an open stream, it reopened every ~2 s and each try started a new
+  // sign-in that overwrote the CSRF cookie of the one in progress.
+  it('ends the session, without opening, when the stream comes back as the sign-in page', async () => {
+    server.use(http.get('*/api/sessions/:id/events', () =>
+      new HttpResponse('<!doctype html><title>Log in</title>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } })))
+    const { got, h } = collect()
+    httpTransport.openEvents(MOCK_SESSION_ID, 2, h)
+    await vi.waitFor(() => expect(got.closed).toBeInstanceOf(RelayError))
+    expect(got.open).toBe(false)
+    expect(got.closed).toMatchObject({ status: 401, code: 'session_ended' })
+    expect(isSessionEnded()).toBe(true)
+    resetSession()
   })
 
   it('posts commands, and a 409 for an offline laptop comes back as a RelayError', async () => {

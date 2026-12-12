@@ -227,6 +227,11 @@ services:
       - --cookie-refresh=1h
       - --insecure-oidc-skip-nonce=false
       - --code-challenge-method=S256
+      # As the chart: signed-out API calls get a 401 rather than starting a
+      # sign-in, and each sign-in has its own CSRF cookie.
+      - --api-route=^/oauth2/auth/api/
+      - --cookie-csrf-per-request=true
+      - --cookie-csrf-expire=5m
     depends_on:
       dex: { condition: service_healthy }
     healthcheck:
@@ -303,12 +308,20 @@ configs:
                           - name: amp
                             domains: ["*"]
                             routes:
-                              - match: { prefix: "/dex" }
-                                route: { cluster: dex_http }
+                              # Service-worker navigation preloads of the sign-in paths are
+                              # dropped: only the real request reaches oauth2-proxy and Dex.
+                              - match: { prefix: "/oauth2", headers: [{ name: "service-worker-navigation-preload", present_match: true }] }
+                                direct_response: { status: 204 }
                                 typed_per_filter_config: &noauth
                                   envoy.filters.http.ext_authz:
                                     "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                     disabled: true
+                              - match: { prefix: "/dex", headers: [{ name: "service-worker-navigation-preload", present_match: true }] }
+                                direct_response: { status: 204 }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/dex" }
+                                route: { cluster: dex_http }
+                                typed_per_filter_config: *noauth
                               - match: { prefix: "/oauth2" }
                                 route: { cluster: oauth2_proxy }
                                 typed_per_filter_config: *noauth
@@ -375,6 +388,17 @@ configs:
                                 route: { cluster: ui }
                                 typed_per_filter_config: *noauth
                               - match: { prefix: "/icons/" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              # The service worker's own files: a signed-out update check must
+                              # not start a sign-in (amp.serviceWorkerRoutes in the chart).
+                              - match: { path: "/sw.js" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              - match: { prefix: "/workbox-" }
+                                route: { cluster: ui }
+                                typed_per_filter_config: *noauth
+                              - match: { path: "/offline-shell.html" }
                                 route: { cluster: ui }
                                 typed_per_filter_config: *noauth
                               # Behind the session from here on.

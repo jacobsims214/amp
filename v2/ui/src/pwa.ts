@@ -34,6 +34,7 @@ export function registerPwa(): void {
     },
     onRegisteredSW(_url, registration) {
       if (!registration) return
+      void navigator.serviceWorker.ready.then(turnOffNavigationPreload)
       setInterval(() => {
         if (navigator.onLine && registration.installing == null) void registration.update().catch(() => {})
       }, UPDATE_CHECK_MS)
@@ -45,6 +46,19 @@ export function registerPwa(): void {
   })
 
   watchConnectivity()
+}
+
+/**
+ * Turn navigation preload off on the registration. The first worker turned it on, and the
+ * setting belongs to the registration, not the worker: a new worker built without it
+ * (vite.config.ts) leaves it on. With it on, Chrome sent each sign-in navigation (/oauth2/*,
+ * /dex/*) twice and sign-in ended on a 500. Needs an active worker; failing only costs nothing.
+ */
+export async function turnOffNavigationPreload(registration: ServiceWorkerRegistration): Promise<void> {
+  try {
+    const preload = registration.navigationPreload
+    if (preload && (await preload.getState()).enabled) await preload.disable()
+  } catch { /* no active worker yet, or no navigation preload in this browser */ }
 }
 
 /**
