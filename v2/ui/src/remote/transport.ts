@@ -176,6 +176,15 @@ export const httpTransport: RelayTransport = {
       try {
         refuseIfEnded()
         const res = await fetch(url, { headers: { Accept: 'text/event-stream' }, signal: ctl.signal, cache: 'no-store' })
+        // Signed out, fetch follows the proxy's redirect to the sign-in page and gets a 200 in
+        // HTML. Read as an open stream, that page reset the backoff and ended at once, so the
+        // stream reopened every ~2 s, each time starting a sign-in that overwrote the one the
+        // person was in the middle of (#153).
+        if (res.ok && sessionLost(res)) {
+          markSessionEnded()
+          finish(new RelayError(401, 'session_ended', NOT_SIGNED_IN))
+          return
+        }
         if (!res.ok || !res.body) { finish(await errorFrom(res)); return }
         h.onOpen()
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()

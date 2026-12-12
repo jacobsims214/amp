@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event'
 vi.mock('virtual:pwa-register', () => ({ registerSW: vi.fn(() => vi.fn()) }))
 
 import { registerSW } from 'virtual:pwa-register'
-import { registerPwa, showUpdatePrompt } from './pwa'
+import { registerPwa, showUpdatePrompt, turnOffNavigationPreload } from './pwa'
 import { OFFLINE_SHELL, offlineShell, pwaWorkbox } from '../vite.config'
 
 afterEach(() => { document.body.replaceChildren() })
@@ -30,6 +30,28 @@ describe('showUpdatePrompt (AMP #6252)', () => {
   })
 })
 
+describe('turnOffNavigationPreload', () => {
+  const registration = (enabled: boolean, disable = vi.fn(async () => {})) =>
+    ({ navigationPreload: { getState: async () => ({ enabled, headerValue: 'true' }), disable } }) as unknown as ServiceWorkerRegistration
+
+  // The old worker turned preload on for the registration; a new worker built without it doesn't
+  // turn it off, so the page has to.
+  it('turns off preload that an earlier worker left on', async () => {
+    const disable = vi.fn(async () => {})
+    await turnOffNavigationPreload(registration(true, disable))
+    expect(disable).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves it alone when off, and never throws', async () => {
+    const disable = vi.fn(async () => {})
+    await turnOffNavigationPreload(registration(false, disable))
+    expect(disable).not.toHaveBeenCalled()
+    const failing = vi.fn(async () => { throw new DOMException('no active worker', 'InvalidStateError') })
+    await expect(turnOffNavigationPreload(registration(true, failing))).resolves.toBeUndefined()
+    await expect(turnOffNavigationPreload({} as ServiceWorkerRegistration)).resolves.toBeUndefined()
+  })
+})
+
 describe('registerPwa', () => {
   it('does nothing outside a production build (vitest runs as dev)', () => {
     registerPwa()
@@ -45,6 +67,12 @@ describe('service worker precache (AMP #6328)', () => {
     expect(pwaWorkbox.globIgnores).toContain('index.html')
     expect(pwaWorkbox).not.toHaveProperty('directoryIndex')
     expect(pwaWorkbox.navigateFallback).toBeNull()
+  })
+
+  // With preload on, Chrome sent every navigation the worker doesn't answer (/oauth2/*, /dex/*)
+  // twice: two /oauth2/callback calls redeemed one code and sign-in ended on a 500.
+  it('turns navigation preload off, so sign-in requests reach oauth2-proxy once', () => {
+    expect(pwaWorkbox.navigationPreload).toBe(false)
   })
 
   it('falls back offline to the shell copy, a URL no navigation route matches', () => {

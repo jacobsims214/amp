@@ -106,6 +106,11 @@ export function offlineShell(): Plugin {
  *    fallback reaches the network every time and uses the cache only offline.
  *  - No runtime caching beyond that route, so /api (JSON, SSE, uploads), /oauth2, /mcp and
  *    /sessions/ are never cached or answered by the worker.
+ *  - navigationPreload: false. With it on, Chrome sends a preload request for every navigation
+ *    in scope, and for one the worker doesn't answer (/oauth2/*, /dex/*) it then sends the real
+ *    request as well: each sign-in step reached oauth2-proxy and Dex twice. Two /oauth2/start
+ *    calls overwrote each other's CSRF cookie and two /oauth2/callback calls redeemed one code,
+ *    so sign-in ended on a 500 ("invalid_grant") or a 403 ("CSRF token mismatch").
  *  - The precache leaves out public/home/** (static pages, not the app) and index.html. The
  *    shell is precached only as /offline-shell.html (see offlineShell above), so the precache
  *    route matches no navigation, "/" included (AMP #6328).
@@ -116,7 +121,7 @@ export const pwaWorkbox = {
   // The main bundle is above Workbox's 2 MiB default; a precache without it is useless offline.
   maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
   navigateFallback: null,
-  navigationPreload: true,
+  navigationPreload: false,
   cleanupOutdatedCaches: true,
   clientsClaim: true,
   skipWaiting: false,
