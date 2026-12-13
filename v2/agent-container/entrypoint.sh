@@ -28,7 +28,7 @@
 # | GIT_CLONE_TIMEOUT        | no   | Seconds the clone may take (default 600). |
 # | GIT_TOKEN_FILE           | no   | Path to a mounted file holding the HTTPS token for git. Preferred over GIT_TOKEN: the git credential helper reads the file at each git call, so the token is never in any process environment or copied anywhere. See "Git credentials" below. |
 # | GIT_TOKEN                | no   | HTTPS token for git, from the environment (readable in /proc/1/environ). The credential helper reads it at each git call (nothing stored on disk). |
-# | GH_TOKEN_FILE            | no   | Path to a mounted file holding a GitHub token: the git credential when neither GIT_TOKEN_FILE nor GIT_TOKEN is set (read at each git call, like GIT_TOKEN_FILE). `gh` does not read it: run `GH_TOKEN=$(<"$GH_TOKEN_FILE") gh ...`. |
+# | GH_TOKEN_FILE            | no   | Path to a mounted file holding a GitHub token: the git credential when neither GIT_TOKEN_FILE nor GIT_TOKEN is set (read at each git call, like GIT_TOKEN_FILE). `gh` uses it too: the image's `gh` wrapper reads it for each gh call. |
 # | GH_TOKEN                 | no   | GitHub token for `gh`; also the git credential when no GIT_TOKEN[_FILE] is set. From the environment (readable in /proc/1/environ). |
 # | GIT_USERNAME             | no   | Username sent with the token (default `x-access-token`, which GitHub accepts; GitLab wants `oauth2`). |
 # | GIT_USER_NAME            | no   | `git config --global user.name` for the agent's commits. |

@@ -158,6 +158,8 @@ COPY --from=builder /out/amp-harness /usr/local/bin/amp-harness
 # Validates the env-only configuration, writes config.toml and execs `amp-harness serve` (#6288).
 # Its header documents every variable.
 COPY --chmod=0755 agent-container/entrypoint.sh /usr/local/bin/amp-agent-entrypoint
+# Ahead of /usr/bin/gh on PATH: gives gh the GH_TOKEN_FILE token for that one process.
+COPY --chmod=0755 agent-container/gh /usr/local/bin/gh
 # The global AGENTS.md (dev-environment facts: the Docker sidecar, the Playwright MCP server). The
 # entrypoint installs it as $XDG_CONFIG_HOME/amp-harness/AGENTS.md only when that environment is
 # present (DOCKER_HOST set, or an [mcp.playwright] table configured), and never over a mounted one.

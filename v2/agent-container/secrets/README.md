@@ -28,8 +28,8 @@ why.
 `gh_token` is optional and commented out in the compose file: uncomment `GH_TOKEN_FILE` and the
 two `gh_token` secret lines to use it. git's credential helper reads the file at each git call, so
 the token never enters a process environment and is never copied. The agent can still read the
-file (it is meant to push), and `gh` does not read `GH_TOKEN_FILE` itself: the agent runs
-`GH_TOKEN=$(<"$GH_TOKEN_FILE") gh ...`, which puts it in that one short-lived process only. Use a
+file (it is meant to push). `gh` does not read `GH_TOKEN_FILE` itself, so the image's `gh` wrapper
+(`/usr/local/bin/gh`) reads it into each gh process only; the agent runs plain `gh ...`. Use a
 fine-grained token limited to the repo(s) the agent works on. For a non-GitHub git host, mount it
 the same way and set `GIT_TOKEN_FILE` (plus `GIT_USERNAME`, e.g. `oauth2` for GitLab) instead.
 
