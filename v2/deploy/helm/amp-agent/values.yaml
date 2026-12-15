@@ -123,7 +123,9 @@ provider:
   # Per-role models (optional): role -> a model declared under `models`, or {model, thinking}.
   # Rendered as [roles.<role>] tables; a role named here overrides `model` above for that role
   # only. Role names: manager, worker-backend, worker-frontend, worker-docs, designer, reviewer,
-  # github-reviewer, researcher, github-researcher, kb-curator, media (v2/harness/assets/agents).
+  # github-reviewer, researcher, github-researcher, kb-curator, media, architect
+  # (v2/harness/assets/agents).
+  # architect inherits `model` (avware-general) unless pinned here (decision #6640).
   #   roles:
   #     manager: amp-manager
   #     worker-backend: {model: amp-worker, thinking: high}
