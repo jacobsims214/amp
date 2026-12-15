@@ -101,6 +101,10 @@ permission:
   amp_amp_keep_artifact: deny
   amp_amp_design_system_start: deny
   amp_amp_design_system_publish: deny
+  amp_amp_kb_delete: deny
+  amp_amp_kb_restore: deny
+  amp_amp_kb_reindex: deny
+  amp_amp_kb_resolve_annotation: deny
 ---
 
 # AMP Architect

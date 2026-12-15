@@ -303,6 +303,8 @@ files:
   # #6727: the architect never changes the board or starts work. The source denies the opencode
   # spellings (amp_amp_<tool>); the harness checks the bare tool name, so swap them here. Its own
   # ticket tools (claim/complete/block/comment), board reads and KB read+write stay allowed.
+  # #6735: KB maintenance (delete/restore/reindex/resolve_annotation) is denied too; kb_write and
+  # kb_annotate stay its only KB writes.
   agent/amp-architect.md:
     frontmatter:
       remove_lines:
@@ -349,6 +351,10 @@ files:
         - '  amp_amp_keep_artifact: deny'
         - '  amp_amp_design_system_start: deny'
         - '  amp_amp_design_system_publish: deny'
+        - '  amp_amp_kb_delete: deny'
+        - '  amp_amp_kb_restore: deny'
+        - '  amp_amp_kb_reindex: deny'
+        - '  amp_amp_kb_resolve_annotation: deny'
       add_lines:
         - *worker_control_denies
         - after: '  amp_worker_output: deny'
@@ -396,6 +402,10 @@ files:
             - '  amp_keep_artifact: deny'
             - '  amp_design_system_start: deny'
             - '  amp_design_system_publish: deny'
+            - '  amp_kb_delete: deny'
+            - '  amp_kb_restore: deny'
+            - '  amp_kb_reindex: deny'
+            - '  amp_kb_resolve_annotation: deny'
 
   agent/amp-github-researcher.md:
     frontmatter: *worker_denies
