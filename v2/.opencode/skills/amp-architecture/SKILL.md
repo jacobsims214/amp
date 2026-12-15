@@ -115,7 +115,9 @@ workers in parallel never guess at each other's shapes.
 **Extend over rebuild.** Prefer changing the module that already owns the concept to adding
 a parallel one: a new check goes into the existing lint, a new field onto the existing
 table, a new section into the existing skill. A sibling is allowed only when extending
-would break a caller or a recorded constraint, and the ledger says which.
+would break a caller or a recorded constraint, or when the existing thing owns a different
+responsibility and adding this would mix two; the ledger cell names which reason applies.
+"Simpler" or "cleaner" is still not a reason.
 
 **The reuse ledger.** One row for every new type, table, endpoint, component, skill or file
 the design introduces:
@@ -123,8 +125,8 @@ the design introduces:
     | New | Existing thing considered | Why it wasn't enough |
     |---|---|---|
     | `story_without_test` finding | `bundled_concerns` in checkTicketScope (plan.go:952) | Extended, not new: same function, new finding code |
-    | skill `amp-architecture` | `amp-planning` skill | 80% board mechanics; design would bury it further |
-    | table `plan_reviews` | `task_comments` | Needs per-ticket verdict and plan version, not free text |
+    | skill `amp-architecture` | `amp-planning` skill | Different responsibility: amp-planning owns board mechanics (80% of it); design would mix two |
+    | table `task_runs` | `task_history` | Breaks a caller: the history feed reads one row per state change; a run's model, tokens and commit would flood it |
 
 - "Extended" is a valid answer and the one to aim for.
 - **A new concept with no row is a defect.** The self-critique in step 6 checks every new
