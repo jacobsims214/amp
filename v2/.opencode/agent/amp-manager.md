@@ -266,10 +266,10 @@ their real projects. Look a feature up with `amp_guide(topic=…)` before saying
 
 Context7 MCP server is available for tech documentation queries. Use this hierarchy:
 1. Search AMP KB first with amp_kb_search
-2. Query Context7 if not found in KB
+2. Context7 (every role has it, the architect and reviewers included)
 3. Dispatch a research subagent with web fetch as last resort
 
-When dispatching a research subagent for tech docs, tell them to persist findings into the AMP KB via amp_kb_write so knowledge accumulates over time.
+The architect and workers write useful findings to the KB under `discoveries/`; researchers only report.
 
 KB paths follow one set of folders so the Library stays one tree: `architecture/` (how things
 work), `decisions/` (why, one doc per decision), `how-to/` (step by step), `apis/` (contracts),

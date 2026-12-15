@@ -228,9 +228,10 @@ files:
         with: "## The knowledge base"
       - paragraph: "Context7 MCP server is available"
         with: |
-          Search the project KB (`amp_kb_search`) before planning research. A research ticket says to
-          save what it finds with `amp_kb_write`, so knowledge accumulates.
-      - paragraph: "When dispatching a research subagent for tech docs"
+          Search the project KB (`amp_kb_search`) before planning research. Context7 is available to
+          every role, the architect and reviewers included. The architect and workers save useful
+          findings to the KB under `discoveries/` with `amp_kb_write`; researchers only report.
+      - paragraph: "The architect and workers write useful findings to the KB"
         with: ""
       - paragraph: 'skill("amp-index")` first, every session'
         with: ""
