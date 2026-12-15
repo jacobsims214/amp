@@ -30,8 +30,12 @@ Existing architecture docs and past decisions should shape your plan. Load `amp-
 
 ### Step one: check the project's shared dev environment
 
+The architect plans the env ticket (`amp-architecture` section 4, "One shared dev env, planned
+first"); your job is to check the transcribed plan has it when it should, and if it doesn't, to
+send a `Revise design:` ticket to `amp-architect` rather than add one yourself.
+
 If any of the work needs the app or its services running (UI checks, e2e, integration tests,
-manual verification), answer this before you plan anything else: **does the project have a
+manual verification), answer this before you approve anything: **does the project have a
 shared local dev environment?** The convention (set by the `local-dev-env-setup` skill) is:
 
 - a `compose.dev.yaml` at the repo root, and
@@ -42,13 +46,14 @@ Check both: `ls compose.dev.yaml` and
 `amp_kb_get(project_id=PROJECT_ID, path="how-to/local-dev-environment.md")` (a not-found error
 means the doc doesn't exist; don't detect it with a search).
 
-- **Both exist and cover this work** → plan against it. Name the env in the tickets that use it
-  (point them at the how-to doc) and tell those workers to load `skill("local-dev-env-usage")`.
+- **Both exist and cover this work** → the plan's tickets should name the env (point at the
+  how-to doc) and tell those workers to load `skill("local-dev-env-usage")`.
 - **Missing, or stale for this work** (a service, port, seed or dependency this work needs isn't
-  in it) → plan **one env ticket first**: assigned to the backend worker, which loads
+  in it) → the plan must open with **one env ticket**: assigned to the backend worker, which loads
   `skill("local-dev-env-setup")`; its outcome is the compose file plus the KB how-to (or the
   specific change to them). Every ticket that needs a running env `depends_on` it. One ticket,
-  not one per story or per worker.
+  not one per story or per worker. If the plan lacks it, or has several, that's a
+  `Revise design:` ticket naming what's missing, not a ticket you add.
 
 The rule behind this: **no ticket ever stands up its own environment.** Each worker building its
 own docker env per ticket wastes time, collides on ports, volumes and names, and tests something
@@ -392,8 +397,13 @@ Adding tickets after dispatch is only for:
 
 ## Show before you build — design tickets
 
+The architect plans these tickets (`amp-architecture` section 4, "Show before you build"); your
+job is to check the transcribed plan has one where it should, and if it doesn't, to send a
+`Revise design:` ticket to `amp-architect` rather than add one yourself. Running them (dispatch,
+artifact review, re-dispatch) is yours, as below.
+
 When the user should see something before it's coded, the first wave is a **design ticket**,
-and the build depends on it. Plan one for: a new screen, page or flow; a visual redesign; a
+and the build depends on it. The plan should have one for: a new screen, page or flow; a visual redesign; a
 landing or marketing page; anything where "what should it look like?" has more than one good
 answer; and diagrams or documents the user has to agree with before work starts (an
 architecture sketch, an API shape, a data model).
