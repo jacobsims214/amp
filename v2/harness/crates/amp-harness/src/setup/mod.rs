@@ -432,10 +432,42 @@ pub async fn first_run(conn: &ConnArgs, cwd: Option<&Path>) -> Result<Option<Out
         login: LoginPolicy::Ask,
         no_browser: false,
     };
-    match run(&plan, ui.as_mut()).await {
-        // AMP is unreachable: the chat opens without it and says so (#2178).
-        Err(e) if e.offline => Ok(None),
+    let config = ConfigFile::new(config_path(conn)?);
+    let result = run(&plan, ui.as_mut()).await;
+    first_run_result(result, &config, ui.as_mut())
+}
+
+/// What the chat's first run returns for `run`'s result. AMP unreachable: the chat opens without
+/// it and says so (#2178), and still gets the Context7 table (offline or not, #6694). Any other
+/// error (cancelled, failed) saves nothing.
+fn first_run_result(
+    result: Result<Outcome, CliError>,
+    config: &ConfigFile,
+    ui: &mut dyn Ui,
+) -> Result<Option<Outcome>, CliError> {
+    match result {
+        Err(e) if e.offline => {
+            let mut warnings = Vec::new();
+            context7_step(config, ui, &mut warnings);
+            for w in warnings {
+                ui.say(&format!("warning: {w}"));
+            }
+            Ok(None)
+        }
         other => other.map(Some),
+    }
+}
+
+/// Adds the default Context7 table ([`ensure_context7`]) and says so; a failure is a warning.
+fn context7_step(config: &ConfigFile, ui: &mut dyn Ui, warnings: &mut Vec<String>) {
+    match ensure_context7(config) {
+        Ok(true) => ui.say(&format!(
+            "Added the Context7 docs server as [mcp.{CONTEXT7}] in {} (set `enabled = false` \
+             there to turn it off).",
+            config.path.display()
+        )),
+        Ok(false) => {}
+        Err(e) => warnings.push(format!("could not add [mcp.{CONTEXT7}]: {e}")),
     }
 }
 
@@ -464,19 +496,6 @@ pub async fn run(plan: &Plan, ui: &mut dyn Ui) -> Result<Outcome, CliError> {
     let init = plan.mode == Mode::Init;
     if init && ui.interactive() {
         ui.say("Setting up amp-harness. Press Enter to keep the value in [brackets].");
-    }
-
-    // Context7 (library docs) is on by default for every role, offline or not.
-    match ensure_context7(&config) {
-        Ok(true) => ui.say(&format!(
-            "Added the Context7 docs server as [mcp.{CONTEXT7}] in {} (set `enabled = false` \
-             there to turn it off).",
-            path.display()
-        )),
-        Ok(false) => {}
-        Err(e) => summary
-            .warnings
-            .push(format!("could not add [mcp.{CONTEXT7}]: {e}")),
     }
 
     // 1. Server.
@@ -509,11 +528,17 @@ pub async fn run(plan: &Plan, ui: &mut dyn Ui) -> Result<Outcome, CliError> {
     // 5. Models and keys.
     models_step(plan, ui, &config, &mut summary).await?;
 
+    // Context7 (library docs) is on by default for every role: added only now that setup has
+    // succeeded, so a cancelled or failed setup saves nothing. Whether this run created the file
+    // is taken first: a config made by the Context7 table alone is no reason for the PATH tip.
+    let config_created = !config_existed && config.exists();
+    context7_step(&config, ui, &mut summary.warnings);
+
     // 6. PATH: when this run set something up (not on every chat start).
     let linked_now = project
         .as_ref()
         .is_some_and(|p| plan.mode == Mode::Init || p.linked_now);
-    if (init || server_chosen || linked_now || !config_existed && config.exists())
+    if (init || server_chosen || linked_now || config_created)
         && let Some(hint) = path_hint()
     {
         ui.say(&hint);
@@ -2369,6 +2394,70 @@ mod tests {
             assert!(!ensure_context7(&config).unwrap(), "{name}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{name}");
             assert!(!path.with_extension("toml.bak").exists(), "{name}");
+        }
+    }
+
+    /// Records what setup says; never asked anything.
+    struct SayUi(Vec<String>);
+
+    impl Ui for SayUi {
+        fn interactive(&self) -> bool {
+            true
+        }
+        fn say(&mut self, text: &str) {
+            self.0.push(text.to_owned());
+        }
+        fn ask(&mut self, prompt: &str, _default: Option<&str>) -> Result<String, CliError> {
+            panic!("asked {prompt:?}")
+        }
+        fn secret(&mut self, prompt: &str) -> Result<String, CliError> {
+            panic!("asked for a secret {prompt:?}")
+        }
+    }
+
+    /// #6694: a first run that can't reach AMP still adds `[mcp.context7]` and opens the chat;
+    /// a cancelled or failed one leaves the config as it was (no file when there was none).
+    #[test]
+    fn an_offline_first_run_adds_the_context7_table_and_a_cancelled_one_saves_nothing() {
+        let path = context7_scratch("offline-first-run");
+        let config = ConfigFile::new(path.clone());
+        let mut ui = SayUi(Vec::new());
+        let offline = CliError {
+            offline: true,
+            ..CliError::new("Can't reach AMP")
+        };
+        assert!(
+            first_run_result(Err(offline), &config, &mut ui)
+                .unwrap()
+                .is_none()
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(
+            doc["mcp"]["context7"]["url"].as_str(),
+            Some("https://mcp.context7.com/mcp"),
+            "{text}"
+        );
+        assert!(
+            ui.0.iter()
+                .any(|l| l.contains("Added the Context7 docs server")),
+            "{:?}",
+            ui.0
+        );
+
+        for (name, err) in [
+            ("cancelled", CliError::silent(130)),
+            ("failed", CliError::new("this server needs a login")),
+        ] {
+            let path = context7_scratch(name);
+            let config = ConfigFile::new(path.clone());
+            let mut ui = SayUi(Vec::new());
+            assert!(
+                first_run_result(Err(err), &config, &mut ui).is_err(),
+                "{name}"
+            );
+            assert!(!path.exists(), "{name}: config.toml written");
+            assert!(ui.0.is_empty(), "{name}: {:?}", ui.0);
         }
     }
 
