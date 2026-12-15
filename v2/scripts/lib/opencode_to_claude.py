@@ -90,7 +90,9 @@ DENY_TOOLS = {
     "edit": ["Edit", "Write", "NotebookEdit"],
     "bash": ["Bash", "BashOutput", "KillShell"],
     "webfetch": ["WebFetch", "WebSearch"],
-    "task": ["Task"],
+    # Claude Code renamed its subagent tool Task -> Agent; Task stays a
+    # disallowedTools alias, so list both for old and new Claude Code.
+    "task": ["Agent", "Task"],
     "todowrite": ["TodoWrite"],
 }
 
