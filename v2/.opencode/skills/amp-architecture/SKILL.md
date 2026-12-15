@@ -131,6 +131,69 @@ on the same subject instead of adding a twin. Link it from the plan's Related do
 
 ## 4. Breakdown
 
+Now cut the design into tickets. Every ticket carries out a decision step 3 already made; the
+breakdown adds order and size, never new choices. The board mechanics (creating the tickets,
+`amp_check_plan`, approval, dispatch) are the manager's, from `amp-planning`: your output is
+the ticket tables in the plan doc, and the manager transcribes them as written.
+
+**Order.** Each story follows the same spine, and each step depends on the one before:
+
+    contracts → layer by layer → wiring → review → fix → test → docs → integration PR → human merge
+
+- **Contracts** are the types, schemas, APIs and formats pinned in step 3. They go first, so
+  parallel workers build on a shape that exists instead of guessing at it.
+- **Layer by layer**: model, repo, service, handler, client, UI, each its own ticket.
+  **Wiring** joins the layers once each exists.
+- **Fix** tickets are created by the review when it finds something; plan the slot, not the fix.
+
+**Size.** A ticket is one concern in one file or function.
+- At most **20 minutes** of worker time. This is stricter than `amp-planning`'s 30 on purpose:
+  your estimate is a guess, and the harness timeout is not.
+- Exact `Files touched`: one path per line, no ranges, no "and related files".
+- At most **3 binary acceptance criteria**, each true or false with no interpretation.
+- **No "and", no comma lists in the name.** "Add X and Y" is two tickets. So is
+  "Test (e2e): history replay, paging and reconnect": #6281 bundled five scenarios behind a
+  `scope:` label and ran 63 minutes. If the name needs a list, the list is the split.
+- Can't say the whole outcome in one sentence? Split again (`amp-planning`, "Task sizing").
+
+**Long steps are their own tickets.** A full test suite, a full build, env bring-up and CI
+watching each get a ticket of their own that depends on the implementation tickets.
+Implementation tickets run only the focused check for what they changed: one package's tests,
+one crate's `cargo check`, one `--check` script.
+
+**Every story is checked; every epic lands.**
+- Every story has a **review** ticket, blocked by all of its build tickets.
+- Every story that changes behaviour has a **test** ticket, blocked by the review and its fixes,
+  so it tests the fixed code once. A docs-only story needs review, not test.
+- Every epic ends **final review → integration PR → human merge**. The integration-PR ticket is
+  the only one that opens a PR to the default branch; the merge is a human ticket.
+
+**Serialise shared files.** Two tickets whose `Files touched` share a path never run at once:
+the later one `depends_on` the earlier, across stories and epics too. Pick the order the design
+implies (contract before caller). Map every path before you hand off; `amp-planning`'s
+"File conflict check" is the full rule.
+
+**Choose the agent by the decision, not the file.** A ticket that needs judgment (original
+prose, a rule synthesised from several considerations, a trade-off, a design detail) goes to a
+backend, frontend or designer agent, even when the file is markdown. The docs tier gets only
+literal work with one correct answer: a version string, a config value, a copied structure.
+Review goes to a reviewer, never to the agent that built it.
+
+**The ticket description.** Each ticket in the plan carries its description in the template
+from `amp-planning` ("Description template"), within about 20 lines:
+
+    ## What to do        one goal; the file and symbol; the outcome, not the steps
+    ## Context           why it exists, what it connects to, and the plan doc path
+    ## Files touched     exact paths, one per line
+    ## Acceptance criteria   at most 3, binary
+    ## Gotchas           non-obvious traps only; omit if none
+
+- State intent, not the artifact: required names and exact values literally, the rest as
+  bullets the worker covers in its own words.
+- `Context` links `plans/<slug>.md`, so a worker reads the why there instead of in the ticket.
+- The ticket table row adds what the manager needs: ref, agent, depends_on (by ref) and
+  metadata such as `test_env`.
+
 ## 5. The narrative test
 
 ## 6. Self-critique before handoff
