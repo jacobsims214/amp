@@ -57,6 +57,49 @@ permission:
   webfetch: allow
   todowrite: deny
   question: deny
+  amp_amp_create_project: deny
+  amp_amp_update_project_settings: deny
+  amp_amp_manage_project_teams: deny
+  amp_amp_manage_teams: deny
+  amp_amp_manage_team_members: deny
+  amp_amp_manage_org_members: deny
+  amp_amp_manage_invites: deny
+  amp_amp_create_epic: deny
+  amp_amp_update_epic: deny
+  amp_amp_delete_epic: deny
+  amp_amp_create_story: deny
+  amp_amp_update_story: deny
+  amp_amp_delete_story: deny
+  amp_amp_move_story: deny
+  amp_amp_create_tasks: deny
+  amp_amp_update_task: deny
+  amp_amp_delete_task: deny
+  amp_amp_move_task: deny
+  amp_amp_restore_tasks: deny
+  amp_amp_set_task_dependencies: deny
+  amp_amp_set_task_state: deny
+  amp_amp_set_task_start_at: deny
+  amp_amp_dispatch_task: deny
+  amp_amp_assign_task: deny
+  amp_amp_return_task: deny
+  amp_amp_handover_tasks: deny
+  amp_amp_answer_question: deny
+  amp_amp_approve_plan: deny
+  amp_amp_report_merged: deny
+  amp_amp_submit_request: deny
+  amp_amp_update_request: deny
+  amp_amp_assign_request: deny
+  amp_amp_claim_request: deny
+  amp_amp_handoff_request: deny
+  amp_amp_release_request: deny
+  amp_amp_attach_request: deny
+  amp_amp_comment_request: deny
+  amp_amp_upload_request_file: deny
+  amp_amp_publish_artifact: deny
+  amp_amp_review_artifact: deny
+  amp_amp_keep_artifact: deny
+  amp_amp_design_system_start: deny
+  amp_amp_design_system_publish: deny
 ---
 
 # AMP Architect
