@@ -288,7 +288,7 @@ order:
 | **Decisions already made** | What the person settled, dated and attributed, marked "do not re-ask" |
 | **Design** | The step 3 ADR, the contracts, and the reuse ledger |
 | **How to run this plan** | For the manager: repo, integration branch, the ref (and short sha) the design was read at, delivery policy, the check command per area, facts every dispatch needs |
-| **Ticket tables, one per story** | Columns: ref, agent, depends_on (by ref), what, acceptance criteria. Human tickets listed too, so dependents wait |
+| **Ticket tables, one per story** | Columns: ref, agent, depends_on (by ref), name, acceptance criteria. Human tickets listed too, so dependents wait. Each table is followed by that story's description blocks |
 | **Waves** | Which refs can start together, in dependency order |
 | **Story of the board** | The step 5 narrative |
 | **Gotchas** | Shared traps and the named themes, explained once |
@@ -296,8 +296,25 @@ order:
 | **What done looks like** | What the person can see or do once the epic is merged |
 | **Related docs** | KB paths: the decision doc, contracts, discoveries, architecture docs |
 
-- **The "what" cell** carries the ticket description (step 4 template), so the manager copies it
-  without rewriting.
+- **The table holds no description.** A markdown cell is one line, so a description packed
+  into it puts `Files touched:` mid-line, and `amp_check_plan` flags every agent ticket
+  `missing_files_touched` (it needs the phrase at the start of a line). The dry run for
+  `plans/claude-code-evidence-parity.md` made exactly that mistake.
+- **One `#### <ref>` block per ticket**, under its story's table, holding the full step 4
+  description with each heading on its own line, so the manager copies it verbatim:
+
+      #### skill-sec6
+      ## What to do
+      ...
+      ## Context
+      ...
+      ## Files touched
+      v2/path/one.md
+      ## Acceptance criteria
+      1. ...
+      ## Gotchas
+      ...
+
 - **Refs** are short and stable (`lint-comma`, `skill-sec6`): `depends_on`, the waves and the
   story all name tickets by ref.
 - **Tags** on the plan doc: `plan`, the subsystems, `epic-planning`.
@@ -322,7 +339,7 @@ than one subsystem, one run can't design it all well inside the worker timeout. 
 - In that doc, name **one `Breakdown: <story>` ticket per story**, each assigned to
   `amp-architect` and depending on the Breakdown tickets whose contracts it builds on. The
   manager creates and runs those.
-- **Pass 2, each `Breakdown:` ticket:** adds that story's ticket table, waves, chapter of the
+- **Pass 2, each `Breakdown:` ticket:** adds that story's ticket table and `#### <ref>` blocks, waves, chapter of the
   story of the board and self-critique to the same plan doc, under its story.
 - Every breakdown finishes before any build ticket goes up for approval. This is design first,
   not planning as you go.
