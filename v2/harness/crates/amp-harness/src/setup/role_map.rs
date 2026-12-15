@@ -509,10 +509,6 @@ mod tests {
         all_roles(&cfg)
     }
 
-    /// Grouped roles the shipped models.toml doesn't list yet: they still resolve (inherit mode),
-    /// and the test below holds before and after they are added to the roster.
-    const NOT_YET_SHIPPED: &[&str] = &["architect"];
-
     #[test]
     fn groups_cover_every_shipped_role_once() {
         let shipped = ModelsConfig::from_files(ModelsFile::defaults(), None, "t", &|_| None)
@@ -526,23 +522,15 @@ mod tests {
         let before = grouped.len();
         grouped.dedup();
         assert_eq!(before, grouped.len(), "a role in two groups");
-        for r in &shipped {
-            assert!(
-                grouped.contains(&r.as_str()),
-                "shipped role `{r}` is in no group"
-            );
-        }
-        for r in &grouped {
-            assert!(
-                shipped.iter().any(|s| s == r) || NOT_YET_SHIPPED.contains(r),
-                "grouped role `{r}` is not a shipped role (models.toml)"
-            );
-        }
+        assert_eq!(
+            grouped,
+            shipped.iter().map(String::as_str).collect::<Vec<_>>(),
+            "the groups must name exactly the shipped roles (models.toml)"
+        );
     }
 
     #[test]
     fn the_architect_follows_the_manager_group() {
-        // `all_roles` adds grouped roles, so this holds whether or not models.toml lists it.
         let roles = roles();
         assert!(roles.iter().any(|r| r == "architect"), "{roles:?}");
         assert_eq!(group("manager").unwrap().roles, ["manager", "architect"]);
@@ -595,8 +583,8 @@ mod tests {
             .map(|m| format!("ex/{m}"))
             .to_vec();
         let map = |order: &[&str]| {
-            let pairs = parse_pairs(&order.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-                .unwrap();
+            let pairs =
+                parse_pairs(&order.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
             from_pairs(&pairs, &roles, &resolve, "ex", &models, &BTreeMap::new()).unwrap()
         };
 
