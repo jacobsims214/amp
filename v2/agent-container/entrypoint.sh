@@ -36,6 +36,7 @@
 # | AMP_HARNESS_MODEL        | no   | One `provider/model` for every role (`[models] profile = "inherit"`). |
 # | AMP_HARNESS_ROLE         | no   | The role serve runs (`--role`, default manager). |
 # | AMP_HARNESS_CONFIG_TOML  | no   | Extra config.toml content (providers, roles, ...), appended to the generated file. Must not repeat a table the entrypoint writes (`[server]`; `[models]` with AMP_HARNESS_MODEL). Holds no keys: keys stay in variables. |
+# | (Context7)               | no   | The generated config.toml gets `[mcp.context7]` (`type = "http"`, `url = "https://mcp.context7.com/mcp"`, `roles = ["*"]`) unless AMP_HARNESS_CONFIG_TOML has its own `[mcp.context7]` table, which wins (`enabled = false` in it turns Context7 off). A mounted config.toml is not edited. |
 # | AMP_WEB_URL              | no   | AMP web UI origin for links, when it differs from the MCP URL's origin. |
 # | AMP_CA_FILE              | no   | Extra CA bundle (PEM path inside the container) for AMP. |
 # | AMP_HARNESS_LABEL        | no   | Name shown in AMP's session list (amp-harness reads it directly). |
@@ -333,6 +334,11 @@ else
 fi
 
 # --- Harness config -----------------------------------------------------------------------------
+# Context7 (current library docs) is on for every role by default: the generated config gets an
+# [mcp.context7] table unless AMP_HARNESS_CONFIG_TOML already has one (or a subtable of it), which
+# then wins as is; `[mcp.context7]` with `enabled = false` there turns it off. A mounted config.toml
+# is never edited, so it has Context7 only if it says so.
+context7_table='^[[:space:]]*\[mcp\.(context7|"context7")(\.[^]]*)?\][[:space:]]*(#.*)?$'
 if [ "$mounted_config" = 1 ]; then
 	log "config: using mounted $config_file as is"
 else
@@ -356,6 +362,14 @@ else
 			echo
 			echo '# From AMP_HARNESS_CONFIG_TOML:'
 			printf '%s\n' "$AMP_HARNESS_CONFIG_TOML"
+		fi
+		if ! grep -qE "$context7_table" <<<"${AMP_HARNESS_CONFIG_TOML:-}"; then
+			echo
+			echo '# Context7 by default (an [mcp.context7] table in AMP_HARNESS_CONFIG_TOML replaces this):'
+			echo '[mcp.context7]'
+			echo 'type = "http"'
+			echo 'url = "https://mcp.context7.com/mcp"'
+			echo 'roles = ["*"]'
 		fi
 	} >"$tmp"
 	mv -f "$tmp" "$config_file"
