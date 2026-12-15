@@ -1,6 +1,7 @@
 ┌─ agents ─────────────────────────────────────────────────────────────────────────────────────────────────┐
 │   agent             mode     from     model
-│ › designer          worker   built-in wf/wf-1
+│ › architect         worker   built-in wf/wf-1
+│   designer          worker   built-in wf/wf-1
 │   github-researcher worker   built-in wf/wf-1
 │   github-reviewer   worker   built-in wf/wf-1
 │   kb-curator        worker   built-in wf/wf-1
