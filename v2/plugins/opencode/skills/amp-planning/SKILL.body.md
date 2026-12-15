@@ -385,10 +385,16 @@ Repo web:  #50 build → #51 review → #52 test → #53 PR dev/x → main (depe
 
 ### Plan the whole graph up front — not in installments
 
-Before you dispatch anything, plan every ticket needed to reach the outcome the person asked
-for: every wave, wave check, code review, test and integration ticket, wired with dependencies.
-Don't plan wave 1, dispatch it, and plan the rest later — the person approves the whole path,
-and AMP can only run in parallel what is already on the board.
+The architect's plan doc, and the board you transcribe from it, cover every ticket needed to
+reach the outcome the person asked for: every wave, wave check, code review, test and
+integration ticket, wired with dependencies. That build graph is complete before any build
+ticket is put up for approval or dispatched. Don't transcribe wave 1, dispatch it, and add the
+rest later — the person approves the whole path, and AMP can only run in parallel what is
+already on the board.
+
+The only tickets you dispatch before the build graph exists are the architect's own:
+`Design:`, `Breakdown:` and `Revise design:` (see "Planning starts with the architect"). For big
+work, every `Breakdown:` ticket finishes before any build ticket goes up for approval.
 
 Adding tickets after dispatch is only for:
 - **Review fix tickets** — a wave check or code review found a problem.
