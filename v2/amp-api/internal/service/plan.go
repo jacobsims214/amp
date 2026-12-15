@@ -995,10 +995,25 @@ func checkTicketScope(r *PlanReport, tasks []domain.Task) {
 		r.Issues = append(r.Issues, PlanIssue{
 			Kind: "missing_files_touched", Severity: "warn", TaskIDs: noFiles,
 			Message: fmt.Sprintf("%s no \"Files touched\" section: %s. Without it the worker doesn't know where its scope ends, and parallel tickets editing the same file go unnoticed.",
-				countNoun(len(noFiles), "ticket has", "tickets have"), strings.Join(noFilesNames, "; ")),
+				countNoun(len(noFiles), "ticket has", "tickets have"), listSome(noFilesNames, maxListedTickets)),
 			Fix: "Add a \"## Files touched\" heading to each description listing the files the ticket will change, one path per line, with amp_update_task.",
 		})
 	}
+}
+
+// maxListedTickets is how many ticket names missing_files_touched spells out
+// in its Message. amp_check_plan scans the whole project, so on a project
+// with a legacy backlog the full list would bury every other warning; the
+// issue's TaskIDs still carries every id.
+const maxListedTickets = 10
+
+// listSome joins at most max items with "; ", and says how many it left out:
+// listSome([a b c], 2) is "a; b; and 1 more".
+func listSome(items []string, max int) string {
+	if len(items) <= max {
+		return strings.Join(items, "; ")
+	}
+	return fmt.Sprintf("%s; and %d more", strings.Join(items[:max], "; "), len(items)-max)
 }
 
 // filesTouchedExemptLeads open the names of tickets that aren't expected to

@@ -12,7 +12,9 @@ package service
 //	go test ./internal/service -run 'TestEnv|SharedEnvParallel|MentionsTeardown'
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/simstech/amp-api/internal/domain"
@@ -279,6 +281,59 @@ func TestCheckTicketScopeMissingFilesTouched(t *testing.T) {
 	}
 	if is.Message == "" || is.Fix == "" {
 		t.Errorf("missing_files_touched needs a Message and a Fix: %+v", is)
+	}
+}
+
+// TestCheckTicketScopeCapsMissingFilesNames: on a project with a long
+// backlog of tickets written before the Files touched convention, the
+// missing_files_touched Message names only the first maxListedTickets and
+// counts the rest, while TaskIDs keeps every id.
+func TestCheckTicketScopeCapsMissingFilesNames(t *testing.T) {
+	var tasks []domain.Task
+	var want []int
+	for i := 1; i <= 15; i++ {
+		tk := agentTask(fmt.Sprintf("Legacy ticket %02d", i), "1. done")
+		tk.ID = i
+		tk.Description = "## What to do\nSomething."
+		tasks = append(tasks, tk)
+		want = append(want, i)
+	}
+
+	var r PlanReport
+	checkTicketScope(&r, tasks)
+
+	if len(r.Issues) != 1 || r.Issues[0].Kind != "missing_files_touched" {
+		t.Fatalf("got %+v, want one missing_files_touched issue", r.Issues)
+	}
+	is := r.Issues[0]
+	if !slices.Equal(is.TaskIDs, want) {
+		t.Errorf("task ids = %v, want all 15: %v", is.TaskIDs, want)
+	}
+	if n := strings.Count(is.Message, "Legacy ticket"); n != 10 {
+		t.Errorf("message names %d tickets, want 10: %s", n, is.Message)
+	}
+	if !strings.Contains(is.Message, "and 5 more") {
+		t.Errorf("message should say \"and 5 more\": %s", is.Message)
+	}
+	if strings.Contains(is.Message, "Legacy ticket 11") {
+		t.Errorf("message names a ticket past the cap: %s", is.Message)
+	}
+}
+
+func TestListSome(t *testing.T) {
+	tests := []struct {
+		items []string
+		max   int
+		want  string
+	}{
+		{nil, 2, ""},
+		{[]string{"a", "b"}, 2, "a; b"},
+		{[]string{"a", "b", "c"}, 2, "a; b; and 1 more"},
+	}
+	for _, tt := range tests {
+		if got := listSome(tt.items, tt.max); got != tt.want {
+			t.Errorf("listSome(%v, %d) = %q, want %q", tt.items, tt.max, got, tt.want)
+		}
 	}
 }
 
