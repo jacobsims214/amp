@@ -282,6 +282,67 @@ func TestCheckTicketScopeMissingFilesTouched(t *testing.T) {
 	}
 }
 
+// storyTask is an open agent ticket with an id in a story.
+func storyTask(id, story int, name string) domain.Task {
+	t := agentTask(name, "1. done")
+	t.ID = id
+	t.StoryID = story
+	return t
+}
+
+func TestCheckStoryReview(t *testing.T) {
+	builds := []domain.Task{
+		storyTask(1, 10, "Add the history endpoint"),
+		storyTask(2, 10, "Add the paging param"),
+		storyTask(3, 10, "Test (e2e): history endpoint"),
+	}
+	// Story 20 has one build ticket plus exempt ones: never flagged.
+	single := []domain.Task{
+		storyTask(4, 20, "Add the export button"),
+		storyTask(5, 20, "Design: export dialog"),
+	}
+	done := storyTask(6, 20, "Add the export endpoint")
+	done.State = domain.TaskStateCompleted
+	single = append(single, done)
+
+	tests := []struct {
+		name    string
+		tasks   []domain.Task
+		wantIDs []int // nil: no issue
+	}{
+		{"builds without review are flagged", append(append([]domain.Task{}, builds...), single...), []int{1, 2}},
+		{"Code Review clears it", append(append([]domain.Task{}, builds...), storyTask(7, 10, "Code Review: history endpoint")), nil},
+		{"Wave check clears it", append(append([]domain.Task{}, builds...), storyTask(7, 10, "Wave check: history")), nil},
+		{"review in another story does not", append(append([]domain.Task{}, builds...), storyTask(7, 20, "Code Review: export")), []int{1, 2}},
+		{"one build is not flagged", single, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var r PlanReport
+			checkStoryReview(&r, tc.tasks)
+			if tc.wantIDs == nil {
+				if len(r.Issues) != 0 {
+					t.Fatalf("got issues %+v, want none", r.Issues)
+				}
+				return
+			}
+			if len(r.Issues) != 1 {
+				t.Fatalf("got %d issues, want 1: %+v", len(r.Issues), r.Issues)
+			}
+			is := r.Issues[0]
+			if is.Kind != "story_without_review" || is.Severity != "warn" {
+				t.Errorf("issue = %s/%s, want story_without_review/warn", is.Kind, is.Severity)
+			}
+			if !slices.Equal(is.TaskIDs, tc.wantIDs) {
+				t.Errorf("task ids = %v, want %v", is.TaskIDs, tc.wantIDs)
+			}
+			if is.Message == "" || is.Fix == "" {
+				t.Errorf("story_without_review needs a Message and a Fix: %+v", is)
+			}
+		})
+	}
+}
+
 // envTask is an open agent ticket with an id, acceptance criteria and the
 // tickets it depends on.
 func envTask(id int, ac string, deps ...int) domain.Task {

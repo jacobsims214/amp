@@ -802,6 +802,7 @@ func planGraph(r *PlanReport, tasks []domain.Task, stories []domain.Story) (stuc
 	}
 	checkMergeSteps(r, tasks)
 	checkTicketScope(r, tasks)
+	checkStoryReview(r, tasks)
 
 	// A gate that couples different people's work: its dependencies belong to
 	// two or more people, and so do the tickets waiting on it, so each person's
@@ -1066,7 +1067,14 @@ func isScopeCheckExempt(t domain.Task) bool {
 	if t.State == domain.TaskStateCompleted || t.IsHuman() {
 		return true
 	}
-	name := strings.ToLower(strings.TrimSpace(t.Name))
+	return isReviewName(t.Name)
+}
+
+// isReviewName reports whether a ticket name marks a review or check ticket:
+// it starts with one of scopeExemptPrefixes, its first word is one of
+// scopeExemptLeads, or it says "review and merge".
+func isReviewName(n string) bool {
+	name := strings.ToLower(strings.TrimSpace(n))
 	for _, p := range scopeExemptPrefixes {
 		if strings.HasPrefix(name, p) {
 			return true
@@ -1076,6 +1084,49 @@ func isScopeCheckExempt(t domain.Task) bool {
 		return true
 	}
 	return strings.Contains(name, "review and merge") || strings.Contains(name, "review & merge")
+}
+
+// checkStoryReview warns (story_without_review) about stories with two or
+// more open agent build tickets and no review or check ticket (see
+// isReviewName) to look over them. A build ticket is one checkTicketScope
+// would check (not isScopeCheckExempt) that isn't a test, design, research
+// or similar ticket (not isFilesTouchedExempt). A review ticket counts
+// whatever its state or performer.
+func checkStoryReview(r *PlanReport, tasks []domain.Task) {
+	builds := map[int][]int{}
+	reviewed := map[int]bool{}
+	var order []int
+	for _, t := range tasks {
+		if isReviewName(t.Name) {
+			reviewed[t.StoryID] = true
+			continue
+		}
+		if isScopeCheckExempt(t) || isFilesTouchedExempt(t) {
+			continue
+		}
+		if _, ok := builds[t.StoryID]; !ok {
+			order = append(order, t.StoryID)
+		}
+		builds[t.StoryID] = append(builds[t.StoryID], t.ID)
+	}
+	var ids []int
+	var stories []string
+	for _, sid := range order {
+		if reviewed[sid] || len(builds[sid]) < 2 {
+			continue
+		}
+		ids = append(ids, builds[sid]...)
+		stories = append(stories, fmt.Sprintf("story #%d (%s)", sid, joinIDs(builds[sid])))
+	}
+	if len(stories) == 0 {
+		return
+	}
+	r.Issues = append(r.Issues, PlanIssue{
+		Kind: "story_without_review", Severity: "warn", TaskIDs: ids,
+		Message: fmt.Sprintf("%s two or more build tickets and no review or check ticket: %s. Nobody looks over the combined work before it lands.",
+			countNoun(len(stories), "story has", "stories have"), strings.Join(stories, "; ")),
+		Fix: "Add a \"Code Review: <story>\" (or \"Wave check: …\") ticket to each story with amp_create_tasks, depending on its build tickets.",
+	})
 }
 
 // nameWords splits a lowercased ticket name into words, keeping hyphenated
