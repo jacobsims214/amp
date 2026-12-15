@@ -138,6 +138,13 @@ dependencies in one call, with refs for tickets that don't have IDs yet.
 
 ## Task sizing — the most important rule
 
+These are the rules the architect's plan follows (`amp-architecture`, section 4, which is
+stricter: 20 minutes a ticket, not 30) and the yardstick you check a plan against. You don't
+split a planned ticket: one that fails them is a substantive problem, so it goes back as a
+`Revise design:` ticket naming the ticket and the rule it breaks (see "Planning starts with the
+architect"). Where you write a ticket yourself (a review's fix ticket, a hotfix), it must pass
+them too. "Split" below means what the plan, or your own fix ticket, must do.
+
 ### The one-sentence diff test — check this before anything else
 
 Before writing a ticket, you must be able to state the task's entire outcome in one sentence. If
@@ -758,8 +765,13 @@ If yes to any of these — add the dependency, regardless of which epic or story
 Run `amp_check_plan(project_id)` after creating the tickets and before presenting the plan or
 dispatching anything. When tickets await approval it also returns `approve_url`, the link you
 give the user (see "Stop after presenting"). It reports tickets connected to nothing (`isolated`), too much work that
-can start at once (`wide_start` — usually missing dependencies), and empty stories. Fix what it
-finds, then run it again. Two warnings are for the person, not for you, so don't loop on them:
+can start at once (`wide_start` — usually missing dependencies), and empty stories. Fix the
+mechanical findings yourself, then run it again: an `isolated` ticket or a `wide_start` that
+comes from a `depends_on` you left out in transcribing, an empty story, a wrong assignee. The
+scope warnings (`bundled_concerns`, `oversized_ticket`, `missing_files_touched`,
+`story_without_review`, `story_without_test`) are substantive: don't split, add or rewrite
+tickets for them; they go back to `amp-architect` as a `Revise design:` ticket that lists
+them. Two warnings are for the person, not for you, so don't loop on them:
 `awaiting_approval` (they approve in My work; you can't) and a `no_context` warning that AMP
 couldn't read its KB (an empty KB is NO-GO, and that one you fix with `amp_kb_write`). A warning on `amp_create_tasks` about missing
 dependencies means the same thing: decide now, not after dispatch.
