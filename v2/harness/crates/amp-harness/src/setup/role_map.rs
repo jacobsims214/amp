@@ -583,6 +583,47 @@ mod tests {
     }
 
     #[test]
+    fn a_role_wins_over_its_group_or_all_in_any_order() {
+        // A preset's `[roles]` table comes sorted (`worker-backend` before `workers`, `reviewer`
+        // before `reviewers`), so a later group word must not overwrite an explicit role.
+        let roles = roles();
+        let knows =
+            |p: &str, m: &str| p == "ex" && ["engineer", "orchestrator", "planner-xl"].contains(&m);
+        let ids = vec!["ex".to_owned()];
+        let resolve = |m: &str| model_ref(m, Some("ex"), &knows, &ids);
+        let models: Vec<String> = ["engineer", "orchestrator", "planner-xl"]
+            .map(|m| format!("ex/{m}"))
+            .to_vec();
+        let map = |order: &[&str]| {
+            let pairs = parse_pairs(&order.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .unwrap();
+            from_pairs(&pairs, &roles, &resolve, "ex", &models, &BTreeMap::new()).unwrap()
+        };
+
+        // The role before its group, and after it.
+        for order in [
+            ["worker-backend=planner-xl", "workers=engineer"],
+            ["workers=engineer", "worker-backend=planner-xl"],
+        ] {
+            let a = map(&order);
+            assert_eq!(a.roles["worker-backend"], "ex/planner-xl", "{order:?}");
+            assert_eq!(a.roles["worker-docs"], "ex/engineer", "{order:?}");
+        }
+
+        // `reviewer` is itself a role: it names only the reviewer, `reviewers` the rest.
+        let order = ["reviewer=planner-xl", "reviewers=orchestrator"];
+        let a = map(&order);
+        assert_eq!(a.roles["reviewer"], "ex/planner-xl", "{order:?}");
+        assert_eq!(a.roles["github-reviewer"], "ex/orchestrator", "{order:?}");
+
+        // A role named before `all` keeps its model; `all` sets the default.
+        let order = ["manager=planner-xl", "all=engineer"];
+        let a = map(&order);
+        assert_eq!(a.roles["manager"], "ex/planner-xl", "{order:?}");
+        assert_eq!(a.default, "ex/engineer", "{order:?}");
+    }
+
+    #[test]
     fn names_guess_the_groups() {
         let g = guess(&["engineer".into(), "orchestrator".into()]);
         assert_eq!(g["manager"], "orchestrator");
