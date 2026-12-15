@@ -162,6 +162,8 @@ pub fn default_skills(id: &str, primary: bool) -> &'static [&'static str] {
         "amp-github-reviewer" => &["amp-review", "github-pr-review"],
         "amp-github-researcher" => &["github-research"],
         "amp-kb-curator" => &["amp-kb-curator"],
+        // Designs and breaks down work into a plan doc (decisions/amp-architect-planning.md).
+        "amp-architect" => &["amp-architecture"],
         // Read-only and answers a question; its prompt loads nothing up front.
         "amp-researcher" => &[],
         _ if primary => &[],
@@ -484,4 +486,29 @@ pub fn dispatch_effect(manager: &Role, role: &Role) -> Option<String> {
 
 fn default_task_allows() -> bool {
     Policy::default().evaluate("task", "x").allows()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_skills;
+
+    #[test]
+    fn architect_preloads_the_architecture_skill() {
+        assert_eq!(default_skills("amp-architect", false), ["amp-architecture"]);
+    }
+
+    #[test]
+    fn default_skills_keep_their_existing_mappings() {
+        assert!(default_skills("amp-manager", true).is_empty());
+        assert!(default_skills("amp-researcher", false).is_empty());
+        assert_eq!(
+            default_skills("amp-reviewer", false),
+            ["amp-review", "code-reviewer"]
+        );
+        assert_eq!(
+            default_skills("amp-worker-backend", false),
+            ["amp-execution"]
+        );
+        assert!(default_skills("some-primary", true).is_empty());
+    }
 }
