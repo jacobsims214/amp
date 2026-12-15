@@ -69,6 +69,7 @@ DEFAULT_MODEL = "inherit"
 
 COLOR_MAP = {
     "amp-manager": "blue",
+    "amp-architect": "red",
     "amp-researcher": "cyan",
     "amp-reviewer": "yellow",
     "amp-kb-curator": "cyan",
@@ -82,16 +83,13 @@ COLOR_MAP = {
 }
 
 # Claude Code tools blocked by each opencode `permission: <key>: deny`.
-# Context7 is the MCP form of web access, so it goes wherever WebFetch goes.
+# Context7 is a docs source, not web access: it is allowed for every role,
+# reviewers included, so it is never denied here
+# (KB decisions/amp-architect-planning.md, "Context7 everywhere").
 DENY_TOOLS = {
     "edit": ["Edit", "Write", "NotebookEdit"],
     "bash": ["Bash", "BashOutput", "KillShell"],
-    "webfetch": [
-        "WebFetch",
-        "WebSearch",
-        "mcp__context7__resolve-library-id",
-        "mcp__context7__get-library-docs",
-    ],
+    "webfetch": ["WebFetch", "WebSearch"],
     "task": ["Task"],
     "todowrite": ["TodoWrite"],
 }
