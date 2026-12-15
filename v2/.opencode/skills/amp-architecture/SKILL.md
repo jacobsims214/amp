@@ -191,7 +191,13 @@ steps.
 - Every story that changes behaviour has a **test** ticket, blocked by the review and its fixes,
   so it tests the fixed code once. A docs-only story needs review, not test.
 - Every epic ends **final review → integration PR → human merge**. The integration-PR ticket is
-  the only one that opens a PR to the default branch; the merge is a human ticket.
+  the only one that opens a PR to the default branch; the merge is a human ticket with
+  metadata `merge_for: <the integration-PR ticket's ref>`, or `amp_check_plan` flags it
+  `unlinked_merge_step`.
+- **Every human ticket gets a brief:** a description and acceptance criteria written for the
+  person (what to do, the link, what to check; what done means to them). `amp_create_tasks`
+  refuses a human ticket without them. `amp-planning`'s "People in the loop — human tickets"
+  has the mechanics; don't repeat them here.
 
 **Serialise shared files.** Two tickets whose `Files touched` share a path never run at once:
 the later one `depends_on` the earlier, across stories and epics too. Pick the order the design
@@ -288,7 +294,7 @@ order:
 | **Decisions already made** | What the person settled, dated and attributed, marked "do not re-ask" |
 | **Design** | The step 3 ADR, the contracts, and the reuse ledger |
 | **How to run this plan** | For the manager: repo, integration branch, the ref (and short sha) the design was read at, delivery policy, the check command per area, facts every dispatch needs |
-| **Ticket tables, one per story** | Columns: ref, agent, depends_on (by ref), name, acceptance criteria. Human tickets listed too, so dependents wait. Each table is followed by that story's description blocks |
+| **Ticket tables, one per story** | Columns: ref, agent, depends_on (by ref), name, acceptance criteria. Human tickets listed too, so dependents wait, with real acceptance criteria (never "—"). Each table is followed by that story's description blocks |
 | **Waves** | Which refs can start together, in dependency order |
 | **Story of the board** | The step 5 narrative |
 | **Gotchas** | Shared traps and the named themes, explained once |
@@ -315,6 +321,10 @@ order:
       ## Gotchas
       ...
 
+- **Human tickets get a block too**, written for the person: description and acceptance
+  criteria, no `Files touched`. The human merge block also names its metadata,
+  `merge_for: <integration-PR ref>`. The dry run left both out, which `amp_check_plan` reports
+  as `human_without_brief` and `unlinked_merge_step`.
 - **Refs** are short and stable (`lint-comma`, `skill-sec6`): `depends_on`, the waves and the
   story all name tickets by ref.
 - **Tags** on the plan doc: `plan`, the subsystems, `epic-planning`.
