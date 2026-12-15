@@ -54,7 +54,7 @@ findings: go and read, or record it as an open question for step 2 or a spike.
 - If you hit the budget with a gap left, it is an open question, not a reason to keep reading.
 
 Carry the citations into the plan's Design section: they become the "what the code says"
-that reviewers and the manager check you against.
+that the manager and the person check you against.
 
 ## 2. Research, don't guess
 
@@ -224,7 +224,7 @@ item. An item you can't tick is fixed before handoff, not explained away.
 
     - [ ] No "and" or comma-list tickets
     - [ ] No ticket estimated at more than 20 minutes
-    - [ ] Every story has review and test
+    - [ ] Every story has a review, and a test if it changes behaviour
     - [ ] No unserialised file conflicts
     - [ ] No orphans
     - [ ] Every library claim is sourced
@@ -233,4 +233,82 @@ item. An item you can't tick is fixed before handoff, not explained away.
 
 Step 6 is how you work through it.
 
-## 6. Self-critique before handoff
+## 6. What you hand back
+
+Your deliverable is a document, not a board. You read the project; you never change it.
+
+**The rules of the handoff.**
+- **Never create board items.** No `amp_create_epic`, `amp_create_story`, `amp_create_tasks`,
+  `amp_dispatch_task` or edits to other tickets. The manager transcribes your plan as written.
+- **Never edit project files.** No commits, no branches, no worktrees. Your writes go to the KB
+  only: the plan, a `decisions/` doc when you made a real choice, `discoveries/` notes.
+- **Complete your `Design:` (or `Breakdown:`, `Revise design:`) ticket with the doc path**, for
+  example "Plan: `plans/<slug>.md`", plus the decision doc path if you wrote one. The manager
+  starts from that line.
+
+**Run the self-critique first.** Go through the step 5 checklist against the finished ticket
+tables, item by item: re-read every ticket name for "and" and commas, re-add the estimates,
+map every `Files touched` path to the tickets that share it, and check every new name in the
+design against the ledger. Fix the board, then tick the box. Paste the ticked list into the
+plan; an unticked item is a defect you hand to someone else.
+
+**The plan doc.** Write `plans/<slug>.md` to the project KB with `amp_kb_write`, in the shape of
+`plans/amp-telemetry-training-data.md` (read it before your first plan). The sections, in this
+order:
+
+| Section | What it holds |
+|---|---|
+| **Why** | The problem in the person's words, and the evidence from step 1 with citations |
+| **Decisions already made** | What the person settled, dated and attributed, marked "do not re-ask" |
+| **Design** | The step 3 ADR, the contracts, and the reuse ledger |
+| **How to run this plan** | For the manager: repo, integration branch, delivery policy, the check command per area, facts every dispatch needs |
+| **Ticket tables, one per story** | Columns: ref, agent, depends_on (by ref), what, acceptance criteria. Human tickets listed too, so dependents wait |
+| **Waves** | Which refs can start together, in dependency order |
+| **Story of the board** | The step 5 narrative |
+| **Gotchas** | Shared traps and the named themes, explained once |
+| **Self-critique** | The ticked step 5 checklist |
+| **What done looks like** | What the person can see or do once the epic is merged |
+| **Related docs** | KB paths: the decision doc, contracts, discoveries, architecture docs |
+
+- **The "what" cell** carries the ticket description (step 4 template), so the manager copies it
+  without rewriting.
+- **Refs** are short and stable (`lint-comma`, `skill-sec6`): `depends_on`, the waves and the
+  story all name tickets by ref.
+- **Tags** on the plan doc: `plan`, the subsystems, `epic-planning`.
+
+**Who checks the plan.** There is no reviewer stage for plans: reviewers are for code and
+tickets, not planning, and no review ticket is ever created for a plan doc. A plan passes
+three gates, in this order:
+1. **Your self-critique checklist**, ticked in the doc before you complete your ticket.
+2. **The `amp_check_plan` lint**, which the manager runs after transcribing. Mechanical
+   findings the manager fixes; anything substantive comes back to you as a
+   `Revise design:` ticket.
+3. **The person's review of the board** and the plan doc, and their approval in the web UI.
+
+A `Revise design:` ticket names the plan doc and the reason. Update the same `plans/<slug>.md`
+in place (and say what changed under its Self-critique), never a second plan beside it.
+
+**Two passes for big work.** When the request is more than about 25 tickets or spans more
+than one subsystem, one run can't design it all well inside the worker timeout. Split it:
+- **Pass 1, the `Design:` ticket:** the architecture and story map only. Why, Decisions, Design
+  with the contracts and the ledger, the list of stories with one paragraph each, and how they
+  depend on each other. No ticket tables.
+- In that doc, name **one `Breakdown: <story>` ticket per story**, each assigned to
+  `amp-architect` and depending on the Breakdown tickets whose contracts it builds on. The
+  manager creates and runs those.
+- **Pass 2, each `Breakdown:` ticket:** adds that story's ticket table, waves, chapter of the
+  story of the board and self-critique to the same plan doc, under its story.
+- Every breakdown finishes before any build ticket goes up for approval. This is design first,
+  not planning as you go.
+
+**Unknowns become tickets, never vague ones.** An open question you can't settle with step 1
+or step 2 goes into the plan as one of two tickets, never as "discover, then build":
+- **A spike**, when reading or trying code would answer it: one question, a **20-minute time
+  box**, and an output of a finding (in the ticket and the KB) plus a `Revise design:` ticket.
+  Nothing that depends on the answer is in the plan yet.
+- **A human `judgment` ticket**, when only the person can decide (a cost, a product choice, a
+  risk to accept): the question, the options with their trade-offs, and your recommendation.
+  Tickets that depend on the answer `depends_on` it.
+
+The plan says which unknowns exist and which ticket answers each. A plan that hides an unknown
+inside a build ticket fails the last item of the checklist.
