@@ -89,7 +89,7 @@ minutes and returned to ready at 30 instead of being launched correctly. Update 
 | Component | Contents |
 |---|---|
 | Command | `/amp:manager` — adopt the manager protocol in the main session |
-| Agents | workers (backend/frontend/docs), reviewers, researchers, KB curator |
+| Agents | architect, workers (backend/frontend/docs), reviewers, researchers, KB curator |
 | Skills | AMP protocol (planning, execution, review, KB, MCP reference) plus engineering skills (Go, React, Docker, testing, git, TFE, UI/UX) |
 | MCP | `amp` (board + knowledge base), `context7` (library docs), `chrome-devtools` |
 
