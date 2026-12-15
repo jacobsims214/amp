@@ -103,9 +103,14 @@ ticket that has to decide something is a design gap.
 
 **Contracts and interfaces first.** Pin down every type, API, schema and file format the
 work shares: field names and types, endpoint paths and payloads, table columns, the
-sections of a doc format. Write them into the design, and make them the first tickets in
-the breakdown. No implementation ticket starts before the contract it builds on, so two
-workers in parallel never guess at each other's shapes.
+sections of a doc format. Write them into the design. No implementation ticket starts
+before the contract it builds on, so two workers in parallel never guess at each other's shapes.
+- **A contract written out in full in the plan's Design section is the contract.** Workers
+  read it there; plan no ticket that copies it into another doc (two copies drift).
+- **A contract ticket is only for a contract that is code or a shared file** a worker must
+  create: a type, a schema, a migration, an endpoint stub. Those are the first tickets.
+- **Only tickets that build on a contract depend on its ticket.** A contract ticket does not
+  gate the whole story.
 
 **Extend over rebuild.** Prefer changing the module that already owns the concept to adding
 a parallel one: a new check goes into the existing lint, a new field onto the existing
@@ -144,8 +149,10 @@ the ticket tables in the plan doc, and the manager transcribes them as written.
 
     contracts → layer by layer → wiring → review → fix → test → docs → integration PR → human merge
 
-- **Contracts** are the types, schemas, APIs and formats pinned in step 3. They go first, so
-  parallel workers build on a shape that exists instead of guessing at it.
+- **Contracts** are the types, schemas, APIs and formats pinned in step 3. Those that are code
+  or a shared file go first, so parallel workers build on a shape that exists instead of
+  guessing at it; one pinned in full in the plan needs no ticket. Only the tickets that use a
+  contract depend on its ticket.
 - **Layer by layer**: model, repo, service, handler, client, UI, each its own ticket.
   **Wiring** joins the layers once each exists.
 - **Fix** tickets are created by the review when it finds something; plan the slot, not the fix.
@@ -186,7 +193,13 @@ steps.
 - Every story that changes behaviour has a **test** ticket, blocked by the review and its fixes,
   so it tests the fixed code once. A docs-only story needs review, not test.
 - Every epic ends **final review → integration PR → human merge**. The integration-PR ticket is
-  the only one that opens a PR to the default branch; the merge is a human ticket.
+  the only one that opens a PR to the default branch; the merge is a human ticket with
+  metadata `merge_for: <the integration-PR ticket's ref>`, or `amp_check_plan` flags it
+  `unlinked_merge_step`.
+- **Every human ticket gets a brief:** a description and acceptance criteria written for the
+  person (what to do, the link, what to check; what done means to them). `amp_create_tasks`
+  refuses a human ticket without them. `amp-planning`'s "People in the loop — human tickets"
+  has the mechanics; don't repeat them here.
 
 **Serialise shared files.** Two tickets whose `Files touched` share a path never run at once:
 the later one `depends_on` the earlier, across stories and epics too. Pick the order the design
@@ -283,7 +296,7 @@ order:
 | **Decisions already made** | What the person settled, dated and attributed, marked "do not re-ask" |
 | **Design** | The step 3 ADR, the contracts, and the reuse ledger |
 | **How to run this plan** | For the manager: repo, integration branch, the ref (and short sha) the design was read at, delivery policy, the check command per area, facts every dispatch needs |
-| **Ticket tables, one per story** | Columns: ref, agent, depends_on (by ref), what, acceptance criteria. Human tickets listed too, so dependents wait |
+| **Ticket tables, one per story** | Columns: ref, agent, depends_on (by ref), name, acceptance criteria. Human tickets listed too, so dependents wait, with real acceptance criteria (never "—"). Each table is followed by that story's description blocks |
 | **Waves** | Which refs can start together, in dependency order |
 | **Story of the board** | The step 5 narrative |
 | **Gotchas** | Shared traps and the named themes, explained once |
@@ -291,8 +304,29 @@ order:
 | **What done looks like** | What the person can see or do once the epic is merged |
 | **Related docs** | KB paths: the decision doc, contracts, discoveries, architecture docs |
 
-- **The "what" cell** carries the ticket description (step 4 template), so the manager copies it
-  without rewriting.
+- **The table holds no description.** A markdown cell is one line, so a description packed
+  into it puts `Files touched:` mid-line, and `amp_check_plan` flags every agent ticket
+  `missing_files_touched` (it needs the phrase at the start of a line). The dry run for
+  `plans/claude-code-evidence-parity.md` made exactly that mistake.
+- **One `#### <ref>` block per ticket**, under its story's table, holding the full step 4
+  description with each heading on its own line, so the manager copies it verbatim:
+
+      #### skill-sec6
+      ## What to do
+      ...
+      ## Context
+      ...
+      ## Files touched
+      v2/path/one.md
+      ## Acceptance criteria
+      1. ...
+      ## Gotchas
+      ...
+
+- **Human tickets get a block too**, written for the person: description and acceptance
+  criteria, no `Files touched`. The human merge block also names its metadata,
+  `merge_for: <integration-PR ref>`. The dry run left both out, which `amp_check_plan` reports
+  as `human_without_brief` and `unlinked_merge_step`.
 - **Refs** are short and stable (`lint-comma`, `skill-sec6`): `depends_on`, the waves and the
   story all name tickets by ref.
 - **Tags** on the plan doc: `plan`, the subsystems, `epic-planning`.
@@ -317,7 +351,7 @@ than one subsystem, one run can't design it all well inside the worker timeout. 
 - In that doc, name **one `Breakdown: <story>` ticket per story**, each assigned to
   `amp-architect` and depending on the Breakdown tickets whose contracts it builds on. The
   manager creates and runs those.
-- **Pass 2, each `Breakdown:` ticket:** adds that story's ticket table, waves, chapter of the
+- **Pass 2, each `Breakdown:` ticket:** adds that story's ticket table and `#### <ref>` blocks, waves, chapter of the
   story of the board and self-critique to the same plan doc, under its story.
 - Every breakdown finishes before any build ticket goes up for approval. This is design first,
   not planning as you go.

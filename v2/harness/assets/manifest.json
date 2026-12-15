@@ -1,7 +1,7 @@
 {
  "generated_by": "v2/scripts/build-harness-assets.sh — do not edit; edit v2/.opencode or v2/scripts/lib/harness_overrides.yaml",
  "source": "v2/.opencode",
- "source_sha256": "bf516cd8c22cd5c5f64a1213da7e2b7294980cf7c2a623fb960dac6de14ac8f2",
+ "source_sha256": "6f10548249006096f12a82e50c2b8be199c9360749c505f70cae2858bad557c0",
  "default_agent": "amp-manager",
  "excluded_skills": [
   "amp-agent-builder"
