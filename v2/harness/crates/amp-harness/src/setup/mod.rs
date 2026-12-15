@@ -466,6 +466,19 @@ pub async fn run(plan: &Plan, ui: &mut dyn Ui) -> Result<Outcome, CliError> {
         ui.say("Setting up amp-harness. Press Enter to keep the value in [brackets].");
     }
 
+    // Context7 (library docs) is on by default for every role, offline or not.
+    match ensure_context7(&config) {
+        Ok(true) => ui.say(&format!(
+            "Added the Context7 docs server as [mcp.{CONTEXT7}] in {} (set `enabled = false` \
+             there to turn it off).",
+            path.display()
+        )),
+        Ok(false) => {}
+        Err(e) => summary
+            .warnings
+            .push(format!("could not add [mcp.{CONTEXT7}]: {e}")),
+    }
+
     // 1. Server.
     let (client, settings, server_chosen) = server_step(plan, ui, &config).await?;
     summary.server = settings.url.clone();
@@ -523,6 +536,42 @@ pub async fn run(plan: &Plan, ui: &mut dyn Ui) -> Result<Outcome, CliError> {
         (false, false) => None,
     };
     Ok(Outcome { prefill, summary })
+}
+
+/// The default Context7 docs server's `[mcp.<name>]` name and endpoint.
+const CONTEXT7: &str = "context7";
+const CONTEXT7_URL: &str = "https://mcp.context7.com/mcp";
+
+/// Adds `[mcp.context7]` (http, every role) to the user config.toml when it has no
+/// `mcp.context7` table. Any table already there is the person's, `enabled = false` alone
+/// included (that is them switching it off), and so is a file that doesn't parse: those are left
+/// as they are. Returns whether the table was written.
+pub(crate) fn ensure_context7(config: &ConfigFile) -> Result<bool, String> {
+    let section = format!("mcp.{CONTEXT7}");
+    if let Some(text) = config.text()? {
+        let Ok(doc) = toml::from_str::<toml::Table>(&text) else {
+            return Ok(false);
+        };
+        if doc
+            .get("mcp")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|mcp| mcp.contains_key(CONTEXT7))
+        {
+            return Ok(false);
+        }
+    }
+    let mut value = toml::Table::new();
+    value.insert("type".into(), "http".into());
+    value.insert("url".into(), CONTEXT7_URL.into());
+    value.insert("roles".into(), toml::Value::Array(vec!["*".into()]));
+    let block = preset::noted_mcp_block(
+        CONTEXT7,
+        &toml::Value::Table(value),
+        "# Library docs for every role (added by setup). `enabled = false` turns it off.",
+    )
+    .map_err(|e| e.to_string())?;
+    config.replace_tables(&section, Some(&block), &preset::mcp_server_loads(CONTEXT7))?;
+    Ok(true)
 }
 
 /// Picks the server, connects, and logs in when the server wants it. Returns whether the server
@@ -2254,6 +2303,74 @@ fn path_hint() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context7_scratch(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-scratch/setup-context7")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    /// #6646: a fresh config (no file, or one without the table) gets `[mcp.context7]`, and it
+    /// loads as an http server for every role.
+    #[test]
+    fn a_fresh_config_gets_the_context7_table() {
+        for (name, before) in [
+            ("none", None),
+            (
+                "other",
+                Some("[server]\nurl = \"https://amp.example.com/mcp\"\n"),
+            ),
+        ] {
+            let path = context7_scratch(name);
+            if let Some(text) = before {
+                std::fs::write(&path, text).unwrap();
+            }
+            let config = ConfigFile::new(path.clone());
+            assert!(ensure_context7(&config).unwrap(), "{name}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let doc: toml::Table = toml::from_str(&text).unwrap();
+            let t = &doc["mcp"]["context7"];
+            assert_eq!(t["type"].as_str(), Some("http"), "{text}");
+            assert_eq!(t["url"].as_str(), Some("https://mcp.context7.com/mcp"));
+            assert_eq!(
+                t["roles"].as_array().unwrap(),
+                &vec![toml::Value::from("*")]
+            );
+            if before.is_some() {
+                assert_eq!(
+                    doc["server"]["url"].as_str(),
+                    Some("https://amp.example.com/mcp")
+                );
+            }
+            assert!(preset::mcp_server_loads("context7")(&text).is_ok());
+            // Running again (every chat start) changes nothing.
+            assert!(!ensure_context7(&config).unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    /// #6646: an existing `[mcp.context7]`, `enabled = false` alone included, is left as is.
+    #[test]
+    fn an_existing_context7_table_is_untouched() {
+        for (name, before) in [
+            ("off", "[mcp.context7]\nenabled = false\n"),
+            (
+                "mine",
+                "# mine\n[mcp.context7]\ntype = \"http\"\nurl = \"https://docs.example.com/mcp\"\nroles = [\"manager\"]\n",
+            ),
+            ("inline", "[mcp]\ncontext7 = { enabled = false }\n"),
+        ] {
+            let path = context7_scratch(name);
+            std::fs::write(&path, before).unwrap();
+            let config = ConfigFile::new(path.clone());
+            assert!(!ensure_context7(&config).unwrap(), "{name}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{name}");
+            assert!(!path.with_extension("toml.bak").exists(), "{name}");
+        }
+    }
 
     /// #2214: one message with the next command; the platform error only with --verbose.
     #[test]
