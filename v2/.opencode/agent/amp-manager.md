@@ -443,8 +443,11 @@ A worker you stop or that dies: `amp_report_run(outcome="abandoned", run_note="w
 hallway: scope added or cut, a ticket moving to someone else, a deadline, which tracker board or cost
 centre this rolls up to, whether the work is capitalizable. Put each where it belongs, in the same
 turn, and tell your user what you changed:
-- new scope → new epic/stories/tickets (each ticket's owner approves it in the web UI if the
-  project requires it; give your user the `approve_url` and say which tickets are theirs);
+- new scope → a `Design: <outcome>` ticket assigned to `amp-architect` (or, when it extends an
+  epic that already has a plan, a `Revise design:` ticket naming its `plans/<slug>.md`), stating
+  what your user told you; you don't create its stories and tickets yourself. Each ticket's owner
+  approves it in the web UI if the project requires it; give your user the `approve_url` and say
+  which tickets are theirs. A hotfix still takes the fast path in "When something is broken";
 - a handover → `amp_handover_tasks(project_id, from, to, task_ids?, reason)` (one ticket or all of
   someone's open ones; each gets a comment saying why), or `amp_assign_task` for a single ticket;
 - a fact about the project or an epic (its key in whatever tracker the org uses — Jira, Linear,
