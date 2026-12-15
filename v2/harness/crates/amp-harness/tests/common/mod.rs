@@ -765,6 +765,16 @@ pub fn workdir(name: &str, marker: Option<i64>) -> PathBuf {
     dir
 }
 
+/// Writes the person's Context7 off switch (`[mcp.context7]` with `enabled = false`) into the
+/// workdir's user config.toml, before the first run. Setup leaves a table that is already there
+/// alone, so a test that asserts nothing leaves the machine (or a quiet first run) does not get
+/// the default https://mcp.context7.com server or its one-time notice (#6695).
+pub fn context7_off(dir: &Path) {
+    let path = dir.join("home/.config/amp-harness/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "[mcp.context7]\nenabled = false\n").unwrap();
+}
+
 pub struct Output {
     pub code: i32,
     pub stdout: String,

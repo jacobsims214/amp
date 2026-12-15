@@ -17,7 +17,7 @@ mod common;
 use std::{path::Path, process::Stdio, time::Duration};
 
 use common::{
-    MockAmp, Output,
+    MockAmp, Output, context7_off,
     provider::{
         MockProvider, ProviderState, ProxyGuard, files_containing, spawn_provider,
         spawn_proxy_guard,
@@ -206,6 +206,7 @@ async fn the_first_run_sets_up_an_own_endpoint_and_maps_models_to_roles() {
     let amp = spawn(MockAmp::new(), None).await;
     let endpoint = example_endpoint(None).await;
     let dir = workdir("enterprise-first-run", None);
+    context7_off(&dir);
     let env = Env::new(&dir, &guard)
         .var("AMP_HARNESS_PROMPTS", "stdin")
         .var("AMP_MCP_URL", amp.url.clone());
@@ -377,6 +378,7 @@ async fn keychain_off_setup_names_the_variable_for_a_secret_header_it_cannot_kee
     })
     .await;
     let dir = workdir("enterprise-setup-no-keychain-header", None);
+    context7_off(&dir);
     let env = Env::new(&dir, &guard)
         .var("AMP_HARNESS_PROMPTS", "stdin")
         .var("AMP_MCP_URL", amp.url.clone())
@@ -851,6 +853,7 @@ async fn the_example_preset_works_end_to_end() {
     let amp = spawn(MockAmp::new(), None).await;
     let endpoint = example_endpoint(Some(KEY)).await;
     let dir = workdir("enterprise-preset-file", None);
+    context7_off(&dir);
     assert!(EXAMPLE_PRESET.contains("https://api.example.com/v1"));
     assert!(EXAMPLE_PRESET.contains("models = [\"engineer\", \"orchestrator\"]"));
     let preset = EXAMPLE_PRESET
