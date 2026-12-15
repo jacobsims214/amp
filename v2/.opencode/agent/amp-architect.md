@@ -8,6 +8,7 @@ temperature: 0.2
 steps: 1000
 permission:
   edit: deny
+  task: deny
   bash:
     "*": deny
     "git status *": allow
