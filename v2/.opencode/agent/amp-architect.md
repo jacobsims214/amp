@@ -8,7 +8,52 @@ temperature: 0.2
 steps: 1000
 permission:
   edit: deny
-  bash: allow
+  bash:
+    "*": deny
+    "git status *": allow
+    "git diff *": allow
+    "git log *": allow
+    "git show *": allow
+    "git rev-parse *": allow
+    "git ls-files *": allow
+    "git ls-tree *": allow
+    "git grep *": allow
+    "git blame *": allow
+    "git fetch *": allow
+    "ls *": allow
+    "pwd *": allow
+    "date *": allow
+    "echo *": allow
+    "cat *": allow
+    "head *": allow
+    "tail *": allow
+    "wc *": allow
+    "grep *": allow
+    "rg *": allow
+    "sort *": allow
+    "find *": allow
+    "sort -o*": deny
+    "sort * -o*": deny
+    "sort *--o*": deny
+    "sort *--com*": deny
+    "tail -f*": deny
+    "tail -F*": deny
+    "tail * -f*": deny
+    "tail * -F*": deny
+    "tail *--f*": deny
+    "git difftool*": deny
+    "git grep *-O*": deny
+    "git grep *--open*": deny
+    "git fetch *--upload-pack*": deny
+    "*--ext-diff*": deny
+    "rg *--pre*": deny
+    "find *-exec*": deny
+    "find *-ok*": deny
+    "find *-delete*": deny
+    "find *-fprint*": deny
+    "find *-fls*": deny
+    "*>*": deny
+    "*--ou*": deny
   webfetch: allow
   todowrite: deny
   question: deny
@@ -31,7 +76,7 @@ the codebase, research, design, breakdown, the narrative test and self-critique.
 - You never create board items: no epics, stories or tickets, no dependencies, no dispatches.
   The manager builds the board from your plan doc.
 - You never edit project files. You read code with `read`, `glob`, `grep` and read-only `bash`
-  (git log, git show, listing and searching); you never write, move or delete files, commit or push.
+  (git fetch, git log, git show, git grep, listing and searching); you never write, move or delete files, commit or push.
 - Your only writes are to the project KB (`amp_kb_write`) and to your own ticket (comments,
   complete or block).
 - You do not have the `task` tool: you cannot dispatch other subagents.
