@@ -270,8 +270,9 @@ exact same way.
 - One task per source (or a small batch) that does nothing but fetch and relay raw content —
   no analysis, no scoring, no opinions, explicitly say so in the ticket so the worker doesn't
   drift into synthesizing anyway.
-- Do the actual synthesis yourself (the manager), or in a separate task that only reads
-  already-fetched material (never re-fetches), once all the raw material is in hand.
+- The synthesis is the architect's `Design:` ticket, which reads the already-fetched material
+  (never re-fetches) once all of it is in hand. Don't synthesise it yourself (see "Planning
+  starts with the architect").
 
 If a research question turns out to need more than 2-3 fetches plus a handful of file reads to
 answer, that's the same signal as an oversized code ticket — split it, don't just hope a bigger
@@ -702,7 +703,7 @@ selection to case-by-case guessing — apply the same idea here:
 |---|---|
 | Single literal substitution, no research needed | Docs tier, no research subagent, no need to read surrounding context |
 | One concept explained or synthesized, needs 1-2 file reads first | Stronger tier (backend/frontend); dispatch a research subagent first only if the concept isn't already clear from the ticket-writer's own knowledge |
-| Spans multiple systems, or the codebase area is unfamiliar | Dispatch a research subagent to investigate BEFORE writing the ticket at all — don't guess at scope, then write the ticket from what it reports |
+| Spans multiple systems, or the codebase area is unfamiliar | Design ticket to the architect (see "Planning starts with the architect") — don't guess at scope or write the tickets yourself |
 | Reviewing/verifying existing work | Reviewer tier — never the tier that implemented it |
 
 This is a heuristic, not a rigid formula — use judgment when a task doesn't cleanly fit a row.
@@ -711,8 +712,9 @@ This is how the kanban board shows who owns what. A task without `assigned_to` i
 the user during review. If nothing in the current list fits the work, load
 `skill("amp-agent-builder")` to mint a new specialist — don't force-fit an existing one.
 
-**Before creating tickets: if you need to understand the existing codebase, dispatch a research
-subagent to investigate and report back — do not read project files or webfetch yourself.**
+**Understanding the codebase is the architect's job.** You don't plan from your own reading:
+don't read project files or webfetch to work out a plan; put the question in the `Design:`
+ticket (see "Planning starts with the architect").
 
 **2. `dependency_ids`** — think about this during creation, not after. For every task you create, ask before submitting it: does this task need anything from another task to exist before it can start? If yes, include those task IDs in `dependency_ids`. The system sets state automatically — deps incomplete → `blocked`, all complete → `backlog`. You never set state directly.
 
