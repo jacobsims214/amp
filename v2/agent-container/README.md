@@ -215,7 +215,7 @@ truth. A missing or invalid required value fails the start with every problem li
 | AMP_HARNESS_MODEL        | no   | One `provider/model` for every role (`[models] profile = "inherit"`). |
 | AMP_HARNESS_ROLE         | no   | The role serve runs (`--role`, default manager). |
 | AMP_HARNESS_CONFIG_TOML  | no   | Extra config.toml content (providers, roles, ...), appended to the generated file. Must not repeat a table the entrypoint writes (`[server]`; `[models]` with AMP_HARNESS_MODEL). Holds no keys: keys stay in variables. |
-| (Context7)               | no   | The generated config.toml gets `[mcp.context7]` (`type = "http"`, `url = "https://mcp.context7.com/mcp"`, `roles = ["*"]`) unless AMP_HARNESS_CONFIG_TOML has its own `[mcp.context7]` table, which wins (`enabled = false` in it turns Context7 off). A mounted config.toml is not edited. |
+| (Context7)               | no   | The generated config.toml gets `[mcp.context7]` (`type = "http"`, `url = "https://mcp.context7.com/mcp"`, `roles = ["*"]`) unless AMP_HARNESS_CONFIG_TOML declares `mcp.context7` itself (a `[mcp.context7]` table, `context7 = { ... }` under `[mcp]`, or dotted `mcp.context7.*` keys), which wins (`enabled = false` in it turns Context7 off). A mounted config.toml is not edited. |
 | AMP_WEB_URL              | no   | AMP web UI origin for links, when it differs from the MCP URL's origin. |
 | AMP_CA_FILE              | no   | Extra CA bundle (PEM path inside the container) for AMP. |
 | AMP_HARNESS_LABEL        | no   | Name shown in AMP's session list (amp-harness reads it directly). |

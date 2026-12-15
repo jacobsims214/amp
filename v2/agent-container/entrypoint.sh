@@ -36,7 +36,7 @@
 # | AMP_HARNESS_MODEL        | no   | One `provider/model` for every role (`[models] profile = "inherit"`). |
 # | AMP_HARNESS_ROLE         | no   | The role serve runs (`--role`, default manager). |
 # | AMP_HARNESS_CONFIG_TOML  | no   | Extra config.toml content (providers, roles, ...), appended to the generated file. Must not repeat a table the entrypoint writes (`[server]`; `[models]` with AMP_HARNESS_MODEL). Holds no keys: keys stay in variables. |
-# | (Context7)               | no   | The generated config.toml gets `[mcp.context7]` (`type = "http"`, `url = "https://mcp.context7.com/mcp"`, `roles = ["*"]`) unless AMP_HARNESS_CONFIG_TOML has its own `[mcp.context7]` table, which wins (`enabled = false` in it turns Context7 off). A mounted config.toml is not edited. |
+# | (Context7)               | no   | The generated config.toml gets `[mcp.context7]` (`type = "http"`, `url = "https://mcp.context7.com/mcp"`, `roles = ["*"]`) unless AMP_HARNESS_CONFIG_TOML declares `mcp.context7` itself (a `[mcp.context7]` table, `context7 = { ... }` under `[mcp]`, or dotted `mcp.context7.*` keys), which wins (`enabled = false` in it turns Context7 off). A mounted config.toml is not edited. |
 # | AMP_WEB_URL              | no   | AMP web UI origin for links, when it differs from the MCP URL's origin. |
 # | AMP_CA_FILE              | no   | Extra CA bundle (PEM path inside the container) for AMP. |
 # | AMP_HARNESS_LABEL        | no   | Name shown in AMP's session list (amp-harness reads it directly). |
@@ -335,10 +335,16 @@ fi
 
 # --- Harness config -----------------------------------------------------------------------------
 # Context7 (current library docs) is on for every role by default: the generated config gets an
-# [mcp.context7] table unless AMP_HARNESS_CONFIG_TOML already has one (or a subtable of it), which
-# then wins as is; `[mcp.context7]` with `enabled = false` there turns it off. A mounted config.toml
-# is never edited, so it has Context7 only if it says so.
-context7_table='^[[:space:]]*\[mcp\.(context7|"context7")(\.[^]]*)?\][[:space:]]*(#.*)?$'
+# [mcp.context7] table unless AMP_HARNESS_CONFIG_TOML already declares one, which then wins as is
+# (`enabled = false` in it turns Context7 off). Any TOML spelling counts as declared: a header
+# (`[mcp.context7]`, `[ mcp.'context7' ]`, `[mcp."context7".headers]`), an inline table under
+# [mcp] (`context7 = { enabled = false }`) or a dotted key (`mcp.context7.enabled = false`).
+# The match is deliberately broad: a false positive only means no default block, while a miss
+# declares the table twice and the config no longer parses. A mounted config.toml is never edited,
+# so it has Context7 only if it says so.
+context7_header='^[[:space:]]*\[[[:space:]]*mcp[[:space:]]*\.[[:space:]]*(context7|"context7"|'"'"'context7'"'"')[[:space:]]*(\.[^]]*)?\]'
+context7_key='(^|[{,[:space:]])(mcp[[:space:]]*\.[[:space:]]*)?["'"'"']?context7["'"'"']?[[:space:]]*(\.|=)'
+context7_table="$context7_header|$context7_key"
 if [ "$mounted_config" = 1 ]; then
 	log "config: using mounted $config_file as is"
 else
@@ -365,7 +371,7 @@ else
 		fi
 		if ! grep -qE "$context7_table" <<<"${AMP_HARNESS_CONFIG_TOML:-}"; then
 			echo
-			echo '# Context7 by default (an [mcp.context7] table in AMP_HARNESS_CONFIG_TOML replaces this):'
+			echo '# Context7 by default (declaring mcp.context7 in AMP_HARNESS_CONFIG_TOML replaces this):'
 			echo '[mcp.context7]'
 			echo 'type = "http"'
 			echo 'url = "https://mcp.context7.com/mcp"'
