@@ -22,9 +22,15 @@ thing today?** You are extending a system, not starting one.
 1. `amp_kb_search` the request's key terms. Read the hits with `amp_kb_get`.
 2. Read every relevant doc under `decisions/`. Those are constraints already settled
    (upgrade paths, naming, ship order): your design obeys them or says why it must change one.
-3. Then the code: `grep`/`rg` for the nouns of the request, `Read` the files they lead to,
-   and `git log --oneline -- <path>` (or `git log -S <symbol>`) to see how and why the nearest
-   code got its shape.
+3. Pick the revision. Run `git fetch origin`, then take the base: the epic or story
+   `integration_branch` metadata if it has one, otherwise the default branch. Read code at
+   `origin/<base>`, not the local working tree: your checkout is usually the person's main
+   checkout and misses unmerged work on the integration branch. Never check out or switch
+   branches; you change no project files.
+4. Then the code at that ref: `git grep <term> origin/<base>` for the nouns of the request,
+   `git show origin/<base>:<path>` for the files they lead to, and
+   `git log --oneline origin/<base> -- <path>` (or `git log -S <symbol> origin/<base>`) to see
+   how and why the nearest code got its shape.
 
 **What to find.**
 - **The closest existing analog.** The feature, endpoint, skill, table or command that already
@@ -36,8 +42,9 @@ thing today?** You are extending a system, not starting one.
 - **The edges.** Callers and consumers of what you will change, and generated output that must
   be regenerated instead of hand-edited.
 
-**Evidence rule.** Every finding cites `file:line` (or a KB path, or a commit sha). Write it
-down as you go, for example:
+**Evidence rule.** Every finding cites `file:line` at `origin/<base>` (or a KB path, or a
+commit sha). Record that ref and its short sha once in the plan, under How to run this plan.
+Write findings down as you go, for example:
 
     Closest analog: checkTicketScope, v2/amp-api/internal/service/plan.go:952
     Convention: lint findings are warn, never NO-GO (KB decisions/amp-architect-planning.md)
@@ -261,7 +268,7 @@ order:
 | **Why** | The problem in the person's words, and the evidence from step 1 with citations |
 | **Decisions already made** | What the person settled, dated and attributed, marked "do not re-ask" |
 | **Design** | The step 3 ADR, the contracts, and the reuse ledger |
-| **How to run this plan** | For the manager: repo, integration branch, delivery policy, the check command per area, facts every dispatch needs |
+| **How to run this plan** | For the manager: repo, integration branch, the ref (and short sha) the design was read at, delivery policy, the check command per area, facts every dispatch needs |
 | **Ticket tables, one per story** | Columns: ref, agent, depends_on (by ref), what, acceptance criteria. Human tickets listed too, so dependents wait |
 | **Waves** | Which refs can start together, in dependency order |
 | **Story of the board** | The step 5 narrative |
