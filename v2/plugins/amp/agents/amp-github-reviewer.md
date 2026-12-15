@@ -3,7 +3,7 @@ name: amp-github-reviewer
 description: GitHub PR reviewer — uses gh CLI, jq, delta, git to fetch PR diffs, do full in-depth code reviews, post line-level review comments, approve or request changes. Dispatched by the manager to review a specific PR.
 model: inherit
 color: yellow
-disallowedTools: ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "mcp__context7__resolve-library-id", "mcp__context7__get-library-docs"]
+disallowedTools: ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]
 maxTurns: 1000
 skills: ["github-pr-review", "amp-execution"]
 ---

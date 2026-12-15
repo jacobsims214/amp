@@ -3,7 +3,7 @@ name: amp-researcher
 description: Read-only researcher — investigates and reports, never edits files. Dispatched by the manager to answer a question before planning.
 model: inherit
 color: cyan
-disallowedTools: ["Edit", "Write", "NotebookEdit", "TodoWrite"]
+disallowedTools: ["Edit", "Write", "NotebookEdit", "TodoWrite", "mcp__plugin_amp_amp__amp_kb_write", "mcp__plugin_amp_amp__amp_kb_delete", "mcp__plugin_amp_amp__amp_kb_annotate"]
 maxTurns: 1000
 ---
 
@@ -41,5 +41,3 @@ When researching a technology or library:
 1. Search AMP KB first: amp_kb_search(project_id, query)
 2. If not found, query Context7 MCP tools
 3. As last resort, use WebFetch
-
-After finding useful information, persist it into the AMP KB: use amp_kb_write to create a doc so future agents find it cached. Include the source URL as a reference so agents can verify freshness.

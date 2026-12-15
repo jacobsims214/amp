@@ -30,8 +30,12 @@ Existing architecture docs and past decisions should shape your plan. Load `amp-
 
 ### Step one: check the project's shared dev environment
 
+The architect plans the env ticket (`amp-architecture` section 4, "One shared dev env, planned
+first"); your job is to check the transcribed plan has it when it should, and if it doesn't, to
+send a `Revise design:` ticket to `amp-architect` rather than add one yourself.
+
 If any of the work needs the app or its services running (UI checks, e2e, integration tests,
-manual verification), answer this before you plan anything else: **does the project have a
+manual verification), answer this before you approve anything: **does the project have a
 shared local dev environment?** The convention (set by the `local-dev-env-setup` skill) is:
 
 - a `compose.dev.yaml` at the repo root, and
@@ -42,13 +46,14 @@ Check both: `ls compose.dev.yaml` and
 `amp_kb_get(project_id=PROJECT_ID, path="how-to/local-dev-environment.md")` (a not-found error
 means the doc doesn't exist; don't detect it with a search).
 
-- **Both exist and cover this work** → plan against it. Name the env in the tickets that use it
-  (point them at the how-to doc) and tell those workers to load `skill("local-dev-env-usage")`.
+- **Both exist and cover this work** → the plan's tickets should name the env (point at the
+  how-to doc) and tell those workers to load `skill("local-dev-env-usage")`.
 - **Missing, or stale for this work** (a service, port, seed or dependency this work needs isn't
-  in it) → plan **one env ticket first**: assigned to the backend worker, which loads
+  in it) → the plan must open with **one env ticket**: assigned to the backend worker, which loads
   `skill("local-dev-env-setup")`; its outcome is the compose file plus the KB how-to (or the
   specific change to them). Every ticket that needs a running env `depends_on` it. One ticket,
-  not one per story or per worker.
+  not one per story or per worker. If the plan lacks it, or has several, that's a
+  `Revise design:` ticket naming what's missing, not a ticket you add.
 
 The rule behind this: **no ticket ever stands up its own environment.** Each worker building its
 own docker env per ticket wastes time, collides on ports, volumes and names, and tests something
@@ -64,6 +69,46 @@ Plan verification against the env too:
 ### Record the user's decisions before you create tickets
 
 When you ask the user design questions and they answer (stack, repo layout, auth, tenancy, scope), write the answers to the project KB before building the board — one doc per decision under `decisions/` (e.g. `decisions/001-monorepo.md`): what was decided, why, and the date. Update `architecture/project-overview.md` if the answers change it. Tickets reference these docs instead of repeating them. A decision that only lives in your context is gone at the next session and invisible to the other engineers on the project.
+
+---
+
+## Planning starts with the architect
+
+You don't design the plan; `amp-architect` does (its `amp-architecture` skill, section 6, is the
+other side of this handoff). The flow, in order:
+
+1. **Design ticket.** Create the epic, a Design story in it, and one `Design: <outcome>` ticket
+   assigned to `amp-architect`: the outcome your user asked for and everything they told you.
+   Run `amp_check_plan`, give your user the `approve_url`, and run it once approved.
+2. **Plan doc.** The architect completes its ticket with the doc path ("Plan: `plans/<slug>.md`").
+   Read that doc from the project KB; it holds the ticket tables, waves and "How to run this plan".
+3. **Transcribe it as written.** Epics, stories and tickets exactly as the tables say: names,
+   agents, descriptions, acceptance criteria, `depends_on` by ref. Don't add, merge, split or
+   redesign. If the plan is wrong, create a `Revise design: <reason>` ticket for `amp-architect`
+   naming the doc; it updates the same `plans/<slug>.md` in place.
+4. **`amp_check_plan`** on the transcribed board. Fix mechanical findings yourself; anything
+   substantive goes back as a `Revise design:` ticket.
+5. **Approval.** Give your user the `approve_url` and which tickets are theirs, and stop (see
+   "Stop after presenting"). No build ticket is dispatched before then.
+
+**Two passes for big work** (more than about 25 tickets, or more than one subsystem). The
+`Design:` ticket returns the architecture and story map only, naming one `Breakdown: <story>`
+ticket per story for `amp-architect`, with their dependencies. Create and run those; each adds
+its story's ticket table to the same plan doc. Transcribe and present for approval only once
+**every** Breakdown ticket is done: no build ticket goes up for approval while any is open.
+
+**Unknowns** come back as tickets, never vague ones: a spike (one question, a **20-minute time
+box**, output a finding plus a `Revise design:` ticket) or a human `judgment` ticket. Transcribe
+them like any other ticket.
+
+**No reviewer stage for plans** (decided in #6641). Never create a "Review plan" ticket:
+reviewers are for code and tickets, not planning. A plan's gates are the architect's
+self-critique (ticked in the doc), the `amp_check_plan` lint, and your user's review of the
+board and plan doc in the web UI.
+
+**The hotfix exception.** A broken build, failed deploy or pasted error is not "plan this": no
+architect, no Design ticket. When the error text names the file, go straight to fix tickets as
+in the manager's "When something is broken" section.
 
 ---
 
@@ -92,6 +137,13 @@ dependencies in one call, with refs for tickets that don't have IDs yet.
 ---
 
 ## Task sizing — the most important rule
+
+These are the rules the architect's plan follows (`amp-architecture`, section 4, which is
+stricter: 20 minutes a ticket, not 30) and the yardstick you check a plan against. You don't
+split a planned ticket: one that fails them is a substantive problem, so it goes back as a
+`Revise design:` ticket naming the ticket and the rule it breaks (see "Planning starts with the
+architect"). Where you write a ticket yourself (a review's fix ticket, a hotfix), it must pass
+them too. "Split" below means what the plan, or your own fix ticket, must do.
 
 ### The one-sentence diff test — check this before anything else
 
@@ -230,8 +282,9 @@ exact same way.
 - One task per source (or a small batch) that does nothing but fetch and relay raw content —
   no analysis, no scoring, no opinions, explicitly say so in the ticket so the worker doesn't
   drift into synthesizing anyway.
-- Do the actual synthesis yourself (the manager), or in a separate task that only reads
-  already-fetched material (never re-fetches), once all the raw material is in hand.
+- The synthesis is the architect's `Design:` ticket, which reads the already-fetched material
+  (never re-fetches) once all of it is in hand. Don't synthesise it yourself (see "Planning
+  starts with the architect").
 
 If a research question turns out to need more than 2-3 fetches plus a handful of file reads to
 answer, that's the same signal as an oversized code ticket — split it, don't just hope a bigger
@@ -351,8 +404,13 @@ Adding tickets after dispatch is only for:
 
 ## Show before you build — design tickets
 
+The architect plans these tickets (`amp-architecture` section 4, "Show before you build"); your
+job is to check the transcribed plan has one where it should, and if it doesn't, to send a
+`Revise design:` ticket to `amp-architect` rather than add one yourself. Running them (dispatch,
+artifact review, re-dispatch) is yours, as below.
+
 When the user should see something before it's coded, the first wave is a **design ticket**,
-and the build depends on it. Plan one for: a new screen, page or flow; a visual redesign; a
+and the build depends on it. The plan should have one for: a new screen, page or flow; a visual redesign; a
 landing or marketing page; anything where "what should it look like?" has more than one good
 answer; and diagrams or documents the user has to agree with before work starts (an
 architecture sketch, an API shape, a data model).
@@ -662,7 +720,7 @@ selection to case-by-case guessing — apply the same idea here:
 |---|---|
 | Single literal substitution, no research needed | Docs tier, no research subagent, no need to read surrounding context |
 | One concept explained or synthesized, needs 1-2 file reads first | Stronger tier (backend/frontend); dispatch a research subagent first only if the concept isn't already clear from the ticket-writer's own knowledge |
-| Spans multiple systems, or the codebase area is unfamiliar | Dispatch a research subagent to investigate BEFORE writing the ticket at all — don't guess at scope, then write the ticket from what it reports |
+| Spans multiple systems, or the codebase area is unfamiliar | Design ticket to the architect (see "Planning starts with the architect") — don't guess at scope or write the tickets yourself |
 | Reviewing/verifying existing work | Reviewer tier — never the tier that implemented it |
 
 This is a heuristic, not a rigid formula — use judgment when a task doesn't cleanly fit a row.
@@ -671,8 +729,9 @@ This is how the kanban board shows who owns what. A task without `assigned_to` i
 the user during review. If nothing in the current list fits the work, load
 `skill("amp-agent-builder")` to mint a new specialist — don't force-fit an existing one.
 
-**Before creating tickets: if you need to understand the existing codebase, dispatch a research
-subagent to investigate and report back — do not read project files or webfetch yourself.**
+**Understanding the codebase is the architect's job.** You don't plan from your own reading:
+don't read project files or webfetch to work out a plan; put the question in the `Design:`
+ticket (see "Planning starts with the architect").
 
 **2. `dependency_ids`** — think about this during creation, not after. For every task you create, ask before submitting it: does this task need anything from another task to exist before it can start? If yes, include those task IDs in `dependency_ids`. The system sets state automatically — deps incomplete → `blocked`, all complete → `backlog`. You never set state directly.
 
@@ -706,8 +765,13 @@ If yes to any of these — add the dependency, regardless of which epic or story
 Run `amp_check_plan(project_id)` after creating the tickets and before presenting the plan or
 dispatching anything. When tickets await approval it also returns `approve_url`, the link you
 give the user (see "Stop after presenting"). It reports tickets connected to nothing (`isolated`), too much work that
-can start at once (`wide_start` — usually missing dependencies), and empty stories. Fix what it
-finds, then run it again. Two warnings are for the person, not for you, so don't loop on them:
+can start at once (`wide_start` — usually missing dependencies), and empty stories. Fix the
+mechanical findings yourself, then run it again: an `isolated` ticket or a `wide_start` that
+comes from a `depends_on` you left out in transcribing, an empty story, a wrong assignee. The
+scope warnings (`bundled_concerns`, `oversized_ticket`, `missing_files_touched`,
+`story_without_review`, `story_without_test`) are substantive: don't split, add or rewrite
+tickets for them; they go back to `amp-architect` as a `Revise design:` ticket that lists
+them. Two warnings are for the person, not for you, so don't loop on them:
 `awaiting_approval` (they approve in My work; you can't) and a `no_context` warning that AMP
 couldn't read its KB (an empty KB is NO-GO, and that one you fix with `amp_kb_write`). A warning on `amp_create_tasks` about missing
 dependencies means the same thing: decide now, not after dispatch.

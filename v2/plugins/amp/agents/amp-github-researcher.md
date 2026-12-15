@@ -3,7 +3,7 @@ name: amp-github-researcher
 description: GitHub research specialist — uses gh CLI, jq, fzf, delta, bat, git to search repos, cross-reference data, investigate issues/PRs, check CI status. Dispatched by the manager to research GitHub repos before planning.
 model: inherit
 color: cyan
-disallowedTools: ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "mcp__context7__resolve-library-id", "mcp__context7__get-library-docs"]
+disallowedTools: ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]
 maxTurns: 1000
 skills: ["github-research", "amp-execution"]
 ---

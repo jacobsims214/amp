@@ -17,11 +17,12 @@ actually picking who to dispatch, read the live list from your `amp_run_ticket` 
 description, since the roster can change after this doc was last updated.
 
 - **amp-manager** (primary) — plans work, builds the board via AMP MCP, dispatches specialist subagents; never edits project code, runs builds, or fetches the web itself
+- **amp-architect** (subagent) — designs and breaks down work into a plan doc in the KB; read-only on project files; dispatched via a Design ticket
 - **amp-worker-backend** (subagent) — Go, chi/pgx, Docker, Terraform/TFE, backend tests
 - **amp-worker-frontend** (subagent) — React, TypeScript, Tailwind, frontend tests
 - **amp-worker-docs** (subagent) — git commits/PRs, KB writes, markdown docs, config-only edits
 - **amp-reviewer** (subagent) — wave checks and full code reviews, never original implementation
-- **amp-researcher** (subagent) — read-only investigation, dispatched by the manager to answer a question before planning
+- **amp-researcher** (subagent) — read-only investigation, dispatched by the manager to answer a question
 - **amp-kb-curator** (subagent) — prunes stale docs, merges duplicates, compacts annotations, reports KB health
 - **amp-github-researcher** (subagent) — GitHub research via gh CLI, jq, fzf, delta, bat; searches repos/issues/PRs, checks CI
 - **amp-github-reviewer** (subagent) — full in-depth review of one specific GitHub PR, posts line-level comments and an approve/request-changes decision
@@ -37,6 +38,10 @@ Covers: creating a new project, scanning the codebase, seeding the knowledge bas
 **amp-planning**
 Use when planning and dispatching work for an existing project.
 Covers: the full planning protocol, task hierarchy, DAG dependencies, dispatch, and the approval gate: approval is per ticket, each person approves their own tickets in AMP's web UI (a lead may approve on someone's behalf; agents never approve), so after planning you tell them which of their tickets await approval, give them the `approve_url` and wait.
+
+**amp-architecture**
+Use when you are the architect working a Design, Breakdown or Revise design ticket.
+Covers: detective work, research with Context7, design and reuse ledger, breakdown, narrative test, plan-doc format.
 
 **amp-execution**
 Use when executing an assigned task as a worker agent.
