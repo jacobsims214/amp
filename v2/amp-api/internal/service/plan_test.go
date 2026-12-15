@@ -66,6 +66,11 @@ func TestLooksBundled(t *testing.T) {
 		{"Add webhook retries and tests", true},
 		{"Implement rate limiter with unit tests", true},
 		{"api: fix token refresh and add metrics", true}, // scope prefix stripped, still two actions
+		// Comma lists after the scope label: #6281's name is the regression case.
+		{"Test (e2e): history replay, paging and reconnect", true},
+		{"ui: add filters, sorting, paging", true},
+		{"Add filters, sorting & paging", true},
+		{"Update docs, and changelog", true},
 		// Negatives.
 		{"amp_check_plan: add bundled_concerns and oversized_ticket warnings", false}, // "x: a and b": one action, two nouns
 		{"Add pagination and sorting to the tasks list", false},
@@ -74,6 +79,11 @@ func TestLooksBundled(t *testing.T) {
 		{"Write unit tests for login and logout", false},
 		{"Verify dispatch with integration tests", false},
 		{"Add full-text search", false},
+		{"amp_check_plan: add A and B warnings", false},
+		{"Retry on 429, 502 and 503 (backoff)", true}, // a bare list still counts
+		{"Retry upstream errors (429, 502, 503)", false},
+		{"Batch inserts of 1,000 rows", false},
+		{"Add caching, keyed by tenant", false}, // one comma, no "and": a clause, not a list
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

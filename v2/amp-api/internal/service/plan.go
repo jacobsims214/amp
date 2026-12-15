@@ -1046,11 +1046,15 @@ func isTestWord(w string) bool {
 // two actions joined with "and", "&" or "+", build work joined to its tests
 // ("Implement X and its tests", "Add X with tests"). A leading "scope: "
 // label is ignored, so "amp_check_plan: add A and B warnings" (one action
-// on two nouns) isn't flagged.
+// on two nouns) isn't flagged. A comma list after the label is bundled too
+// ("Test (e2e): history replay, paging and reconnect"): see commaListBundled.
 func looksBundled(t domain.Task) bool {
 	name := strings.ToLower(strings.TrimSpace(t.Name))
 	if i := strings.Index(name, ": "); i >= 0 {
 		name = name[i+2:]
+	}
+	if commaListBundled(name) {
+		return true
 	}
 	first := func(s string) string {
 		if w := nameWords(s); len(w) > 0 {
@@ -1082,6 +1086,38 @@ func looksBundled(t domain.Task) bool {
 		if sep != " with " && actionVerbs[first(left)] && actionVerbs[first(right)] {
 			return true
 		}
+	}
+	return false
+}
+
+// commaListBundled reports whether a (lower-cased, scope-stripped) ticket
+// name lists several concerns with commas: three or more items ("a, b, c"),
+// or a comma list whose last item is joined with "and" or "&" ("a, b and c",
+// "a, and b"). Only ", " outside parentheses and brackets counts, so
+// "Add retries (429, 502, 503)" and "Batch 1,000 rows" aren't lists.
+func commaListBundled(name string) bool {
+	depth, commas, last := 0, 0, -1
+	for i := 0; i < len(name); i++ {
+		switch name[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 && i+1 < len(name) && name[i+1] == ' ' {
+				commas++
+				last = i
+			}
+		}
+	}
+	if commas >= 2 {
+		return true
+	}
+	if commas == 1 {
+		tail := " " + strings.TrimSpace(name[last+1:]) + " "
+		return strings.Contains(tail, " and ") || strings.Contains(tail, " & ")
 	}
 	return false
 }
