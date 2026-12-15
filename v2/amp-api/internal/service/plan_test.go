@@ -343,6 +343,72 @@ func TestCheckStoryReview(t *testing.T) {
 	}
 }
 
+func TestCheckStoryTest(t *testing.T) {
+	builds := []domain.Task{
+		storyTask(1, 10, "Add the history endpoint"),
+		storyTask(2, 10, "Add the paging param"),
+		storyTask(3, 10, "Code Review: history endpoint"),
+	}
+	docs := func(id int, name string) domain.Task {
+		t := storyTask(id, 30, name)
+		t.AssignedTo = "amp:amp-worker-docs"
+		return t
+	}
+	doneTest := storyTask(7, 10, "Test (e2e): history endpoint")
+	doneTest.State = domain.TaskStateCompleted
+
+	tests := []struct {
+		name    string
+		tasks   []domain.Task
+		wantIDs []int // nil: no issue
+	}{
+		{"builds without a test are flagged", builds, []int{1, 2}},
+		{"Test ticket clears it", append(append([]domain.Task{}, builds...), storyTask(7, 10, "Test (e2e): history endpoint")), nil},
+		{"test word mid-name clears it", append(append([]domain.Task{}, builds...), storyTask(7, 10, "Add unit tests for history")), nil},
+		{"completed test still counts", append(append([]domain.Task{}, builds...), doneTest), nil},
+		{"test in another story does not", append(append([]domain.Task{}, builds...), storyTask(7, 20, "Test: export")), []int{1, 2}},
+		{"docs-only story is exempt", []domain.Task{docs(8, "Document the history API"), docs(9, "Update the README")}, nil},
+		{"one code build among docs is flagged", []domain.Task{docs(8, "Document the history API"), storyTask(9, 30, "Add the history CLI")}, []int{8, 9}},
+		{"one build is not flagged", []domain.Task{storyTask(4, 20, "Add the export button")}, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var r PlanReport
+			checkStoryTest(&r, tc.tasks)
+			if tc.wantIDs == nil {
+				if len(r.Issues) != 0 {
+					t.Fatalf("got issues %+v, want none", r.Issues)
+				}
+				return
+			}
+			if len(r.Issues) != 1 {
+				t.Fatalf("got %d issues, want 1: %+v", len(r.Issues), r.Issues)
+			}
+			is := r.Issues[0]
+			if is.Kind != "story_without_test" || is.Severity != "warn" {
+				t.Errorf("issue = %s/%s, want story_without_test/warn", is.Kind, is.Severity)
+			}
+			if !slices.Equal(is.TaskIDs, tc.wantIDs) {
+				t.Errorf("task ids = %v, want %v", is.TaskIDs, tc.wantIDs)
+			}
+			if is.Message == "" || is.Fix == "" {
+				t.Errorf("story_without_test needs a Message and a Fix: %+v", is)
+			}
+		})
+	}
+}
+
+func TestIsDocsAgent(t *testing.T) {
+	for a, want := range map[string]bool{
+		"amp:amp-worker-docs": true, "docs": true, "amp-worker-docs": true,
+		"amp:amp-worker-backend": false, "": false, "amp:amp-designer": false,
+	} {
+		if got := isDocsAgent(a); got != want {
+			t.Errorf("isDocsAgent(%q) = %v, want %v", a, got, want)
+		}
+	}
+}
+
 // envTask is an open agent ticket with an id, acceptance criteria and the
 // tickets it depends on.
 func envTask(id int, ac string, deps ...int) domain.Task {

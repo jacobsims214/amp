@@ -803,6 +803,7 @@ func planGraph(r *PlanReport, tasks []domain.Task, stories []domain.Story) (stuc
 	checkMergeSteps(r, tasks)
 	checkTicketScope(r, tasks)
 	checkStoryReview(r, tasks)
+	checkStoryTest(r, tasks)
 
 	// A gate that couples different people's work: its dependencies belong to
 	// two or more people, and so do the tickets waiting on it, so each person's
@@ -1127,6 +1128,75 @@ func checkStoryReview(r *PlanReport, tasks []domain.Task) {
 			countNoun(len(stories), "story has", "stories have"), strings.Join(stories, "; ")),
 		Fix: "Add a \"Code Review: <story>\" (or \"Wave check: …\") ticket to each story with amp_create_tasks, depending on its build tickets.",
 	})
+}
+
+// checkStoryTest warns (story_without_test) about stories with two or more
+// open agent build tickets (as checkStoryReview counts them) and no ticket
+// whose name has a test word (isTestWord), so nothing proves the combined
+// work runs. A test ticket counts whatever its state or performer. A story
+// whose build tickets are all assigned to a docs agent (isDocsAgent) is
+// exempt: there is nothing to test.
+func checkStoryTest(r *PlanReport, tasks []domain.Task) {
+	builds := map[int][]int{}
+	tested := map[int]bool{}
+	codeWork := map[int]bool{}
+	var order []int
+	for _, t := range tasks {
+		if hasTestWord(t.Name) {
+			tested[t.StoryID] = true
+			continue
+		}
+		if isReviewName(t.Name) || isScopeCheckExempt(t) || isFilesTouchedExempt(t) {
+			continue
+		}
+		if _, ok := builds[t.StoryID]; !ok {
+			order = append(order, t.StoryID)
+		}
+		builds[t.StoryID] = append(builds[t.StoryID], t.ID)
+		if !isDocsAgent(t.AssignedTo) {
+			codeWork[t.StoryID] = true
+		}
+	}
+	var ids []int
+	var stories []string
+	for _, sid := range order {
+		if tested[sid] || !codeWork[sid] || len(builds[sid]) < 2 {
+			continue
+		}
+		ids = append(ids, builds[sid]...)
+		stories = append(stories, fmt.Sprintf("story #%d (%s)", sid, joinIDs(builds[sid])))
+	}
+	if len(stories) == 0 {
+		return
+	}
+	r.Issues = append(r.Issues, PlanIssue{
+		Kind: "story_without_test", Severity: "warn", TaskIDs: ids,
+		Message: fmt.Sprintf("%s two or more build tickets and no test ticket: %s. Nothing proves the combined work runs.",
+			countNoun(len(stories), "story has", "stories have"), strings.Join(stories, "; ")),
+		Fix: "Add a \"Test: <story>\" ticket to each story with amp_create_tasks, depending on its build and review tickets.",
+	})
+}
+
+// hasTestWord reports whether a ticket name has a word that names testing
+// work (isTestWord).
+func hasTestWord(name string) bool {
+	for _, w := range nameWords(name) {
+		if isTestWord(w) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDocsAgent reports whether an assignee is a docs agent
+// ("amp:amp-worker-docs", "docs"): the part after any "plugin:" prefix is
+// "docs" or ends in "-docs".
+func isDocsAgent(assignee string) bool {
+	a := strings.ToLower(strings.TrimSpace(assignee))
+	if i := strings.LastIndex(a, ":"); i >= 0 {
+		a = a[i+1:]
+	}
+	return a == "docs" || strings.HasSuffix(a, "-docs")
 }
 
 // nameWords splits a lowercased ticket name into words, keeping hyphenated
