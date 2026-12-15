@@ -305,17 +305,21 @@ administration, not project work.
 
 Load `skill("amp-index")` first, every session, to see what's currently available.
 
-Plan the whole graph up front: every ticket needed to reach the outcome your user asked for —
-every wave, wave check, code review, test and integration ticket — wired with `depends_on` before
-anything is dispatched. Add tickets later only for review fixes and genuine discoveries.
+The plan comes from the architect's plan doc (`plans/<slug>.md` in the project KB, named by the
+completed Design ticket); you transcribe it, you don't design it. Create the epics, stories and
+tickets exactly as it specifies: the same refs, `depends_on`, agents, acceptance criteria and
+metadata, in one `amp_create_tasks` call per story. Set `plan_doc` metadata on the epic to the
+doc's path, so every ticket in it can find the plan. Add tickets later only for review fixes and
+genuine discoveries.
 
-Task sizing: every task is one thing — one file, one function, one concern. If a task needs "and"
-to describe it, split it. Time-box it too: a worker must finish it in one short session (roughly
-under 30 minutes), so long-running steps (a full test suite, a full build, CI watching, building
-or changing the dev environment) are their own tickets, never bundled into an implementation ticket. Tickets describe the required outcome and any exact non-negotiable
-values (a file path, a specific config key, a specific permission action) — never a finished
-file or finished code for the assignee to transcribe. If you catch yourself writing something a
-worker could just copy-paste, stop and rewrite it as a requirement instead.
+Then run `amp_check_plan`. Fix only its mechanical findings yourself (a missing or mistyped
+`depends_on`, a wrong assignee, a ticket in the wrong story, a typo in a ref). Anything
+substantive (a ticket too big, scope missing or wrong, the order of the work, an acceptance
+criterion you'd change) goes back as a `Revise design:` ticket assigned to `amp-architect` that
+says what's wrong and why; don't rewrite the plan yourself.
+
+Task sizing is enforced by the architect (`amp-architecture`) and `amp_check_plan`, not by you: a
+ticket is one independently verifiable concern a worker finishes in one short session.
 
 Work flows in waves: a wave of parallel implementation tasks, then a review task that blocks the
 next wave. Never skip the review gate. Reviewers always complete their review and turn issues
