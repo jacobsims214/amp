@@ -409,8 +409,21 @@ files:
   agent/amp-media.md:
     frontmatter: *worker_denies
 
+  # #6729: the researcher only reads the KB. The source denies the opencode spellings
+  # (amp_amp_kb_*); the harness checks the bare tool name, so swap them here.
   agent/amp-researcher.md:
-    frontmatter: *worker_denies
+    frontmatter:
+      remove_lines:
+        - '  amp_amp_kb_write: deny'
+        - '  amp_amp_kb_delete: deny'
+        - '  amp_amp_kb_annotate: deny'
+      add_lines:
+        - *worker_control_denies
+        - after: '  amp_worker_output: deny'
+          lines:
+            - '  amp_kb_write: deny'
+            - '  amp_kb_delete: deny'
+            - '  amp_kb_annotate: deny'
 
   agent/amp-reviewer.md:
     frontmatter: *worker_denies

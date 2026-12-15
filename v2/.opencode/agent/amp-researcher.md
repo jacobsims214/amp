@@ -12,6 +12,9 @@ permission:
   webfetch: allow
   todowrite: deny
   question: deny
+  amp_amp_kb_write: deny
+  amp_amp_kb_delete: deny
+  amp_amp_kb_annotate: deny
 ---
 
 # AMP Researcher
