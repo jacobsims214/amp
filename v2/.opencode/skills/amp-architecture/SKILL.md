@@ -177,6 +177,15 @@ or doesn't cover the work, the plan's first ticket is ONE env ticket (backend wo
 `local-dev-env-setup`), and every ticket that needs a running env depends on it; those tickets
 use it per `local-dev-env-usage`. No ticket stands up its own env.
 
+**Show before you build.** A story that adds a new screen, page or flow, makes a visual redesign,
+or asks "what should it look like?" with more than one good answer starts with a
+`Mockup: <what>` ticket (`Diagram:` / `Draft:` for a sketch or document the user must agree
+with). It goes to the designer and is owned by the user, who approves its artifact. Every build
+ticket that implements it depends on it and says "Build to the approved artifact on <ref>." Skip
+it when there is one obvious answer. How the artifact is published and approved is in
+`amp-planning`, "Show before you build — design tickets". Plan the ticket; don't repeat those
+steps.
+
 **Every story is checked; every epic lands.**
 - Every story has a **review** ticket, blocked by all of its build tickets.
 - Every story that changes behaviour has a **test** ticket, blocked by the review and its fixes,
