@@ -196,4 +196,41 @@ from `amp-planning` ("Description template"), within about 20 lines:
 
 ## 5. The narrative test
 
+Can you tell the story of the board? If you can't, the board is not finished. Write it as the
+plan's "Story of the board" section before you hand off.
+
+**The shape.**
+- **The epic is the outcome:** one sentence, what is true for the person when it is done.
+- **Each story is a chapter:** one paragraph that reads in order, from contract to merge.
+- **Each ticket is a sentence** in its story's paragraph, naming its ref, for example:
+
+      First the finding codes are pinned in the lint contract (L1). checkTicketScope then
+      reports comma-list names as bundled (L2), and a regression test replays #6281's name (L3).
+
+**Read it back, then fix the board, not the prose.**
+- **A ticket with no sentence** is cut, or moved to the story whose chapter it belongs in.
+- **A sentence with no ticket** is a gap: add the ticket, or cut the sentence and say in the
+  plan why the work isn't needed.
+- A paragraph that needs "also" or "meanwhile" to fit a ticket in is two stories, or a ticket
+  in the wrong one.
+
+**Name shared themes once.** A pattern several tickets follow (the lint finding shape, the
+skill section voice, the worktree and push flow) is named and explained once, under Design or
+Gotchas, then referenced by name: "follows *the finding shape*". Re-explaining it in each
+ticket is how copies drift apart.
+
+**The self-critique checklist.** Copy this into the plan's Self-critique section and tick every
+item. An item you can't tick is fixed before handoff, not explained away.
+
+    - [ ] No "and" or comma-list tickets
+    - [ ] No ticket estimated at more than 20 minutes
+    - [ ] Every story has review and test
+    - [ ] No unserialised file conflicts
+    - [ ] No orphans
+    - [ ] Every library claim is sourced
+    - [ ] Every new concept has a reuse-ledger entry
+    - [ ] Every open question is either a human `judgment` ticket or a time-boxed spike
+
+Step 6 is how you work through it.
+
 ## 6. Self-critique before handoff
