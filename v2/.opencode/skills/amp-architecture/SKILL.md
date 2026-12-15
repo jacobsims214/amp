@@ -170,6 +170,13 @@ watching each get a ticket of their own that depends on the implementation ticke
 Implementation tickets run only the focused check for what they changed: one package's tests,
 one crate's `cargo check`, one `--check` script.
 
+**One shared dev env, planned first.** If any ticket needs the app or its services running,
+check for `compose.dev.yaml` at the repo root and the KB doc `how-to/local-dev-environment.md`
+(`amp-planning`, "Step one: check the project's shared dev environment"). If either is missing
+or doesn't cover the work, the plan's first ticket is ONE env ticket (backend worker, loads
+`local-dev-env-setup`), and every ticket that needs a running env depends on it; those tickets
+use it per `local-dev-env-usage`. No ticket stands up its own env.
+
 **Every story is checked; every epic lands.**
 - Every story has a **review** ticket, blocked by all of its build tickets.
 - Every story that changes behaviour has a **test** ticket, blocked by the review and its fixes,
@@ -236,6 +243,7 @@ item. An item you can't tick is fixed before handoff, not explained away.
     - [ ] Every story has a review, and a test if it changes behaviour
     - [ ] No unserialised file conflicts
     - [ ] No orphans
+    - [ ] Work needing a running env depends on the one shared env ticket
     - [ ] Every library claim is sourced
     - [ ] Every new concept has a reuse-ledger entry
     - [ ] Every open question is either a human `judgment` ticket or a time-boxed spike
