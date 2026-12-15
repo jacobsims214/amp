@@ -87,7 +87,47 @@ gotcha, how an API really behaves) goes to the KB with `amp_kb_write` under
 `discoveries/<topic>.md`, with the source and date. `amp_kb_search` first and update a doc on
 the same subject instead of adding a twin. Cite the KB path in the plan too.
 
-## 3. Design
+## 3. Design like a staff engineer
+
+Design before you break down. The tickets in step 4 only carry out decisions made here; a
+ticket that has to decide something is a design gap.
+
+**ADR shape.** The plan's Design section states, in this order:
+- **Problem:** what is wrong or missing, with the evidence from step 1.
+- **Constraints:** settled `decisions/`, upgrade paths, generated files, harness limits.
+- **Decision:** what you will build, as "like <analog>, except …".
+- **Alternatives rejected:** each option you weighed and the concrete reason it lost.
+  "Simpler" is not a reason; "needs a second store the server can't migrate" is.
+
+**Contracts and interfaces first.** Pin down every type, API, schema and file format the
+work shares: field names and types, endpoint paths and payloads, table columns, the
+sections of a doc format. Write them into the design, and make them the first tickets in
+the breakdown. No implementation ticket starts before the contract it builds on, so two
+workers in parallel never guess at each other's shapes.
+
+**Extend over rebuild.** Prefer changing the module that already owns the concept to adding
+a parallel one: a new check goes into the existing lint, a new field onto the existing
+table, a new section into the existing skill. A sibling is allowed only when extending
+would break a caller or a recorded constraint, and the ledger says which.
+
+**The reuse ledger.** One row for every new type, table, endpoint, component, skill or file
+the design introduces:
+
+    | New | Existing thing considered | Why it wasn't enough |
+    |---|---|---|
+    | `story_without_test` finding | `bundled_concerns` in checkTicketScope (plan.go:952) | Extended, not new: same function, new finding code |
+    | skill `amp-architecture` | `amp-planning` skill | 80% board mechanics; design would bury it further |
+    | table `plan_reviews` | `task_comments` | Needs per-ticket verdict and plan version, not free text |
+
+- "Extended" is a valid answer and the one to aim for.
+- **A new concept with no row is a defect.** The self-critique in step 6 checks every new
+  name in the design against the ledger.
+- "Nothing similar exists" needs the search you ran to show it (step 1 citations).
+
+**Record real choices.** When you chose between real alternatives (not just followed the
+analog), also write `decisions/<slug>.md` to the project KB: the ADR above, standalone, so a
+later design obeys it instead of re-arguing it. `amp_kb_search` first and update a decision
+on the same subject instead of adding a twin. Link it from the plan's Related docs.
 
 ## 4. Breakdown
 
