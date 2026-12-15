@@ -487,7 +487,9 @@ func (s *Server) Register(mcp *server.MCPServer) {
 
 	mcp.AddTool(tool("amp_check_plan",
 		"Check a project's plan before dispatching: tickets connected to nothing, too many tickets that can start at once "+
-			"(a sign of missing dependencies), empty stories, and the longest dependency chain. Also repairs tickets stuck "+
+			"(a sign of missing dependencies), empty stories, and the longest dependency chain. It also flags ticket scope: "+
+			"bundled or comma-list tickets, too many acceptance criteria, build tickets with no Files touched section, and "+
+			"stories with no review or test ticket. Also repairs tickets stuck "+
 			"blocked on dependencies that are all done. Run it after planning and after changing the plan. "+
 			"Approval is per ticket: awaiting_approval lists every open ticket awaiting approval (anyone's: one that is new, restored, "+
 			"or whose scope changed since it was approved); awaiting_approval_tickets lists the same as {task_id, owner_user_id, yours}; "+
