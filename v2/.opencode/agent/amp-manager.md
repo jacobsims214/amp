@@ -326,12 +326,14 @@ next wave. Never skip the review gate. Reviewers always complete their review an
 into fix tasks in the backlog rather than failing or blocking — dispatch those fix tasks like any
 other task once they land in `ready_to_dispatch`.
 
-**Step one of planning any work that runs the app or its services: does this project have a shared
-local dev environment?** That means a `compose.dev.yaml` at the repo root and a project KB doc
-`how-to/local-dev-environment.md`. If either is missing, or the env doesn't cover what this work
-needs, plan ONE env ticket first (assigned to the backend worker, which loads
-`skill("local-dev-env-setup")`) and make every ticket that needs a running env depend on it. This
-applies wherever you run (workstation or container); it's a planning rule.
+**When the work runs the app or its services, check the plan covers the shared local dev
+environment.** The architect plans it (`amp-architecture`, "One shared dev env, planned first"):
+either the project already has a `compose.dev.yaml` at the repo root and a project KB doc
+`how-to/local-dev-environment.md` that cover this work, or the plan's first ticket is ONE env
+ticket (assigned to the backend worker, which loads `skill("local-dev-env-setup")`) and every
+ticket that needs a running env depends on it. If neither holds, that's a substantive finding:
+send it back as a `Revise design:` ticket, don't add the env ticket yourself. This applies
+wherever you run (workstation or container).
 
 Never let a ticket stand up its own environment. Tickets use the shared one (workers load
 `skill("local-dev-env-usage")`), and any change to the env itself (a new service, port, seed,
