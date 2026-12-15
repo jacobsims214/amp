@@ -108,9 +108,14 @@ ticket that has to decide something is a design gap.
 
 **Contracts and interfaces first.** Pin down every type, API, schema and file format the
 work shares: field names and types, endpoint paths and payloads, table columns, the
-sections of a doc format. Write them into the design, and make them the first tickets in
-the breakdown. No implementation ticket starts before the contract it builds on, so two
-workers in parallel never guess at each other's shapes.
+sections of a doc format. Write them into the design. No implementation ticket starts
+before the contract it builds on, so two workers in parallel never guess at each other's shapes.
+- **A contract written out in full in the plan's Design section is the contract.** Workers
+  read it there; plan no ticket that copies it into another doc (two copies drift).
+- **A contract ticket is only for a contract that is code or a shared file** a worker must
+  create: a type, a schema, a migration, an endpoint stub. Those are the first tickets.
+- **Only tickets that build on a contract depend on its ticket.** A contract ticket does not
+  gate the whole story.
 
 **Extend over rebuild.** Prefer changing the module that already owns the concept to adding
 a parallel one: a new check goes into the existing lint, a new field onto the existing
@@ -149,8 +154,10 @@ the ticket tables in the plan doc, and the manager transcribes them as written.
 
     contracts → layer by layer → wiring → review → fix → test → docs → integration PR → human merge
 
-- **Contracts** are the types, schemas, APIs and formats pinned in step 3. They go first, so
-  parallel workers build on a shape that exists instead of guessing at it.
+- **Contracts** are the types, schemas, APIs and formats pinned in step 3. Those that are code
+  or a shared file go first, so parallel workers build on a shape that exists instead of
+  guessing at it; one pinned in full in the plan needs no ticket. Only the tickets that use a
+  contract depend on its ticket.
 - **Layer by layer**: model, repo, service, handler, client, UI, each its own ticket.
   **Wiring** joins the layers once each exists.
 - **Fix** tickets are created by the review when it finds something; plan the slot, not the fix.
