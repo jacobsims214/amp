@@ -158,7 +158,9 @@ A repo server is kept apart from your own secrets, even when you trust it and ev
   (say `github`), yours is used and the repo's never starts, not even once trusted. The warning
   names both files and the fix; you see it when the chat starts, on `/reload`, and in `mcp list`,
   `mcp trust`, `trust`, `doctor` (a `mcp:<name>:repo` check) and `config check`. Rename it in the
-  repo config to use both.
+  repo config to use both, or make your own table just `enabled = true` to use the repo's: that
+  is a switch for the repo's server. Removing your table doesn't last for `context7`, because
+  setup adds it back.
 - **It reads only the environment variables you approved.** Trusting it approves the variables
   it names (the chat question lists them). If it later reads others, you are asked again.
 - **It never reads your credentials:** provider keys, `AMP_TOKEN`, `[secrets] pass_to_bash` and

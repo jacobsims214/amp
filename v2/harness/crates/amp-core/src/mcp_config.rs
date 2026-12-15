@@ -1773,13 +1773,15 @@ pub struct Shadowed {
 }
 
 impl Shadowed {
-    /// One line naming both files and the fix (rename it in the repo).
+    /// One line naming both files and the fixes (rename it in the repo, or make the person's own
+    /// table an `enabled`-only switch for the repo's server).
     pub fn warning(&self) -> String {
         let name = &self.name;
         format!(
             "repo MCP server `{name}` ({}) is ignored: your own `{name}` ({}) has the same name, \
              so yours runs and the repo's never starts. Fix: rename it in the repo's file (e.g. \
-             [mcp.{name}-repo]) to use both.",
+             [mcp.{name}-repo]) to use both, or make your own [mcp.{name}] just `enabled = true` \
+             to use the repo's.",
             self.repo_file.display(),
             self.user_file.display()
         )
@@ -1807,7 +1809,7 @@ impl Shadowed {
         format!(
             "repo MCP server `{name}` ({repo}) is ignored: your own `{name}` ({user}) has the same \
              name, so yours runs. Fix: rename it in the repo's file (e.g. [mcp.{name}-repo]) to \
-             use both."
+             use both, or make your own [mcp.{name}] just `enabled = true` to use the repo's."
         )
     }
 }
@@ -1972,8 +1974,9 @@ impl McpConfig {
                         ),
                     )
                     .fix(format!(
-                        "rename it in the repo config (e.g. `{name}-repo`) to use both, or remove \
-                         [mcp.{name}] from your own config to use the repo's"
+                        "rename it in the repo config (e.g. `{name}-repo`) to use both, or replace \
+                         your own [mcp.{name}] with `enabled = true` alone to use the repo's (setup keeps \
+                         that switch, but can add a removed table back)"
                     )),
                 );
             }
@@ -2427,12 +2430,24 @@ env = { API_TOKEN = "${env:API_TOKEN}", LOG_LEVEL = "debug", EMPTY_TOKEN = "" }
         assert_eq!(shadow.severity, Severity::Warning);
         assert_eq!(shadow.file, Path::new(REPO));
         assert!(shadow.message.contains("yours is used"), "{shadow}");
+        // #6693: removing the user's table does not last (setup re-adds [mcp.context7]); the fix
+        // offers the enabled-only switch, which setup keeps and which runs the repo's server.
+        let fix = shadow.fix.as_deref().expect("a fix hint");
+        assert!(
+            fix.contains("replace your own [mcp.a] with `enabled = true` alone to use the repo's"),
+            "{fix}"
+        );
+        assert!(!fix.contains("remove [mcp.a]"), "{fix}");
         // #2331: and once in `shadowed`, naming both files and the fix.
         assert_eq!(c.shadowed.len(), 1, "{:?}", c.shadowed);
         let w = c.shadow_warnings().remove(0);
         assert!(w.contains("repo MCP server `a`"), "{w}");
         assert!(w.contains(REPO) && w.contains(USER), "{w}");
         assert!(w.contains("rename it in the repo's file"), "{w}");
+        assert!(
+            w.contains("make your own [mcp.a] just `enabled = true` to use the repo's"),
+            "{w}"
+        );
         // #2339: the chat's notice says the same with short paths.
         let s = &c.shadowed[0];
         let short = Shadowed {
