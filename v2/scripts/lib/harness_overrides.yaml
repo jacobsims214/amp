@@ -299,6 +299,9 @@ files:
       - find: "**Claude Code, or any harness with a shell**"
         replace: "**With your `bash` tool**"
 
+  agent/amp-architect.md:
+    frontmatter: *worker_denies
+
   agent/amp-github-researcher.md:
     frontmatter: *worker_denies
 
