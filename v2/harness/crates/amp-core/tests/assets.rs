@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use amp_core::assets::{Assets, Origin, OverrideDirs};
 
-const WORKERS: [&str; 10] = [
+const WORKERS: [&str; 11] = [
+    "amp-architect",
     "amp-worker-backend",
     "amp-worker-frontend",
     "amp-worker-docs",
@@ -34,10 +35,10 @@ fn write(path: &Path, text: &str) {
 }
 
 #[test]
-fn embedded_roster_is_the_eleven_roles() {
+fn embedded_roster_is_the_twelve_roles() {
     let assets = Assets::embedded().unwrap();
     let ids: Vec<&str> = assets.agents().map(|a| a.id.as_str()).collect();
-    assert_eq!(ids.len(), 11, "{ids:?}");
+    assert_eq!(ids.len(), 12, "{ids:?}");
     let manager = assets.agent("amp-manager").unwrap();
     assert!(manager.is_primary());
     assert_eq!(assets.default_agent().unwrap().id, "amp-manager");
@@ -229,7 +230,7 @@ fn overrides_layer_repo_over_user_over_embedded() {
     assert!(assets.agent("amp-worker-rust").is_some());
     assert!(assets.agent("notes").is_none());
     assert!(assets.agent("amp-manager").unwrap().origin.is_embedded());
-    assert_eq!(assets.agents().count(), 12);
+    assert_eq!(assets.agents().count(), 13);
 
     let kb = assets.skill("amp-kb").unwrap();
     assert_eq!(kb.content, "User KB rules.");
@@ -302,7 +303,7 @@ fn missing_override_dirs_are_fine() {
         repo: Some(root.join("nope2")),
     })
     .unwrap();
-    assert_eq!(assets.agents().count(), 11);
+    assert_eq!(assets.agents().count(), 12);
 }
 
 #[test]
