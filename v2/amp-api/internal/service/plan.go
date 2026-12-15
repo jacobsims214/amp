@@ -944,17 +944,25 @@ func looksLikeMergeStep(t domain.Task) bool {
 //     "and", "&" or "+" ("Fix login and add rate limiting");
 //   - oversized_ticket: more than maxAcceptanceCriteria acceptance-criteria
 //     lines, or a name that promises the whole of something (full, all,
-//     entire, end-to-end).
+//     entire, end-to-end);
+//   - missing_files_touched: the description has no "Files touched" heading,
+//     so the plan's file-conflict check can't see what the ticket will edit
+//     (test, design, breakdown, research and spike tickets are exempt: see
+//     isFilesTouchedExempt).
 //
-// Both are warnings, so the plan stays GO: matching names is a heuristic and
+// All are warnings, so the plan stays GO: matching names is a heuristic and
 // a false positive costs a sentence. Person's tickets and review or check
 // tickets (see isScopeCheckExempt) are never flagged.
 func checkTicketScope(r *PlanReport, tasks []domain.Task) {
-	var bundled, oversized []int
-	var bundledNames, oversizedNames []string
+	var bundled, oversized, noFiles []int
+	var bundledNames, oversizedNames, noFilesNames []string
 	for _, t := range tasks {
 		if isScopeCheckExempt(t) {
 			continue
+		}
+		if !isFilesTouchedExempt(t) && !hasFilesTouched(t.Description) {
+			noFiles = append(noFiles, t.ID)
+			noFilesNames = append(noFilesNames, fmt.Sprintf("#%d %q", t.ID, t.Name))
 		}
 		if looksBundled(t) {
 			bundled = append(bundled, t.ID)
@@ -981,6 +989,51 @@ func checkTicketScope(r *PlanReport, tasks []domain.Task) {
 			Fix: fmt.Sprintf("Split each into smaller tickets of at most %d binary acceptance criteria, one verifiable concern each, chained with depends_on.", maxAcceptanceCriteria),
 		})
 	}
+	if len(noFiles) > 0 {
+		r.Issues = append(r.Issues, PlanIssue{
+			Kind: "missing_files_touched", Severity: "warn", TaskIDs: noFiles,
+			Message: fmt.Sprintf("%s no \"Files touched\" section: %s. Without it the worker doesn't know where its scope ends, and parallel tickets editing the same file go unnoticed.",
+				countNoun(len(noFiles), "ticket has", "tickets have"), strings.Join(noFilesNames, "; ")),
+			Fix: "Add a \"## Files touched\" heading to each description listing the files the ticket will change, one path per line, with amp_update_task.",
+		})
+	}
+}
+
+// filesTouchedExemptLeads open the names of tickets that aren't expected to
+// list the files they change up front: tests, designs, breakdowns, research
+// and spikes. Matched case-insensitively at the start of the name.
+var filesTouchedExemptLeads = []string{"test", "design", "breakdown", "revise design", "research", "spike"}
+
+// isFilesTouchedExempt reports whether missing_files_touched skips a ticket
+// that isScopeCheckExempt already let through: its name starts with one of
+// filesTouchedExemptLeads as a whole word ("Test (e2e): …", "Design: …",
+// "Tests for …"), but not a longer word ("Testimonials page").
+func isFilesTouchedExempt(t domain.Task) bool {
+	name := strings.ToLower(strings.TrimSpace(t.Name))
+	for _, lead := range filesTouchedExemptLeads {
+		if !strings.HasPrefix(name, lead) {
+			continue
+		}
+		rest := strings.TrimPrefix(strings.TrimPrefix(name[len(lead):], "s"), "ing")
+		if rest == "" || !(rest[0] >= 'a' && rest[0] <= 'z' || rest[0] >= '0' && rest[0] <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
+// hasFilesTouched reports whether a ticket description has a "Files touched"
+// heading: a line that, after any leading markdown ("#", "*", "-", "_",
+// spaces), starts with "files touched" in any case ("## Files touched",
+// "**Files touched:**", "Files touched: a.go, b.go").
+func hasFilesTouched(desc string) bool {
+	for _, line := range strings.Split(desc, "\n") {
+		l := strings.ToLower(strings.TrimLeft(line, "#*-_> \t"))
+		if strings.HasPrefix(l, "files touched") {
+			return true
+		}
+	}
+	return false
 }
 
 // maxAcceptanceCriteria is the most acceptance-criteria lines an agent ticket
