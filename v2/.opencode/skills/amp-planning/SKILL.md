@@ -67,6 +67,46 @@ When you ask the user design questions and they answer (stack, repo layout, auth
 
 ---
 
+## Planning starts with the architect
+
+You don't design the plan; `amp-architect` does (its `amp-architecture` skill, section 6, is the
+other side of this handoff). The flow, in order:
+
+1. **Design ticket.** Create the epic, a Design story in it, and one `Design: <outcome>` ticket
+   assigned to `amp-architect`: the outcome your user asked for and everything they told you.
+   Run `amp_check_plan`, give your user the `approve_url`, and run it once approved.
+2. **Plan doc.** The architect completes its ticket with the doc path ("Plan: `plans/<slug>.md`").
+   Read that doc from the project KB; it holds the ticket tables, waves and "How to run this plan".
+3. **Transcribe it as written.** Epics, stories and tickets exactly as the tables say: names,
+   agents, descriptions, acceptance criteria, `depends_on` by ref. Don't add, merge, split or
+   redesign. If the plan is wrong, create a `Revise design: <reason>` ticket for `amp-architect`
+   naming the doc; it updates the same `plans/<slug>.md` in place.
+4. **`amp_check_plan`** on the transcribed board. Fix mechanical findings yourself; anything
+   substantive goes back as a `Revise design:` ticket.
+5. **Approval.** Give your user the `approve_url` and which tickets are theirs, and stop (see
+   "Stop after presenting"). No build ticket is dispatched before then.
+
+**Two passes for big work** (more than about 25 tickets, or more than one subsystem). The
+`Design:` ticket returns the architecture and story map only, naming one `Breakdown: <story>`
+ticket per story for `amp-architect`, with their dependencies. Create and run those; each adds
+its story's ticket table to the same plan doc. Transcribe and present for approval only once
+**every** Breakdown ticket is done: no build ticket goes up for approval while any is open.
+
+**Unknowns** come back as tickets, never vague ones: a spike (one question, a **20-minute time
+box**, output a finding plus a `Revise design:` ticket) or a human `judgment` ticket. Transcribe
+them like any other ticket.
+
+**No reviewer stage for plans** (decided in #6641). Never create a "Review plan" ticket:
+reviewers are for code and tickets, not planning. A plan's gates are the architect's
+self-critique (ticked in the doc), the `amp_check_plan` lint, and your user's review of the
+board and plan doc in the web UI.
+
+**The hotfix exception.** A broken build, failed deploy or pasted error is not "plan this": no
+architect, no Design ticket. When the error text names the file, go straight to fix tickets as
+in the manager's "When something is broken" section.
+
+---
+
 ## The hierarchy — enforced by the API
 
 ```
