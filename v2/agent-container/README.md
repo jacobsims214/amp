@@ -155,7 +155,7 @@ file and give its path in a `*_FILE` variable:
 |--------|---------------|----------------|
 | Agent token | `AMP_AGENT_TOKEN_FILE` | The entrypoint reads it into an unexported variable and exports it only for the final `exec`, so only amp-harness gets it (not git, jq or the clone), which reads it once and removes it from its environment. On Linux amp-harness also marks itself non-dumpable, so other processes without `CAP_SYS_PTRACE` can't read its `/proc/<pid>/environ`, and (glibc, which this image uses) blanks every value in its original environment block in place, so its `/proc/<pid>/environ` shows only `NAME=` entries even to root with `CAP_SYS_PTRACE`. |
 | Model keys | `OPENROUTER_API_KEY_FILE`, `ANTHROPIC_API_KEY_FILE` | Same as the agent token. |
-| Git token | `GIT_TOKEN_FILE` or `GH_TOKEN_FILE` | Never read into any environment: git's credential helper reads the file at each git call. `gh` doesn't read `GH_TOKEN_FILE`; the agent runs `GH_TOKEN=$(<"$GH_TOKEN_FILE") gh ...`. |
+| Git token | `GIT_TOKEN_FILE` or `GH_TOKEN_FILE` | Never read into any environment: git's credential helper reads the file at each git call. `gh` gets it from the image's `gh` wrapper (`/usr/local/bin/gh`), which reads the file into that one gh process. |
 
 The plain forms (`AMP_AGENT_TOKEN`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `GIT_TOKEN`,
 `GH_TOKEN`) still work. When a secret comes from the environment, the entrypoint logs a note
@@ -207,7 +207,7 @@ truth. A missing or invalid required value fails the start with every problem li
 | GIT_CLONE_TIMEOUT        | no   | Seconds the clone may take (default 600). |
 | GIT_TOKEN_FILE           | no   | Path to a mounted file holding the HTTPS token for git. Preferred over GIT_TOKEN: the git credential helper reads the file at each git call, so the token is never in any process environment or copied anywhere. See "Git credentials" below. |
 | GIT_TOKEN                | no   | HTTPS token for git, from the environment (readable in /proc/1/environ). The credential helper reads it at each git call (nothing stored on disk). |
-| GH_TOKEN_FILE            | no   | Path to a mounted file holding a GitHub token: the git credential when neither GIT_TOKEN_FILE nor GIT_TOKEN is set (read at each git call, like GIT_TOKEN_FILE). `gh` does not read it: run `GH_TOKEN=$(<"$GH_TOKEN_FILE") gh ...`. |
+| GH_TOKEN_FILE            | no   | Path to a mounted file holding a GitHub token: the git credential when neither GIT_TOKEN_FILE nor GIT_TOKEN is set (read at each git call, like GIT_TOKEN_FILE). `gh` uses it too: the image's `gh` wrapper reads it for each gh call. |
 | GH_TOKEN                 | no   | GitHub token for `gh`; also the git credential when no GIT_TOKEN[_FILE] is set. From the environment (readable in /proc/1/environ). |
 | GIT_USERNAME             | no   | Username sent with the token (default `x-access-token`, which GitHub accepts; GitLab wants `oauth2`). |
 | GIT_USER_NAME            | no   | `git config --global user.name` for the agent's commits. |

@@ -1,0 +1,10 @@
+#!/bin/bash
+# gh reads its token only from GH_TOKEN/GITHUB_TOKEN, never from a file. When the container got its
+# GitHub token as a mounted file (GH_TOKEN_FILE), read it here into this one gh process, as git's
+# credential helper does for git, so the token stays out of every long-lived environment and agents
+# can run plain `gh ...`. An explicit GH_TOKEN or GITHUB_TOKEN wins.
+if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ] && [ -n "${GH_TOKEN_FILE:-}" ] && [ -r "$GH_TOKEN_FILE" ]; then
+	GH_TOKEN=$(tr -d '\r\n' <"$GH_TOKEN_FILE")
+	export GH_TOKEN
+fi
+exec /usr/bin/gh "$@"
