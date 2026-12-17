@@ -5,15 +5,31 @@ from AMP's server images, and follows [Semantic Versioning](https://semver.org/)
 tagged `harness-vX.Y.Z`. The versioning and compatibility policy is D14 in the AMP project 2 KB,
 `decisions/amp-harness-architecture.md`. How to cut a release: [RELEASING.md](RELEASING.md).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-17
+
+The architect arrives: a planning-only role that designs a feature and breaks it into tickets in a
+KB plan doc, with the planning and manager guidance rewired around it. Context7 MCP is set up by
+default, and `amp_check_plan` grows scope warnings. (#226)
 
 ### Added
 
 - amp-architect role: design and breakdown into a KB plan doc. The architect plans only: it can't
-  edit files, commit, start agents or change the board.
-- Context7 MCP is configured by default on init and first run.
-- `amp_check_plan` scope warnings: bundled comma lists, `missing_files_touched`,
-  `story_without_review` and `story_without_test`.
+  edit files, commit, start agents or change the board (no task tool, no board-changing or
+  dispatch amp tools, no KB writes, bash reduced to a read-only allowlist). It preloads
+  `amp-architecture`, joins the manager's role-map group, and defaults to the manager's model.
+  Role resolution lets a specific role beat its group or `all` in any order (#6642-#6690, #6714-
+  #6750).
+- Context7 MCP is configured by default on init and first run: the harness setup adds a default
+  `[mcp.context7]` table (only after setup succeeds, or on an offline first run), and the agent
+  container adds it to the generated config too, detecting every TOML spelling already present
+  (#6646, #6647, #6692-#6695).
+- `amp_check_plan` scope warnings: bundled comma lists, `missing_files_touched` (capped at 10
+  ticket names), `story_without_review` and `story_without_test` (#6648, #6655, #6662, #6667,
+  #6689).
+
+### Fixed
+
+- Agent container: `gh` reads `GH_TOKEN_FILE`, so workers no longer block on "no token" (#225).
 
 ## [0.6.5] - 2026-12-10
 
