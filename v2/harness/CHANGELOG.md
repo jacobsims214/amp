@@ -5,6 +5,16 @@ from AMP's server images, and follows [Semantic Versioning](https://semver.org/)
 tagged `harness-vX.Y.Z`. The versioning and compatibility policy is D14 in the AMP project 2 KB,
 `decisions/amp-harness-architecture.md`. How to cut a release: [RELEASING.md](RELEASING.md).
 
+## [Unreleased]
+
+### Added
+
+- amp-architect role: design and breakdown into a KB plan doc. The architect plans only: it can't
+  edit files, commit, start agents or change the board.
+- Context7 MCP is configured by default on init and first run.
+- `amp_check_plan` scope warnings: bundled comma lists, `missing_files_touched`,
+  `story_without_review` and `story_without_test`.
+
 ## [0.6.5] - 2026-12-10
 
 The `harness-v0.6.4` tag was cut before the crate version was bumped (it still read 0.6.3), so

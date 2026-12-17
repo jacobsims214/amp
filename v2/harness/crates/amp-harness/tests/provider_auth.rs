@@ -15,7 +15,7 @@ mod common;
 use std::{path::Path, process::Stdio, time::Duration};
 
 use common::{
-    MockAmp, Output,
+    MockAmp, Output, context7_off,
     provider::{
         MockProvider, ProviderState, ProxyGuard, files_containing, spawn_provider,
         spawn_proxy_guard,
@@ -352,6 +352,7 @@ async fn the_first_run_sets_up_entra_through_the_azure_cli() {
     let amp = spawn(MockAmp::new(), None).await;
     let endpoint = mock(AZ_TOKEN, None, &["gpt-4o"]).await;
     let dir = workdir("auth-2277-entra-az", None);
+    context7_off(&dir);
     // A fake Azure CLI: `az account get-access-token --scope … --output json`.
     script(
         &dir.join("bin/az"),

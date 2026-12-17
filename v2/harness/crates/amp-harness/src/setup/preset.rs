@@ -571,14 +571,23 @@ fn assignment(
 
 /// The `[mcp.<name>]` block for config.toml.
 fn mcp_block(name: &str, value: &toml::Value, source: &str) -> Result<String, CliError> {
+    noted_mcp_block(name, value, &format!("# From the org preset ({source})."))
+        .map_err(|e| bad(source, e))
+}
+
+/// The `[mcp.<name>]` block for config.toml, with the comment `note` right under its header.
+pub(super) fn noted_mcp_block(
+    name: &str,
+    value: &toml::Value,
+    note: &str,
+) -> Result<String, toml::ser::Error> {
     let mut inner = toml::Table::new();
     inner.insert(name.to_owned(), value.clone());
     let mut outer = toml::Table::new();
     outer.insert("mcp".to_owned(), toml::Value::Table(inner));
-    let text = toml::to_string(&outer).map_err(|e| bad(source, e))?;
+    let text = toml::to_string(&outer)?;
     // The comment goes right under the server's own header.
     let header = format!("[mcp.{}]", super::config_file::toml_key(name));
-    let note = format!("# From the org preset ({source}).");
     Ok(match text.find(&header) {
         Some(i) => {
             let end = i + header.len();
@@ -586,6 +595,28 @@ fn mcp_block(name: &str, value: &toml::Value, source: &str) -> Result<String, Cl
         }
         None => text,
     })
+}
+
+/// A [`ConfigFile::replace_tables`] check: the new text loads `[mcp.<name>]` as a server.
+pub(super) fn mcp_server_loads(name: &str) -> impl Fn(&str) -> Result<(), String> + use<> {
+    let wanted = name.to_owned();
+    move |text: &str| -> Result<(), String> {
+        let doc: toml::Table = toml::from_str(text).map_err(|e| e.message().to_owned())?;
+        let Some(toml::Value::Table(mcp)) = doc.get("mcp") else {
+            return Err("[mcp] is missing".to_owned());
+        };
+        let file = std::path::Path::new("config.toml");
+        let parsed = mcp_config::McpConfig::from_tables(Some((mcp, file)), None);
+        if parsed.servers.contains_key(&wanted) {
+            Ok(())
+        } else {
+            Err(parsed
+                .problems
+                .first()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| format!("[mcp.{wanted}] did not load")))
+        }
+    }
 }
 
 /// What applying a preset would write, worked out before anything is written (#2310, review
@@ -799,24 +830,7 @@ pub fn apply(
     }
     for (name, value) in &checked.mcp {
         let block = mcp_block(name, value, &checked.source)?;
-        let wanted = name.clone();
-        let check = move |text: &str| -> Result<(), String> {
-            let doc: toml::Table = toml::from_str(text).map_err(|e| e.message().to_owned())?;
-            let Some(toml::Value::Table(mcp)) = doc.get("mcp") else {
-                return Err("[mcp] is missing".to_owned());
-            };
-            let file = std::path::Path::new("config.toml");
-            let parsed = mcp_config::McpConfig::from_tables(Some((mcp, file)), None);
-            if parsed.servers.contains_key(&wanted) {
-                Ok(())
-            } else {
-                Err(parsed
-                    .problems
-                    .first()
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| format!("[mcp.{wanted}] did not load")))
-            }
-        };
+        let check = mcp_server_loads(name);
         config
             .replace_tables(&format!("mcp.{name}"), Some(&block), &check)
             .map_err(CliError::new)?;

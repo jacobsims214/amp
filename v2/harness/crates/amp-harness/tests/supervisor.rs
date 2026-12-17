@@ -263,7 +263,7 @@ async fn manager_dispatches_a_worker_on_its_own_model_in_its_own_worktree() {
     let tool = sup.tool();
     let description = tool.tool.schema().description.clone();
     let dispatchable = sup.dispatchable();
-    assert_eq!(dispatchable.len(), 10, "{description}");
+    assert_eq!(dispatchable.len(), 11, "{description}");
     for role in &dispatchable {
         assert!(
             description.contains(&format!("- amp:{}: ", role.id)),

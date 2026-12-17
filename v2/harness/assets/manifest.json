@@ -1,12 +1,17 @@
 {
  "generated_by": "v2/scripts/build-harness-assets.sh — do not edit; edit v2/.opencode or v2/scripts/lib/harness_overrides.yaml",
  "source": "v2/.opencode",
- "source_sha256": "bf4acbb5a2aa9ed1abcf39955085080ab2d55907b071667583247d5370b97c3d",
+ "source_sha256": "7711b6b11ac1b8104ff3fb8fb2862654382b6844f30fe63cacae1b67884fd0e8",
  "default_agent": "amp-manager",
  "excluded_skills": [
   "amp-agent-builder"
  ],
  "agents": [
+  {
+   "id": "amp-architect",
+   "mode": "subagent",
+   "description": "Architect — designs and breaks down work into a plan doc in the KB before anything is built; read-only on project files; dispatched by the manager through a Design ticket."
+  },
   {
    "id": "amp-designer",
    "mode": "subagent",
@@ -64,6 +69,13 @@
   }
  ],
  "skills": [
+  {
+   "name": "amp-architecture",
+   "description": "The architect's design and breakdown method for AMP — how amp-architect works a Design, Revise design or Breakdown ticket from codebase detective work through research, design, ticket breakdown, the narrative test and self-critique to a plans/<slug>.md doc. Use when you are the architect, or when you must judge whether a plan is designed well.",
+   "files": [
+    "SKILL.md"
+   ]
+  },
   {
    "name": "amp-day-report",
    "description": "End-of-day wrap-up in AMP — use when the user says \"wrap up today\", \"end of day\", \"day end report\", \"what did I get done\", or asks for a status update or someone else's daily report, or wants to sync daily work to Jira/Odoo",

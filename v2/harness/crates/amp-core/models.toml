@@ -133,7 +133,7 @@ thinking_map = { off = "none", minimal = "low", low = "low", medium = "high", hi
 
 # ---------------------------------------------------------------------------------------------------
 # Roles: the opencode roster (v2/.opencode/agent/amp-<role>.md `model` + `variant`), except the
-# manager.
+# manager and the architect.
 # ---------------------------------------------------------------------------------------------------
 
 # The manager differs from the opencode roster (#2363). On xiaomi/mimo-v2.6-pro with reasoning on,
@@ -141,6 +141,12 @@ thinking_map = { off = "none", minimal = "low", low = "low", medium = "high", hi
 # the manager eval (v2/harness/scripts/manager-eval.py) never finished planning a new project
 # within 8 minutes. GPT-6.1 Sol at low effort passed every scenario. The workers stay cheap.
 [roles.manager]
+model = "openrouter/openai/gpt-6.1-sol"
+thinking = "low"
+
+# The architect plans like the manager, so it runs on whatever the manager runs on (decision
+# #6640). Like the manager, this differs from its opencode agent file (amp-architect.md, MiMo).
+[roles.architect]
 model = "openrouter/openai/gpt-6.1-sol"
 thinking = "low"
 
@@ -192,9 +198,13 @@ thinking = "high"
 # ---------------------------------------------------------------------------------------------------
 
 [profiles.anthropic]
-description = "Anthropic only: Opus for the manager and reviewers, Sonnet for the other workers"
+description = "Anthropic only: Opus for the manager, architect and reviewers, Sonnet for the other workers"
 
 [profiles.anthropic.roles.manager]
+model = "anthropic/claude-opus-5-5"
+thinking = "high"
+
+[profiles.anthropic.roles.architect]
 model = "anthropic/claude-opus-5-5"
 thinking = "high"
 

@@ -59,7 +59,7 @@ fn write(p: &ToolPolicy, path: &str) -> bool {
 fn registry_has_every_role_with_prompt_skills_and_model_key() {
     let reg = registry();
     let ids: Vec<&str> = reg.roles().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids.len(), 11, "{ids:?}");
+    assert_eq!(ids.len(), 12, "{ids:?}");
     let manager = reg.manager();
     assert_eq!(manager.id, "amp-manager");
     assert!(manager.primary);
@@ -78,6 +78,7 @@ fn registry_has_every_role_with_prompt_skills_and_model_key() {
         ("amp-reviewer", &["amp-review", "code-reviewer"]),
         ("amp-github-reviewer", &["amp-review", "github-pr-review"]),
         ("amp-kb-curator", &["amp-kb-curator"]),
+        ("amp-architect", &["amp-architecture"]),
     ];
     for (id, skills) in expect_skills {
         let role = reg.get(id).unwrap();
@@ -111,7 +112,7 @@ fn lookup_accepts_amp_agent_ids_and_short_names() {
 }
 
 #[test]
-fn manager_dispatches_exactly_the_ten_workers() {
+fn manager_dispatches_exactly_the_eleven_workers() {
     let reg = registry();
     let mut ids: Vec<&str> = reg
         .dispatchable(reg.manager())
@@ -122,6 +123,7 @@ fn manager_dispatches_exactly_the_ten_workers() {
     assert_eq!(
         ids,
         [
+            "amp-architect",
             "amp-designer",
             "amp-github-researcher",
             "amp-github-reviewer",
@@ -759,6 +761,114 @@ fn every_worker_policy_matches_its_frontmatter() {
     }
 }
 
+/// #6684: the architect (decisions/amp-architect-planning.md) is a read-only child. It preloads
+/// amp-architecture, reads the repo through a git/read-only bash allowlist, writes only its plan
+/// doc to the KB, and never touches the board, the workers or KB maintenance.
+#[test]
+fn architect_policy() {
+    let p = policy("amp-architect");
+    assert!(p.is_child());
+    assert_eq!(
+        registry().get("amp-architect").unwrap().skills,
+        ["amp-architecture"]
+    );
+
+    // No edits, anywhere.
+    assert!(!write(&p, "src/lib.rs"));
+    assert!(!allowed(
+        &p,
+        "edit",
+        json!({"path": "src/lib.rs", "edits": []})
+    ));
+    assert!(!p.exposes("edit") && !p.exposes("write"));
+
+    // Bash: the read-only allowlist, not the workers' `bash: allow`.
+    for cmd in [
+        "git status --short",
+        "git log --oneline -5",
+        "rg foo src",
+        "ls -la",
+    ] {
+        assert!(bash(&p, cmd), "{cmd}");
+    }
+    for cmd in [
+        "cargo test",
+        "rm -rf x",
+        "git commit -m x",
+        "cat a > b",
+        "find . -delete",
+        "git difftool -x sh",
+    ] {
+        assert!(!bash(&p, cmd), "{cmd}");
+    }
+
+    // Web fetch for research.
+    assert!(allowed(&p, "webfetch", json!({"url": "https://docs.rs"})));
+
+    // Never: questions, dispatch, subagents, the manager's worker-control tools.
+    let d = p.check(QUESTION_TOOL, &json!({})).unwrap_err();
+    assert_eq!(d.reason, DenialReason::ChildQuestion);
+    let d = p
+        .check(
+            DISPATCH_TOOL,
+            &json!({"task_id": 1, "agent_id": "amp:amp-worker-docs"}),
+        )
+        .unwrap_err();
+    assert_eq!(d.reason, DenialReason::ChildDispatch);
+    assert!(!allowed(
+        &p,
+        "task",
+        json!({"subagent_type": "amp-researcher"})
+    ));
+    for tool in WORKER_CONTROL_TOOLS {
+        let d = p
+            .check(tool, &json!({"task_id": 7, "reason": "x"}))
+            .unwrap_err();
+        assert_eq!(d.reason, DenialReason::ChildWorkerControl, "{tool}");
+        assert!(!p.exposes(tool), "{tool}");
+    }
+    for tool in ["amp_manage_agent", "amp_manage_skill", "amp_add_mcp_server"] {
+        assert!(!allowed(&p, tool, json!({})), "{tool}");
+    }
+
+    // Never: the board (the manager transcribes the plan) or KB maintenance.
+    for tool in [
+        "amp_create_epic",
+        "amp_create_story",
+        "amp_create_tasks",
+        "amp_update_task",
+        "amp_set_task_dependencies",
+        "amp_dispatch_task",
+        "amp_approve_plan",
+        "amp_answer_question",
+        "amp_kb_delete",
+        "amp_kb_restore",
+        "amp_kb_reindex",
+        "amp_kb_resolve_annotation",
+    ] {
+        assert!(!allowed(&p, tool, json!({})), "{tool}");
+    }
+
+    // Allowed: reads, the KB plan doc, and its own ticket.
+    assert!(allowed(&p, "read", json!({"path": "Cargo.toml"})));
+    assert!(allowed(&p, "amp_kb_search", json!({})));
+    assert!(allowed(&p, "amp_kb_write", json!({})));
+    assert!(allowed(&p, "amp_add_task_comment", json!({"task_id": 1})));
+    assert!(allowed(&p, "amp_complete_task", json!({"task_id": 1})));
+    assert!(allowed(&p, "amp_block_task", json!({"task_id": 1})));
+}
+
+/// 4e30342f: the researcher reads the KB but never writes, deletes or annotates it.
+#[test]
+fn researcher_reads_the_kb_but_never_writes_it() {
+    let p = policy("amp-researcher");
+    for tool in ["amp_kb_write", "amp_kb_delete", "amp_kb_annotate"] {
+        assert!(!allowed(&p, tool, json!({})), "{tool}");
+    }
+    assert!(allowed(&p, "amp_kb_search", json!({})));
+    assert!(allowed(&p, "amp_kb_get", json!({})));
+}
+
 #[test]
 fn todowrite_is_denied_wherever_the_file_says_so() {
     for id in [
@@ -770,6 +880,7 @@ fn todowrite_is_denied_wherever_the_file_says_so() {
         "amp-media",
         "amp-researcher",
         "amp-reviewer",
+        "amp-architect",
     ] {
         assert!(!allowed(&policy(id), "todowrite", json!({})), "{id}");
     }

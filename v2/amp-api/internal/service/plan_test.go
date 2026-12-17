@@ -1,9 +1,10 @@
 package service
 
 // Unit tests for check_plan's ticket-scope heuristics (AMP #6101, #6113):
-// bundled_concerns and oversized_ticket. Pure functions, no database:
+// bundled_concerns, oversized_ticket and missing_files_touched (AMP-V2-6655).
+// Pure functions, no database:
 //
-//	go test ./internal/service -run 'ScopeCheckExempt|LooksBundled|LooksOversized|CountCriteria|CheckTicketScope'
+//	go test ./internal/service -run 'ScopeCheckExempt|LooksBundled|LooksOversized|CountCriteria|CheckTicketScope|FilesTouched'
 //
 // And its shared test-environment checks (AMP #6122, #6127):
 // shared_env_parallel and test_without_cleanup:
@@ -11,7 +12,9 @@ package service
 //	go test ./internal/service -run 'TestEnv|SharedEnvParallel|MentionsTeardown'
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/simstech/amp-api/internal/domain"
@@ -66,6 +69,11 @@ func TestLooksBundled(t *testing.T) {
 		{"Add webhook retries and tests", true},
 		{"Implement rate limiter with unit tests", true},
 		{"api: fix token refresh and add metrics", true}, // scope prefix stripped, still two actions
+		// Comma lists after the scope label: #6281's name is the regression case.
+		{"Test (e2e): history replay, paging and reconnect", true},
+		{"ui: add filters, sorting, paging", true},
+		{"Add filters, sorting & paging", true},
+		{"Update docs, and changelog", true},
 		// Negatives.
 		{"amp_check_plan: add bundled_concerns and oversized_ticket warnings", false}, // "x: a and b": one action, two nouns
 		{"Add pagination and sorting to the tasks list", false},
@@ -74,6 +82,11 @@ func TestLooksBundled(t *testing.T) {
 		{"Write unit tests for login and logout", false},
 		{"Verify dispatch with integration tests", false},
 		{"Add full-text search", false},
+		{"amp_check_plan: add A and B warnings", false},
+		{"Retry on 429, 502 and 503 (backoff)", true}, // a bare list still counts
+		{"Retry upstream errors (429, 502, 503)", false},
+		{"Batch inserts of 1,000 rows", false},
+		{"Add caching, keyed by tenant", false}, // one comma, no "and": a clause, not a list
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,6 +165,9 @@ func TestCheckTicketScopeSkipsExemptTickets(t *testing.T) {
 	human.Performer = domain.PerformerHuman
 	clean := agentTask("Add full-text search", "1. works")
 	clean.ID = 5
+	for _, tk := range []*domain.Task{&bundled, &oversized, &clean} {
+		tk.Description = "## Files touched\nsearch.go"
+	}
 
 	var r PlanReport
 	checkTicketScope(&r, []domain.Task{bundled, oversized, review, human, clean})
@@ -171,6 +187,280 @@ func TestCheckTicketScopeSkipsExemptTickets(t *testing.T) {
 	}
 	if len(r.Issues) != 2 {
 		t.Errorf("got %d issues, want 2: %+v", len(r.Issues), r.Issues)
+	}
+}
+
+func TestHasFilesTouched(t *testing.T) {
+	tests := []struct {
+		name, desc string
+		want       bool
+	}{
+		{"markdown heading", "## What to do\nX\n\n## Files touched\nplan.go", true},
+		{"bold label", "**Files touched:** plan.go", true},
+		{"plain label, other case", "FILES TOUCHED: a.go, b.go", true},
+		{"bullet", "- Files touched: a.go", true},
+		{"empty", "", false},
+		{"mentioned mid-line only", "List the files touched in the PR.", false},
+		{"no section", "## What to do\nAdd the endpoint.", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasFilesTouched(tc.desc); got != tc.want {
+				t.Errorf("hasFilesTouched(%q) = %v, want %v", tc.desc, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsFilesTouchedExempt(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"Test (e2e): history replay", true},
+		{"Tests for the plan lint", true},
+		{"Testing the importer", true},
+		{"Design: settings page", true},
+		{"Breakdown: billing epic", true},
+		{"Revise design for onboarding", true},
+		{"Research pgx batching", true},
+		{"Spike: websocket fan-out", true},
+		{"Testimonials page", false},
+		{"Add the history endpoint", false},
+		{"Redesign: settings page", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isFilesTouchedExempt(agentTask(tc.name, "")); got != tc.want {
+				t.Errorf("isFilesTouchedExempt(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckTicketScopeMissingFilesTouched(t *testing.T) {
+	build := agentTask("Add the history endpoint", "1. returns 200")
+	build.ID = 1
+	build.Description = "## What to do\nAdd GET /history."
+	withFiles := agentTask("Add the paging param", "1. pages")
+	withFiles.ID = 2
+	withFiles.Description = "## What to do\nPage it.\n\n## Files touched\nhistory.go"
+	test := agentTask("Test (e2e): history endpoint", "1. passes")
+	test.ID = 3
+	design := agentTask("Design: history panel", "1. mockup")
+	design.ID = 4
+	spike := agentTask("Spike: SSE vs websockets", "1. recommendation")
+	spike.ID = 5
+	research := agentTask("Research pgx batching", "1. findings")
+	research.ID = 6
+	breakdown := agentTask("Breakdown: history epic", "1. tickets")
+	breakdown.ID = 7
+	revise := agentTask("Revise design: history panel", "1. mockup v2")
+	revise.ID = 8
+	review := agentTask("Code Review: history endpoint", "1. reviewed")
+	review.ID = 9
+	human := agentTask("Deploy history to prod", "")
+	human.ID = 10
+	human.Performer = domain.PerformerHuman
+	done := agentTask("Add the history table", "1. migrated")
+	done.ID = 11
+	done.State = domain.TaskStateCompleted
+
+	var r PlanReport
+	checkTicketScope(&r, []domain.Task{build, withFiles, test, design, spike, research, breakdown, revise, review, human, done})
+
+	if len(r.Issues) != 1 {
+		t.Fatalf("got %d issues, want 1: %+v", len(r.Issues), r.Issues)
+	}
+	is := r.Issues[0]
+	if is.Kind != "missing_files_touched" || is.Severity != "warn" {
+		t.Errorf("issue = %s/%s, want missing_files_touched/warn", is.Kind, is.Severity)
+	}
+	if !slices.Equal(is.TaskIDs, []int{1}) {
+		t.Errorf("missing_files_touched task ids = %v, want [1]", is.TaskIDs)
+	}
+	if is.Message == "" || is.Fix == "" {
+		t.Errorf("missing_files_touched needs a Message and a Fix: %+v", is)
+	}
+}
+
+// TestCheckTicketScopeCapsMissingFilesNames: on a project with a long
+// backlog of tickets written before the Files touched convention, the
+// missing_files_touched Message names only the first maxListedTickets and
+// counts the rest, while TaskIDs keeps every id.
+func TestCheckTicketScopeCapsMissingFilesNames(t *testing.T) {
+	var tasks []domain.Task
+	var want []int
+	for i := 1; i <= 15; i++ {
+		tk := agentTask(fmt.Sprintf("Legacy ticket %02d", i), "1. done")
+		tk.ID = i
+		tk.Description = "## What to do\nSomething."
+		tasks = append(tasks, tk)
+		want = append(want, i)
+	}
+
+	var r PlanReport
+	checkTicketScope(&r, tasks)
+
+	if len(r.Issues) != 1 || r.Issues[0].Kind != "missing_files_touched" {
+		t.Fatalf("got %+v, want one missing_files_touched issue", r.Issues)
+	}
+	is := r.Issues[0]
+	if !slices.Equal(is.TaskIDs, want) {
+		t.Errorf("task ids = %v, want all 15: %v", is.TaskIDs, want)
+	}
+	if n := strings.Count(is.Message, "Legacy ticket"); n != 10 {
+		t.Errorf("message names %d tickets, want 10: %s", n, is.Message)
+	}
+	if !strings.Contains(is.Message, "and 5 more") {
+		t.Errorf("message should say \"and 5 more\": %s", is.Message)
+	}
+	if strings.Contains(is.Message, "Legacy ticket 11") {
+		t.Errorf("message names a ticket past the cap: %s", is.Message)
+	}
+}
+
+func TestListSome(t *testing.T) {
+	tests := []struct {
+		items []string
+		max   int
+		want  string
+	}{
+		{nil, 2, ""},
+		{[]string{"a", "b"}, 2, "a; b"},
+		{[]string{"a", "b", "c"}, 2, "a; b; and 1 more"},
+	}
+	for _, tt := range tests {
+		if got := listSome(tt.items, tt.max); got != tt.want {
+			t.Errorf("listSome(%v, %d) = %q, want %q", tt.items, tt.max, got, tt.want)
+		}
+	}
+}
+
+// storyTask is an open agent ticket with an id in a story.
+func storyTask(id, story int, name string) domain.Task {
+	t := agentTask(name, "1. done")
+	t.ID = id
+	t.StoryID = story
+	return t
+}
+
+func TestCheckStoryReview(t *testing.T) {
+	builds := []domain.Task{
+		storyTask(1, 10, "Add the history endpoint"),
+		storyTask(2, 10, "Add the paging param"),
+		storyTask(3, 10, "Test (e2e): history endpoint"),
+	}
+	// Story 20 has one build ticket plus exempt ones: never flagged.
+	single := []domain.Task{
+		storyTask(4, 20, "Add the export button"),
+		storyTask(5, 20, "Design: export dialog"),
+	}
+	done := storyTask(6, 20, "Add the export endpoint")
+	done.State = domain.TaskStateCompleted
+	single = append(single, done)
+
+	tests := []struct {
+		name    string
+		tasks   []domain.Task
+		wantIDs []int // nil: no issue
+	}{
+		{"builds without review are flagged", append(append([]domain.Task{}, builds...), single...), []int{1, 2}},
+		{"Code Review clears it", append(append([]domain.Task{}, builds...), storyTask(7, 10, "Code Review: history endpoint")), nil},
+		{"Wave check clears it", append(append([]domain.Task{}, builds...), storyTask(7, 10, "Wave check: history")), nil},
+		{"review in another story does not", append(append([]domain.Task{}, builds...), storyTask(7, 20, "Code Review: export")), []int{1, 2}},
+		{"one build is not flagged", single, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var r PlanReport
+			checkStoryReview(&r, tc.tasks)
+			if tc.wantIDs == nil {
+				if len(r.Issues) != 0 {
+					t.Fatalf("got issues %+v, want none", r.Issues)
+				}
+				return
+			}
+			if len(r.Issues) != 1 {
+				t.Fatalf("got %d issues, want 1: %+v", len(r.Issues), r.Issues)
+			}
+			is := r.Issues[0]
+			if is.Kind != "story_without_review" || is.Severity != "warn" {
+				t.Errorf("issue = %s/%s, want story_without_review/warn", is.Kind, is.Severity)
+			}
+			if !slices.Equal(is.TaskIDs, tc.wantIDs) {
+				t.Errorf("task ids = %v, want %v", is.TaskIDs, tc.wantIDs)
+			}
+			if is.Message == "" || is.Fix == "" {
+				t.Errorf("story_without_review needs a Message and a Fix: %+v", is)
+			}
+		})
+	}
+}
+
+func TestCheckStoryTest(t *testing.T) {
+	builds := []domain.Task{
+		storyTask(1, 10, "Add the history endpoint"),
+		storyTask(2, 10, "Add the paging param"),
+		storyTask(3, 10, "Code Review: history endpoint"),
+	}
+	docs := func(id int, name string) domain.Task {
+		t := storyTask(id, 30, name)
+		t.AssignedTo = "amp:amp-worker-docs"
+		return t
+	}
+	doneTest := storyTask(7, 10, "Test (e2e): history endpoint")
+	doneTest.State = domain.TaskStateCompleted
+
+	tests := []struct {
+		name    string
+		tasks   []domain.Task
+		wantIDs []int // nil: no issue
+	}{
+		{"builds without a test are flagged", builds, []int{1, 2}},
+		{"Test ticket clears it", append(append([]domain.Task{}, builds...), storyTask(7, 10, "Test (e2e): history endpoint")), nil},
+		{"test word mid-name clears it", append(append([]domain.Task{}, builds...), storyTask(7, 10, "Add unit tests for history")), nil},
+		{"completed test still counts", append(append([]domain.Task{}, builds...), doneTest), nil},
+		{"test in another story does not", append(append([]domain.Task{}, builds...), storyTask(7, 20, "Test: export")), []int{1, 2}},
+		{"docs-only story is exempt", []domain.Task{docs(8, "Document the history API"), docs(9, "Update the README")}, nil},
+		{"one code build among docs is flagged", []domain.Task{docs(8, "Document the history API"), storyTask(9, 30, "Add the history CLI")}, []int{8, 9}},
+		{"one build is not flagged", []domain.Task{storyTask(4, 20, "Add the export button")}, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var r PlanReport
+			checkStoryTest(&r, tc.tasks)
+			if tc.wantIDs == nil {
+				if len(r.Issues) != 0 {
+					t.Fatalf("got issues %+v, want none", r.Issues)
+				}
+				return
+			}
+			if len(r.Issues) != 1 {
+				t.Fatalf("got %d issues, want 1: %+v", len(r.Issues), r.Issues)
+			}
+			is := r.Issues[0]
+			if is.Kind != "story_without_test" || is.Severity != "warn" {
+				t.Errorf("issue = %s/%s, want story_without_test/warn", is.Kind, is.Severity)
+			}
+			if !slices.Equal(is.TaskIDs, tc.wantIDs) {
+				t.Errorf("task ids = %v, want %v", is.TaskIDs, tc.wantIDs)
+			}
+			if is.Message == "" || is.Fix == "" {
+				t.Errorf("story_without_test needs a Message and a Fix: %+v", is)
+			}
+		})
+	}
+}
+
+func TestIsDocsAgent(t *testing.T) {
+	for a, want := range map[string]bool{
+		"amp:amp-worker-docs": true, "docs": true, "amp-worker-docs": true,
+		"amp:amp-worker-backend": false, "": false, "amp:amp-designer": false,
+	} {
+		if got := isDocsAgent(a); got != want {
+			t.Errorf("isDocsAgent(%q) = %v, want %v", a, got, want)
+		}
 	}
 }
 

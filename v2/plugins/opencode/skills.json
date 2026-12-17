@@ -7,6 +7,13 @@
   "contentFile": "skills/amp-agent-builder/SKILL.body.md"
  },
  {
+  "id": "amp-architecture",
+  "name": "amp-architecture",
+  "description": "The architect's design and breakdown method for AMP \u2014 how amp-architect works a Design, Revise design or Breakdown ticket from codebase detective work through research, design, ticket breakdown, the narrative test and self-critique to a plans/<slug>.md doc. Use when you are the architect, or when you must judge whether a plan is designed well.",
+  "path": "skills/amp-architecture/SKILL.md",
+  "contentFile": "skills/amp-architecture/SKILL.body.md"
+ },
+ {
   "id": "amp-day-report",
   "name": "amp-day-report",
   "description": "End-of-day wrap-up in AMP \u2014 use when the user says \"wrap up today\", \"end of day\", \"day end report\", \"what did I get done\", or asks for a status update or someone else's daily report, or wants to sync daily work to Jira/Odoo",

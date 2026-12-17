@@ -12,6 +12,7 @@ types (text, images, video, audio) and thinking level set explicitly.
 | Agent | Model | Thinking | Sees | Why |
 |---|---|---|---|---|
 | amp-manager | MiMo-V2.6-Pro | on | text, image, video, audio | Highest-rated open-weight model overall; cheap output; you can paste a screenshot or mockup into the plan |
+| amp-architect | MiMo-V2.6-Pro | on | text, image, video, audio | Plans like the manager, so it runs on the manager's model (#6640) |
 | amp-researcher | MiMo-V2.6-Pro | on | text, image, video, audio | Best general knowledge and reasoning of the open models |
 | amp-worker-backend | DeepSeek V4.1 Flash (1017) | max | text, image | #1 open-weight agentic coder, at a fraction of a cent per ticket |
 | amp-worker-frontend | DeepSeek V4.1 Flash (1017) | max | text, image | Same, and it can look at its own screenshots |

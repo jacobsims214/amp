@@ -10,12 +10,20 @@ level. A role's name is its agent id without `amp-`:
 
 | group | roles |
 |---|---|
-| `manager` | manager: plans the work and dispatches it (the orchestrator) |
+| `manager` | manager: plans the work and dispatches it (the orchestrator); architect: designs the plan, on the manager's model |
 | `workers` | worker-backend, worker-frontend, worker-docs, designer |
 | `reviewers` | reviewer, github-reviewer |
 | `helpers` | researcher, media, github-researcher, kb-curator |
 
 Agents you add are roles too (`harness/agents-and-skills.md`).
+
+**The architect** is in the `manager` group (decision #6640). The shipped defaults give it the
+manager's default model (`openrouter/openai/gpt-6.1-sol` at `low`; Opus in the `anthropic`
+profile), and `connect --role manager=…` maps it with the manager. It has its own
+`[roles.architect]`, though: hand-editing `[roles.manager]` in your config does not move the
+architect, so set `[roles.architect]` too (or `models set architect …`) if you want them to
+match. In a container the architect, like the other roles, runs on the chart's `provider.model`
+(`avware-general`).
 
 ## See them
 
@@ -112,6 +120,8 @@ amp-harness connect example --role manager=orchestrator --role workers=engineer
 
 - ROLE is a group (`manager`, `workers`, `reviewers`, `helpers`), `all`, or one role's name.
   MODEL is one of the provider's models. Both are checked before anything is saved.
+- A role named on its own wins over its group or `all`, in whatever order they are given:
+  `--role architect=X --role manager=Y` puts the manager on Y and the architect on X.
 - Groups you don't name follow the same rule as the first run (below). The reviewers follow the
   manager and the helpers follow the workers, unless a model's name points at them (`review`,
   or `mini`/`fast`/`flash`). So the command above also puts the reviewers on `orchestrator` and
@@ -123,8 +133,8 @@ amp-harness connect example --role manager=orchestrator --role workers=engineer
   roles any time. In the chat: `/connect example manager=orchestrator workers=engineer`.
 
 The first run's own-endpoint path does the same mapping by matching names. A model called
-`orchestrator`, `planner` or `lead` goes to the manager, and `engineer` or `coder` to the
-workers. Reviewers get a `review` model, else the manager's. Helpers get a `mini`, `fast` or
+`orchestrator`, `planner` or `lead` goes to the manager group (manager and architect), and
+`engineer` or `coder` to the workers. Reviewers get a `review` model, else the manager's. Helpers get a `mini`, `fast` or
 `flash` model, else the workers'.
 
 ## How a role's model is chosen
@@ -142,6 +152,9 @@ profile = "inherit"
 inherit = "example/engineer"     # every role not listed below, and agents added later
 
 [roles.manager]
+model = "example/orchestrator"
+
+[roles.architect]
 model = "example/orchestrator"
 
 [roles.reviewer]

@@ -362,7 +362,7 @@ async fn agents_crud_at_user_and_repo_scope() {
         out.stdout
     );
     let list = cli(&dir, &["agents", "list", "--json"]).await.json();
-    assert_eq!(list["agents"].as_array().unwrap().len(), 11);
+    assert_eq!(list["agents"].as_array().unwrap().len(), 12);
     assert!(
         list["agents"]
             .as_array()

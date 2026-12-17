@@ -39,6 +39,31 @@ amp-harness mcp add-json linear '{"type":"http","url":"https://mcp.linear.app/mc
   its arguments: arguments show up in the process list. A secret-looking `${env:..}` in `args` is a
   warning in your config and an error in a repo's.
 
+### Context7 is on by default
+
+Context7 (current library docs) is set up for you, for every role. When `amp-harness init` or
+the chat's first run finishes, and your config.toml has no `mcp.context7` table, setup adds one
+and says so:
+
+```toml
+[mcp.context7]
+type = "http"
+url = "https://mcp.context7.com/mcp"
+roles = ["*"]
+```
+
+A first run that can't reach AMP adds it too; a cancelled or failed setup writes nothing. A
+`mcp.context7` table you already have, in any form, is left as it is.
+
+**To turn it off**, keep the table and set `enabled = false` in it
+(`amp-harness mcp disable context7` does this). A table holding only `enabled = false` is enough.
+Don't remove the table: `mcp remove context7` (or deleting it by hand) doesn't last, because the
+next first run adds it back.
+
+In the agent container, the generated config.toml gets the same table unless
+`AMP_HARNESS_CONFIG_TOML` declares `mcp.context7` itself (put `enabled = false` there to turn it
+off). A config.toml you mount is never edited, so it has Context7 only if it says so.
+
 ## Secrets and auth
 
 Secrets never go in a file or on the command line:
@@ -158,7 +183,9 @@ A repo server is kept apart from your own secrets, even when you trust it and ev
   (say `github`), yours is used and the repo's never starts, not even once trusted. The warning
   names both files and the fix; you see it when the chat starts, on `/reload`, and in `mcp list`,
   `mcp trust`, `trust`, `doctor` (a `mcp:<name>:repo` check) and `config check`. Rename it in the
-  repo config to use both.
+  repo config to use both, or make your own table just `enabled = true` to use the repo's: that
+  is a switch for the repo's server. Removing your table doesn't last for `context7`, because
+  setup adds it back (see "Context7 is on by default").
 - **It reads only the environment variables you approved.** Trusting it approves the variables
   it names (the chat question lists them). If it later reads others, you are asked again.
 - **It never reads your credentials:** provider keys, `AMP_TOKEN`, `[secrets] pass_to_bash` and

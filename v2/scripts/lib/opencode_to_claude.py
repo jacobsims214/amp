@@ -59,6 +59,10 @@ PLUGIN_NAME = "amp"
 PLUGIN_VERSION = "2.2.0"
 MCP_SERVER_NAME = "amp"
 
+# An opencode permission key naming one AMP MCP tool: opencode prefixes tools
+# with the server name (amp_amp_<tool>); a bare amp_<tool> is accepted too.
+AMP_TOOL_KEY = re.compile(rf"^(?:{MCP_SERVER_NAME}_)?amp_(\w+)$")
+
 # openrouter model -> Claude Code model tier. Empty: every Claude Code agent
 # inherits the session's model. The opencode roster picks open-weight models by
 # price and benchmark (docs/opencode-models.md); that choice says nothing about
@@ -69,6 +73,7 @@ DEFAULT_MODEL = "inherit"
 
 COLOR_MAP = {
     "amp-manager": "blue",
+    "amp-architect": "red",
     "amp-researcher": "cyan",
     "amp-reviewer": "yellow",
     "amp-kb-curator": "cyan",
@@ -82,17 +87,16 @@ COLOR_MAP = {
 }
 
 # Claude Code tools blocked by each opencode `permission: <key>: deny`.
-# Context7 is the MCP form of web access, so it goes wherever WebFetch goes.
+# Context7 is a docs source, not web access: it is allowed for every role,
+# reviewers included, so it is never denied here
+# (KB decisions/amp-architect-planning.md, "Context7 everywhere").
 DENY_TOOLS = {
     "edit": ["Edit", "Write", "NotebookEdit"],
     "bash": ["Bash", "BashOutput", "KillShell"],
-    "webfetch": [
-        "WebFetch",
-        "WebSearch",
-        "mcp__context7__resolve-library-id",
-        "mcp__context7__get-library-docs",
-    ],
-    "task": ["Task"],
+    "webfetch": ["WebFetch", "WebSearch"],
+    # Claude Code renamed its subagent tool Task -> Agent; Task stays a
+    # disallowedTools alias, so list both for old and new Claude Code.
+    "task": ["Agent", "Task"],
     "todowrite": ["TodoWrite"],
 }
 
@@ -288,6 +292,15 @@ def disallowed_for(permission: dict) -> list[str]:
     for key, blocked in DENY_TOOLS.items():
         if denies(permission, key):
             tools.extend(blocked)
+    # Per-tool AMP denies (`amp_amp_create_tasks: deny`, or unprefixed
+    # `amp_create_tasks: deny`) name MCP tools. In the Claude plugin those are
+    # plugin-scoped: mcp__plugin_<plugin>_<server>__amp_<tool>.
+    for key in permission:
+        m = AMP_TOOL_KEY.match(key)
+        if m and denies(permission, key):
+            name = f"mcp__plugin_{PLUGIN_NAME}_{MCP_SERVER_NAME}__amp_{m.group(1)}"
+            if name not in tools:
+                tools.append(name)
     return tools
 
 

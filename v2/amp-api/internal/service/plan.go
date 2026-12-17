@@ -802,6 +802,8 @@ func planGraph(r *PlanReport, tasks []domain.Task, stories []domain.Story) (stuc
 	}
 	checkMergeSteps(r, tasks)
 	checkTicketScope(r, tasks)
+	checkStoryReview(r, tasks)
+	checkStoryTest(r, tasks)
 
 	// A gate that couples different people's work: its dependencies belong to
 	// two or more people, and so do the tickets waiting on it, so each person's
@@ -944,17 +946,25 @@ func looksLikeMergeStep(t domain.Task) bool {
 //     "and", "&" or "+" ("Fix login and add rate limiting");
 //   - oversized_ticket: more than maxAcceptanceCriteria acceptance-criteria
 //     lines, or a name that promises the whole of something (full, all,
-//     entire, end-to-end).
+//     entire, end-to-end);
+//   - missing_files_touched: the description has no "Files touched" heading,
+//     so the plan's file-conflict check can't see what the ticket will edit
+//     (test, design, breakdown, research and spike tickets are exempt: see
+//     isFilesTouchedExempt).
 //
-// Both are warnings, so the plan stays GO: matching names is a heuristic and
+// All are warnings, so the plan stays GO: matching names is a heuristic and
 // a false positive costs a sentence. Person's tickets and review or check
 // tickets (see isScopeCheckExempt) are never flagged.
 func checkTicketScope(r *PlanReport, tasks []domain.Task) {
-	var bundled, oversized []int
-	var bundledNames, oversizedNames []string
+	var bundled, oversized, noFiles []int
+	var bundledNames, oversizedNames, noFilesNames []string
 	for _, t := range tasks {
 		if isScopeCheckExempt(t) {
 			continue
+		}
+		if !isFilesTouchedExempt(t) && !hasFilesTouched(t.Description) {
+			noFiles = append(noFiles, t.ID)
+			noFilesNames = append(noFilesNames, fmt.Sprintf("#%d %q", t.ID, t.Name))
 		}
 		if looksBundled(t) {
 			bundled = append(bundled, t.ID)
@@ -981,6 +991,66 @@ func checkTicketScope(r *PlanReport, tasks []domain.Task) {
 			Fix: fmt.Sprintf("Split each into smaller tickets of at most %d binary acceptance criteria, one verifiable concern each, chained with depends_on.", maxAcceptanceCriteria),
 		})
 	}
+	if len(noFiles) > 0 {
+		r.Issues = append(r.Issues, PlanIssue{
+			Kind: "missing_files_touched", Severity: "warn", TaskIDs: noFiles,
+			Message: fmt.Sprintf("%s no \"Files touched\" section: %s. Without it the worker doesn't know where its scope ends, and parallel tickets editing the same file go unnoticed.",
+				countNoun(len(noFiles), "ticket has", "tickets have"), listSome(noFilesNames, maxListedTickets)),
+			Fix: "Add a \"## Files touched\" heading to each description listing the files the ticket will change, one path per line, with amp_update_task.",
+		})
+	}
+}
+
+// maxListedTickets is how many ticket names missing_files_touched spells out
+// in its Message. amp_check_plan scans the whole project, so on a project
+// with a legacy backlog the full list would bury every other warning; the
+// issue's TaskIDs still carries every id.
+const maxListedTickets = 10
+
+// listSome joins at most max items with "; ", and says how many it left out:
+// listSome([a b c], 2) is "a; b; and 1 more".
+func listSome(items []string, max int) string {
+	if len(items) <= max {
+		return strings.Join(items, "; ")
+	}
+	return fmt.Sprintf("%s; and %d more", strings.Join(items[:max], "; "), len(items)-max)
+}
+
+// filesTouchedExemptLeads open the names of tickets that aren't expected to
+// list the files they change up front: tests, designs, breakdowns, research
+// and spikes. Matched case-insensitively at the start of the name.
+var filesTouchedExemptLeads = []string{"test", "design", "breakdown", "revise design", "research", "spike"}
+
+// isFilesTouchedExempt reports whether missing_files_touched skips a ticket
+// that isScopeCheckExempt already let through: its name starts with one of
+// filesTouchedExemptLeads as a whole word ("Test (e2e): …", "Design: …",
+// "Tests for …"), but not a longer word ("Testimonials page").
+func isFilesTouchedExempt(t domain.Task) bool {
+	name := strings.ToLower(strings.TrimSpace(t.Name))
+	for _, lead := range filesTouchedExemptLeads {
+		if !strings.HasPrefix(name, lead) {
+			continue
+		}
+		rest := strings.TrimPrefix(strings.TrimPrefix(name[len(lead):], "s"), "ing")
+		if rest == "" || !(rest[0] >= 'a' && rest[0] <= 'z' || rest[0] >= '0' && rest[0] <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
+// hasFilesTouched reports whether a ticket description has a "Files touched"
+// heading: a line that, after any leading markdown ("#", "*", "-", "_",
+// spaces), starts with "files touched" in any case ("## Files touched",
+// "**Files touched:**", "Files touched: a.go, b.go").
+func hasFilesTouched(desc string) bool {
+	for _, line := range strings.Split(desc, "\n") {
+		l := strings.ToLower(strings.TrimLeft(line, "#*-_> \t"))
+		if strings.HasPrefix(l, "files touched") {
+			return true
+		}
+	}
+	return false
 }
 
 // maxAcceptanceCriteria is the most acceptance-criteria lines an agent ticket
@@ -1013,7 +1083,14 @@ func isScopeCheckExempt(t domain.Task) bool {
 	if t.State == domain.TaskStateCompleted || t.IsHuman() {
 		return true
 	}
-	name := strings.ToLower(strings.TrimSpace(t.Name))
+	return isReviewName(t.Name)
+}
+
+// isReviewName reports whether a ticket name marks a review or check ticket:
+// it starts with one of scopeExemptPrefixes, its first word is one of
+// scopeExemptLeads, or it says "review and merge".
+func isReviewName(n string) bool {
+	name := strings.ToLower(strings.TrimSpace(n))
 	for _, p := range scopeExemptPrefixes {
 		if strings.HasPrefix(name, p) {
 			return true
@@ -1023,6 +1100,118 @@ func isScopeCheckExempt(t domain.Task) bool {
 		return true
 	}
 	return strings.Contains(name, "review and merge") || strings.Contains(name, "review & merge")
+}
+
+// checkStoryReview warns (story_without_review) about stories with two or
+// more open agent build tickets and no review or check ticket (see
+// isReviewName) to look over them. A build ticket is one checkTicketScope
+// would check (not isScopeCheckExempt) that isn't a test, design, research
+// or similar ticket (not isFilesTouchedExempt). A review ticket counts
+// whatever its state or performer.
+func checkStoryReview(r *PlanReport, tasks []domain.Task) {
+	builds := map[int][]int{}
+	reviewed := map[int]bool{}
+	var order []int
+	for _, t := range tasks {
+		if isReviewName(t.Name) {
+			reviewed[t.StoryID] = true
+			continue
+		}
+		if isScopeCheckExempt(t) || isFilesTouchedExempt(t) {
+			continue
+		}
+		if _, ok := builds[t.StoryID]; !ok {
+			order = append(order, t.StoryID)
+		}
+		builds[t.StoryID] = append(builds[t.StoryID], t.ID)
+	}
+	var ids []int
+	var stories []string
+	for _, sid := range order {
+		if reviewed[sid] || len(builds[sid]) < 2 {
+			continue
+		}
+		ids = append(ids, builds[sid]...)
+		stories = append(stories, fmt.Sprintf("story #%d (%s)", sid, joinIDs(builds[sid])))
+	}
+	if len(stories) == 0 {
+		return
+	}
+	r.Issues = append(r.Issues, PlanIssue{
+		Kind: "story_without_review", Severity: "warn", TaskIDs: ids,
+		Message: fmt.Sprintf("%s two or more build tickets and no review or check ticket: %s. Nobody looks over the combined work before it lands.",
+			countNoun(len(stories), "story has", "stories have"), strings.Join(stories, "; ")),
+		Fix: "Add a \"Code Review: <story>\" (or \"Wave check: …\") ticket to each story with amp_create_tasks, depending on its build tickets.",
+	})
+}
+
+// checkStoryTest warns (story_without_test) about stories with two or more
+// open agent build tickets (as checkStoryReview counts them) and no ticket
+// whose name has a test word (isTestWord), so nothing proves the combined
+// work runs. A test ticket counts whatever its state or performer. A story
+// whose build tickets are all assigned to a docs agent (isDocsAgent) is
+// exempt: there is nothing to test.
+func checkStoryTest(r *PlanReport, tasks []domain.Task) {
+	builds := map[int][]int{}
+	tested := map[int]bool{}
+	codeWork := map[int]bool{}
+	var order []int
+	for _, t := range tasks {
+		if hasTestWord(t.Name) {
+			tested[t.StoryID] = true
+			continue
+		}
+		if isReviewName(t.Name) || isScopeCheckExempt(t) || isFilesTouchedExempt(t) {
+			continue
+		}
+		if _, ok := builds[t.StoryID]; !ok {
+			order = append(order, t.StoryID)
+		}
+		builds[t.StoryID] = append(builds[t.StoryID], t.ID)
+		if !isDocsAgent(t.AssignedTo) {
+			codeWork[t.StoryID] = true
+		}
+	}
+	var ids []int
+	var stories []string
+	for _, sid := range order {
+		if tested[sid] || !codeWork[sid] || len(builds[sid]) < 2 {
+			continue
+		}
+		ids = append(ids, builds[sid]...)
+		stories = append(stories, fmt.Sprintf("story #%d (%s)", sid, joinIDs(builds[sid])))
+	}
+	if len(stories) == 0 {
+		return
+	}
+	r.Issues = append(r.Issues, PlanIssue{
+		Kind: "story_without_test", Severity: "warn", TaskIDs: ids,
+		Message: fmt.Sprintf("%s two or more build tickets and no test ticket: %s. Nothing proves the combined work runs.",
+			countNoun(len(stories), "story has", "stories have"), strings.Join(stories, "; ")),
+		Fix: "Add a \"Test: <story>\" ticket to each story with amp_create_tasks, depending on its build and review tickets.",
+	})
+}
+
+// hasTestWord reports whether a ticket name has a word that names testing
+// work (isTestWord).
+func hasTestWord(name string) bool {
+	for _, w := range nameWords(name) {
+		if isTestWord(w) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDocsAgent reports whether an assignee is a docs agent
+// ("amp:amp-worker-docs", "docs"): the part after any "plugin:" prefix is
+// "docs" or ends in "-docs".
+func isDocsAgent(assignee string) bool {
+	a := strings.ToLower(strings.TrimSpace(assignee))
+	if i := strings.LastIndex(a, ":"); i >= 0 {
+		a = a[i+1:]
+	}
+	return a == "docs" || strings.HasSuffix(a, "-docs")
 }
 
 // nameWords splits a lowercased ticket name into words, keeping hyphenated
@@ -1046,11 +1235,15 @@ func isTestWord(w string) bool {
 // two actions joined with "and", "&" or "+", build work joined to its tests
 // ("Implement X and its tests", "Add X with tests"). A leading "scope: "
 // label is ignored, so "amp_check_plan: add A and B warnings" (one action
-// on two nouns) isn't flagged.
+// on two nouns) isn't flagged. A comma list after the label is bundled too
+// ("Test (e2e): history replay, paging and reconnect"): see commaListBundled.
 func looksBundled(t domain.Task) bool {
 	name := strings.ToLower(strings.TrimSpace(t.Name))
 	if i := strings.Index(name, ": "); i >= 0 {
 		name = name[i+2:]
+	}
+	if commaListBundled(name) {
+		return true
 	}
 	first := func(s string) string {
 		if w := nameWords(s); len(w) > 0 {
@@ -1082,6 +1275,38 @@ func looksBundled(t domain.Task) bool {
 		if sep != " with " && actionVerbs[first(left)] && actionVerbs[first(right)] {
 			return true
 		}
+	}
+	return false
+}
+
+// commaListBundled reports whether a (lower-cased, scope-stripped) ticket
+// name lists several concerns with commas: three or more items ("a, b, c"),
+// or a comma list whose last item is joined with "and" or "&" ("a, b and c",
+// "a, and b"). Only ", " outside parentheses and brackets counts, so
+// "Add retries (429, 502, 503)" and "Batch 1,000 rows" aren't lists.
+func commaListBundled(name string) bool {
+	depth, commas, last := 0, 0, -1
+	for i := 0; i < len(name); i++ {
+		switch name[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 && i+1 < len(name) && name[i+1] == ' ' {
+				commas++
+				last = i
+			}
+		}
+	}
+	if commas >= 2 {
+		return true
+	}
+	if commas == 1 {
+		tail := " " + strings.TrimSpace(name[last+1:]) + " "
+		return strings.Contains(tail, " and ") || strings.Contains(tail, " & ")
 	}
 	return false
 }

@@ -5,9 +5,9 @@ tags: [harness, amp-harness, agents, skills, templates, permissions, dispatch, c
 
 # Agents and skills
 
-The harness ships AMP's roster: the manager, workers (backend, frontend, docs), the designer,
-media, reviewers, researchers and the KB curator, plus AMP's skills (planning, execution,
-review, KB and so on). You can change any of them or add your own, for yourself or for everyone
+The harness ships AMP's roster: the manager, the architect, workers (backend, frontend, docs),
+the designer, media, reviewers, researchers and the KB curator, plus AMP's skills (planning,
+architecture, execution, review, KB and so on). You can change any of them or add your own, for yourself or for everyone
 in a repo.
 
 - An **agent** is one markdown file. Its frontmatter holds the description the manager reads,

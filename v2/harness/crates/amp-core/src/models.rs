@@ -2164,6 +2164,11 @@ mod tests {
             ThinkingLevel::Low,
         ),
         (
+            "architect",
+            "openrouter/openai/gpt-6.1-sol",
+            ThinkingLevel::Low,
+        ),
+        (
             "researcher",
             "openrouter/xiaomi/mimo-v2.6-pro",
             ThinkingLevel::High,
@@ -2441,8 +2446,25 @@ thinking = "low"
 
     /// Roles whose shipped model deliberately differs from the opencode agent file (#2363: the
     /// manager eval showed MiMo with reasoning on was too slow for the harness manager; opencode's
-    /// own config is left as it is).
-    const NOT_OPENCODE: &[&str] = &["amp-manager"];
+    /// own config is left as it is). The architect runs on whatever the manager runs on (#6640).
+    const NOT_OPENCODE: &[&str] = &["amp-manager", "amp-architect"];
+
+    #[test]
+    fn architect_runs_on_the_managers_model() {
+        // #6640: on every shipped selection the architect resolves like the manager.
+        for user in ["", "[models]\nprofile = \"anthropic\"\n"] {
+            let c = config(user).unwrap();
+            let manager = c.resolve_role("manager").unwrap();
+            let architect = c.resolve_role("amp-architect").unwrap();
+            assert_eq!(architect.model_ref(), manager.model_ref(), "{user:?}");
+            assert_eq!(architect.thinking, manager.thinking, "{user:?}");
+            assert_eq!(architect.source, manager.source, "{user:?}");
+            assert_eq!(
+                architect.model.sampling_params, manager.model.sampling_params,
+                "{user:?}"
+            );
+        }
+    }
 
     #[test]
     fn opencode_agent_files_match_the_defaults() {

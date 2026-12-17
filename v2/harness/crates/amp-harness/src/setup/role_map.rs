@@ -7,7 +7,7 @@
 //!
 //! | group | roles |
 //! |---|---|
-//! | `manager` | manager (plans the work and dispatches it: the orchestrator) |
+//! | `manager` | manager (plans the work and dispatches it: the orchestrator), architect (designs the plan) |
 //! | `workers` (`worker`) | worker-backend, worker-frontend, worker-docs, designer |
 //! | `reviewers` (`reviewer` is itself a role) | reviewer, github-reviewer |
 //! | `helpers` (`helper`, the small/fast slot) | researcher, media, github-researcher, kb-curator |
@@ -40,8 +40,9 @@ pub const GROUPS: &[RoleGroup] = &[
     RoleGroup {
         name: "manager",
         aliases: &[],
-        roles: &["manager"],
-        about: "plans the work and dispatches it (the orchestrator)",
+        // `manager` first: the group's model is its first role's (`Assignment::of_group`).
+        roles: &["manager", "architect"],
+        about: "plans the work and dispatches it (the orchestrator, and the architect)",
         hints: &[
             "orchestr", "manager", "planner", "plan", "lead", "opus", "large",
         ],
@@ -226,7 +227,8 @@ pub fn from_groups(per_group: &BTreeMap<&str, String>, roles: &[String]) -> Assi
     }
 }
 
-/// `ROLE=MODEL` pairs (in order; a later pair wins over an earlier one for the same role).
+/// `ROLE=MODEL` pairs (in order; a later pair wins over an earlier one for the same role, and a
+/// role named on its own wins over its group or `all` in any order).
 pub fn parse_pairs(pairs: &[String]) -> Result<Vec<(String, String)>, String> {
     pairs
         .iter()
@@ -390,9 +392,19 @@ pub fn from_pairs(
         };
         out.insert(r.clone(), model);
     }
-    for (targets, model, _) in &named {
-        for r in targets {
-            out.insert(r.clone(), model.clone());
+    // Group and `all` words first, then single roles: a role named on its own wins over its
+    // group in any order (a preset's `[roles]` table comes sorted, so `architect` precedes
+    // `manager` and `worker-backend` precedes `workers`). Within each kind a later pair wins.
+    // (A word that is also a role, like `manager`, names that role here, as in `roles_named`.)
+    let broad = |w: &str| ALL.contains(&w) || !roles.iter().any(|r| r == normalize_role(w));
+    for pass_broad in [true, false] {
+        for (targets, model, w) in &named {
+            if broad(w) != pass_broad {
+                continue;
+            }
+            for r in targets {
+                out.insert(r.clone(), model.clone());
+            }
         }
     }
     let default = all.unwrap_or_else(|| {
@@ -515,6 +527,88 @@ mod tests {
             shipped.iter().map(String::as_str).collect::<Vec<_>>(),
             "the groups must name exactly the shipped roles (models.toml)"
         );
+    }
+
+    #[test]
+    fn the_architect_follows_the_manager_group() {
+        let roles = roles();
+        assert!(roles.iter().any(|r| r == "architect"), "{roles:?}");
+        assert_eq!(group("manager").unwrap().roles, ["manager", "architect"]);
+        let knows =
+            |p: &str, m: &str| p == "ex" && ["engineer", "orchestrator", "planner-xl"].contains(&m);
+        let ids = vec!["ex".to_owned()];
+        let resolve = |m: &str| model_ref(m, Some("ex"), &knows, &ids);
+        let models: Vec<String> = ["engineer", "orchestrator", "planner-xl"]
+            .map(|m| format!("ex/{m}"))
+            .to_vec();
+
+        // connect --role manager=X (and /connect, presets): the architect is on X too.
+        let pairs =
+            parse_pairs(&["manager=orchestrator".into(), "workers=engineer".into()]).unwrap();
+        let a = from_pairs(&pairs, &roles, &resolve, "ex", &models, &BTreeMap::new()).unwrap();
+        assert_eq!(a.roles["manager"], "ex/orchestrator");
+        assert_eq!(a.roles["architect"], "ex/orchestrator");
+
+        // An explicit architect=Y wins over the group, before or after it.
+        for order in [
+            ["manager=orchestrator", "architect=planner-xl"],
+            ["amp-architect=planner-xl", "manager=orchestrator"],
+        ] {
+            let pairs = parse_pairs(&order.map(String::from)).unwrap();
+            let a = from_pairs(&pairs, &roles, &resolve, "ex", &models, &BTreeMap::new()).unwrap();
+            assert_eq!(a.roles["manager"], "ex/orchestrator", "{order:?}");
+            assert_eq!(a.roles["architect"], "ex/planner-xl", "{order:?}");
+        }
+
+        // The first run's answer per group: the architect takes the manager's model.
+        let per_group = BTreeMap::from([
+            ("manager", "ex/orchestrator".to_owned()),
+            ("workers", "ex/engineer".to_owned()),
+        ]);
+        let a = from_groups(&per_group, &roles);
+        assert_eq!(a.roles["architect"], "ex/orchestrator");
+        assert_eq!(a.of_group(group("manager").unwrap()), "ex/orchestrator");
+    }
+
+    #[test]
+    fn a_role_wins_over_its_group_or_all_in_any_order() {
+        // A preset's `[roles]` table comes sorted (`worker-backend` before `workers`, `reviewer`
+        // before `reviewers`), so a later group word must not overwrite an explicit role.
+        let roles = roles();
+        let knows =
+            |p: &str, m: &str| p == "ex" && ["engineer", "orchestrator", "planner-xl"].contains(&m);
+        let ids = vec!["ex".to_owned()];
+        let resolve = |m: &str| model_ref(m, Some("ex"), &knows, &ids);
+        let models: Vec<String> = ["engineer", "orchestrator", "planner-xl"]
+            .map(|m| format!("ex/{m}"))
+            .to_vec();
+        let map = |order: &[&str]| {
+            let pairs =
+                parse_pairs(&order.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+            from_pairs(&pairs, &roles, &resolve, "ex", &models, &BTreeMap::new()).unwrap()
+        };
+
+        // The role before its group, and after it.
+        for order in [
+            ["worker-backend=planner-xl", "workers=engineer"],
+            ["workers=engineer", "worker-backend=planner-xl"],
+        ] {
+            let a = map(&order);
+            assert_eq!(a.roles["worker-backend"], "ex/planner-xl", "{order:?}");
+            assert_eq!(a.roles["worker-docs"], "ex/engineer", "{order:?}");
+        }
+
+        // `reviewer` is itself a role: it names only the reviewer, `reviewers` the rest.
+        let order = ["reviewer=planner-xl", "reviewers=orchestrator"];
+        let a = map(&order);
+        assert_eq!(a.roles["reviewer"], "ex/planner-xl", "{order:?}");
+        assert_eq!(a.roles["github-reviewer"], "ex/orchestrator", "{order:?}");
+
+        // A role named before `all` keeps its model; `all` sets the default.
+        let order = ["manager=planner-xl", "all=engineer"];
+        let a = map(&order);
+        assert_eq!(a.roles["manager"], "ex/planner-xl", "{order:?}");
+        assert_eq!(a.default, "ex/engineer", "{order:?}");
     }
 
     #[test]
@@ -689,6 +783,8 @@ mod tests {
             vec![
                 "models.profile=inherit",
                 "models.inherit=ex/engineer",
+                // In the manager group: on the manager's model.
+                "roles.architect.model=ex/orchestrator",
                 "roles.github-reviewer.model=ex/orchestrator",
                 "roles.manager.model=ex/orchestrator",
                 // An old pin to another provider is moved to the default, not left to win.

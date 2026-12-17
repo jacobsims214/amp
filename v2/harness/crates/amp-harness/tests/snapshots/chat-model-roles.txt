@@ -1,6 +1,7 @@
 ┌─ models by role ─────────────────────────────────────────────────────────────────────────────────────────┐
 │     role              provider/model thinking chosen by
-│ ›   designer          wf/wf-1        off      inherit (config config.toml)
+│ ›   architect         wf/wf-1        off      inherit (config config.toml)
+│     designer          wf/wf-1        off      inherit (config config.toml)
 │     github-researcher wf/wf-1        off      inherit (config config.toml)
 │     github-reviewer   wf/wf-1        off      inherit (config config.toml)
 │     kb-curator        wf/wf-1        off      inherit (config config.toml)

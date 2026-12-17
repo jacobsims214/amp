@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use common::{MockAmp, Output, spawn, workdir};
+use common::{MockAmp, Output, context7_off, spawn, workdir};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
@@ -1080,6 +1080,7 @@ async fn a_child_repo_under_a_linked_folder_is_asked_and_enter_links_the_parents
 async fn a_subfolder_of_a_linked_repo_uses_its_project_without_asking() {
     let amp = spawn(MockAmp::new(), None).await;
     let (dir, parent_bytes) = linked_parent_repo("setup-child-src");
+    context7_off(&dir);
     let src = dir.join("project/src");
 
     let out = first_run(&dir, &src, &amp.url, None).go().await;

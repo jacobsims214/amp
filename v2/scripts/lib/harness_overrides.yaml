@@ -228,9 +228,10 @@ files:
         with: "## The knowledge base"
       - paragraph: "Context7 MCP server is available"
         with: |
-          Search the project KB (`amp_kb_search`) before planning research. A research ticket says to
-          save what it finds with `amp_kb_write`, so knowledge accumulates.
-      - paragraph: "When dispatching a research subagent for tech docs"
+          Search the project KB (`amp_kb_search`) before planning research. Context7 is available to
+          every role, the architect and reviewers included. The architect and workers save useful
+          findings to the KB under `discoveries/` with `amp_kb_write`; researchers only report.
+      - paragraph: "The architect and workers write useful findings to the KB"
         with: ""
       - paragraph: 'skill("amp-index")` first, every session'
         with: ""
@@ -282,7 +283,8 @@ files:
   agent/amp-designer.md:
     frontmatter: &worker_denies
       add_lines:
-        - after: '  question: deny'
+        - &worker_control_denies
+          after: '  question: deny'
           lines:
             - '  amp_manage_agent: deny'
             - '  amp_manage_skill: deny'
@@ -298,6 +300,113 @@ files:
       - find: "**Claude Code, or any harness with a shell**"
         replace: "**With your `bash` tool**"
 
+  # #6727: the architect never changes the board or starts work. The source denies the opencode
+  # spellings (amp_amp_<tool>); the harness checks the bare tool name, so swap them here. Its own
+  # ticket tools (claim/complete/block/comment), board reads and KB read+write stay allowed.
+  # #6735: KB maintenance (delete/restore/reindex/resolve_annotation) is denied too; kb_write and
+  # kb_annotate stay its only KB writes.
+  agent/amp-architect.md:
+    frontmatter:
+      remove_lines:
+        - '  amp_amp_create_project: deny'
+        - '  amp_amp_update_project_settings: deny'
+        - '  amp_amp_manage_project_teams: deny'
+        - '  amp_amp_manage_teams: deny'
+        - '  amp_amp_manage_team_members: deny'
+        - '  amp_amp_manage_org_members: deny'
+        - '  amp_amp_manage_invites: deny'
+        - '  amp_amp_create_epic: deny'
+        - '  amp_amp_update_epic: deny'
+        - '  amp_amp_delete_epic: deny'
+        - '  amp_amp_create_story: deny'
+        - '  amp_amp_update_story: deny'
+        - '  amp_amp_delete_story: deny'
+        - '  amp_amp_move_story: deny'
+        - '  amp_amp_create_tasks: deny'
+        - '  amp_amp_update_task: deny'
+        - '  amp_amp_delete_task: deny'
+        - '  amp_amp_move_task: deny'
+        - '  amp_amp_restore_tasks: deny'
+        - '  amp_amp_set_task_dependencies: deny'
+        - '  amp_amp_set_task_state: deny'
+        - '  amp_amp_set_task_start_at: deny'
+        - '  amp_amp_dispatch_task: deny'
+        - '  amp_amp_assign_task: deny'
+        - '  amp_amp_return_task: deny'
+        - '  amp_amp_handover_tasks: deny'
+        - '  amp_amp_answer_question: deny'
+        - '  amp_amp_approve_plan: deny'
+        - '  amp_amp_report_merged: deny'
+        - '  amp_amp_submit_request: deny'
+        - '  amp_amp_update_request: deny'
+        - '  amp_amp_assign_request: deny'
+        - '  amp_amp_claim_request: deny'
+        - '  amp_amp_handoff_request: deny'
+        - '  amp_amp_release_request: deny'
+        - '  amp_amp_attach_request: deny'
+        - '  amp_amp_comment_request: deny'
+        - '  amp_amp_upload_request_file: deny'
+        - '  amp_amp_publish_artifact: deny'
+        - '  amp_amp_review_artifact: deny'
+        - '  amp_amp_keep_artifact: deny'
+        - '  amp_amp_design_system_start: deny'
+        - '  amp_amp_design_system_publish: deny'
+        - '  amp_amp_kb_delete: deny'
+        - '  amp_amp_kb_restore: deny'
+        - '  amp_amp_kb_reindex: deny'
+        - '  amp_amp_kb_resolve_annotation: deny'
+      add_lines:
+        - *worker_control_denies
+        - after: '  amp_worker_output: deny'
+          lines:
+            - '  amp_create_project: deny'
+            - '  amp_update_project_settings: deny'
+            - '  amp_manage_project_teams: deny'
+            - '  amp_manage_teams: deny'
+            - '  amp_manage_team_members: deny'
+            - '  amp_manage_org_members: deny'
+            - '  amp_manage_invites: deny'
+            - '  amp_create_epic: deny'
+            - '  amp_update_epic: deny'
+            - '  amp_delete_epic: deny'
+            - '  amp_create_story: deny'
+            - '  amp_update_story: deny'
+            - '  amp_delete_story: deny'
+            - '  amp_move_story: deny'
+            - '  amp_create_tasks: deny'
+            - '  amp_update_task: deny'
+            - '  amp_delete_task: deny'
+            - '  amp_move_task: deny'
+            - '  amp_restore_tasks: deny'
+            - '  amp_set_task_dependencies: deny'
+            - '  amp_set_task_state: deny'
+            - '  amp_set_task_start_at: deny'
+            - '  amp_dispatch_task: deny'
+            - '  amp_assign_task: deny'
+            - '  amp_return_task: deny'
+            - '  amp_handover_tasks: deny'
+            - '  amp_answer_question: deny'
+            - '  amp_approve_plan: deny'
+            - '  amp_report_merged: deny'
+            - '  amp_submit_request: deny'
+            - '  amp_update_request: deny'
+            - '  amp_assign_request: deny'
+            - '  amp_claim_request: deny'
+            - '  amp_handoff_request: deny'
+            - '  amp_release_request: deny'
+            - '  amp_attach_request: deny'
+            - '  amp_comment_request: deny'
+            - '  amp_upload_request_file: deny'
+            - '  amp_publish_artifact: deny'
+            - '  amp_review_artifact: deny'
+            - '  amp_keep_artifact: deny'
+            - '  amp_design_system_start: deny'
+            - '  amp_design_system_publish: deny'
+            - '  amp_kb_delete: deny'
+            - '  amp_kb_restore: deny'
+            - '  amp_kb_reindex: deny'
+            - '  amp_kb_resolve_annotation: deny'
+
   agent/amp-github-researcher.md:
     frontmatter: *worker_denies
 
@@ -310,8 +419,21 @@ files:
   agent/amp-media.md:
     frontmatter: *worker_denies
 
+  # #6729: the researcher only reads the KB. The source denies the opencode spellings
+  # (amp_amp_kb_*); the harness checks the bare tool name, so swap them here.
   agent/amp-researcher.md:
-    frontmatter: *worker_denies
+    frontmatter:
+      remove_lines:
+        - '  amp_amp_kb_write: deny'
+        - '  amp_amp_kb_delete: deny'
+        - '  amp_amp_kb_annotate: deny'
+      add_lines:
+        - *worker_control_denies
+        - after: '  amp_worker_output: deny'
+          lines:
+            - '  amp_kb_write: deny'
+            - '  amp_kb_delete: deny'
+            - '  amp_kb_annotate: deny'
 
   agent/amp-reviewer.md:
     frontmatter: *worker_denies
